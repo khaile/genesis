@@ -1,0 +1,684 @@
+//! The page reader.
+
+use std::sync::Arc;
+
+use gpui::{
+    Bounds, Canvas, ClickEvent, Context, Corners, CursorStyle, DispatchPhase, Div, Entity,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, Window,
+    canvas, div, fill, point, prelude::*, px, size, white,
+};
+
+use crate::{
+    app::{GenesisApp, SIDEBAR_WIDTH, SidebarTab},
+    components::{Button, eyebrow},
+    db::Bookmark,
+    text_layer::TextGlyph,
+    theme,
+    toc::TocEntry,
+};
+
+impl GenesisApp {
+    pub(crate) fn render_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let Some(reader) = self.reader.as_ref() else {
+            return div();
+        };
+        let title = reader.document.title.clone();
+        let file_name = reader.document.file_name.clone();
+        let page = reader.page;
+        let page_count = reader.page_count;
+        let zoom = reader.zoom;
+        let image = reader.image.clone();
+        let text = reader.text.clone();
+        let selection = reader.selection.map(|selection| selection.range());
+        let display_width = reader.display_width;
+        let display_height = reader.display_height;
+        let loading = reader.loading;
+        let error = reader.error.clone();
+        let bookmarks = reader.bookmarks.clone();
+        let toc = reader.toc.clone();
+        let sidebar_tab = reader.sidebar_tab;
+        let show_sidebar = reader.show_sidebar;
+        let scroll_id = format!("reader-scroll-{page}");
+        let is_bookmarked = bookmarks.iter().any(|bookmark| bookmark.page == page);
+
+        let viewport = f32::from(window.bounds().size.width);
+        let sidebar_width = if show_sidebar { SIDEBAR_WIDTH } else { 0.0 };
+        let placeholder_width = (viewport - 128.0 - sidebar_width).clamp(320.0, 900.0) * zoom;
+        let placeholder_height = placeholder_width * 1.32;
+
+        let page_area = if let Some(image) = image {
+            div()
+                .flex()
+                .justify_center()
+                .w_full()
+                .child(div().shadow_lg().bg(white()).child(selectable_page(
+                    image,
+                    display_width,
+                    display_height,
+                    text,
+                    selection,
+                    cx.entity(),
+                )))
+                .into_any_element()
+        } else if let Some(error) = error {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_4()
+                .w_full()
+                .py(px(80.))
+                .child(
+                    div()
+                        .font_family(theme::SERIF)
+                        .text_size(px(24.))
+                        .text_color(theme::ink())
+                        .child("This page could not be rendered."),
+                )
+                .child(
+                    div()
+                        .max_w(px(560.))
+                        .text_center()
+                        .text_size(px(12.5))
+                        .line_height(px(19.))
+                        .text_color(theme::muted())
+                        .child(error),
+                )
+                .child(
+                    Button::new("reader-retry", "Try again").on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| {
+                            this.request_page_render(window, cx);
+                        },
+                    )),
+                )
+                .into_any_element()
+        } else {
+            let label = if loading {
+                format!("Rendering page {}…", page + 1)
+            } else {
+                "No page loaded.".to_string()
+            };
+            div()
+                .flex()
+                .justify_center()
+                .w_full()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(placeholder_width))
+                        .h(px(placeholder_height))
+                        .bg(theme::surface())
+                        .border_1()
+                        .border_color(theme::border())
+                        .text_size(px(12.5))
+                        .text_color(theme::faint())
+                        .child(label),
+                )
+                .into_any_element()
+        };
+
+        let scroll_handle = reader.scroll_handle.clone();
+        let page_scroll = div()
+            .id(scroll_id)
+            .flex_1()
+            .min_h_0()
+            .track_scroll(&scroll_handle)
+            .on_scroll(cx.listener(Self::handle_scroll))
+            .overflow_y_scroll()
+            .bg(theme::canvas())
+            .px(px(32.))
+            .py(px(36.))
+            .child(page_area);
+
+        let sidebar = show_sidebar.then(|| self.sidebar(&toc, &bookmarks, sidebar_tab, page, cx));
+
+        div()
+            .key_context("Reader")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(56.))
+                    .px(px(20.))
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .bg(theme::paper())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                Button::ghost("reader-back", "← Library")
+                                    .on_click(cx.listener(Self::on_back_click)),
+                            )
+                            .child(div().h(px(22.)).w(px(1.)).bg(theme::border()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .max_w(px(360.))
+                                    .child(
+                                        div()
+                                            .font_family(theme::SERIF)
+                                            .text_size(px(21.))
+                                            .line_height(px(23.))
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                    .child(eyebrow(file_name)),
+                            )
+                            .child(div().h(px(22.)).w(px(1.)).bg(theme::border()))
+                            .child(
+                                if show_sidebar && sidebar_tab == SidebarTab::Contents {
+                                    Button::new("contents-toggle", "Contents")
+                                } else {
+                                    Button::ghost("contents-toggle", "Contents")
+                                }
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, window, cx| {
+                                        this.toggle_sidebar(SidebarTab::Contents, window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                if is_bookmarked {
+                                    Button::new("bookmark-toggle", "Bookmarked")
+                                } else {
+                                    Button::ghost("bookmark-toggle", "Bookmark")
+                                }
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _window, cx| {
+                                        this.toggle_bookmark(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                Button::ghost("copy-selection", "Copy")
+                                    .disabled(selection.is_none())
+                                    .on_click(cx.listener(Self::on_copy_click)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Button::ghost("zoom-out", "−").on_click(cx.listener(
+                                |this, _: &ClickEvent, window, cx| {
+                                    this.change_zoom(0.85, window, cx);
+                                },
+                            )))
+                            .child(
+                                div()
+                                    .w(px(52.))
+                                    .text_center()
+                                    .text_size(px(12.))
+                                    .text_color(theme::muted())
+                                    .child(format!("{}%", (zoom * 100.0).round() as i32)),
+                            )
+                            .child(Button::ghost("zoom-in", "+").on_click(cx.listener(
+                                |this, _: &ClickEvent, window, cx| {
+                                    this.change_zoom(1.18, window, cx);
+                                },
+                            )))
+                            .child(Button::ghost("zoom-reset", "Fit").on_click(cx.listener(
+                                |this, _: &ClickEvent, window, cx| {
+                                    this.reset_zoom(window, cx);
+                                },
+                            )))
+                            .child(div().h(px(22.)).w(px(1.)).mx_2().bg(theme::border()))
+                            .child(
+                                Button::ghost("page-prev", "‹")
+                                    .disabled(page == 0)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.change_page(-1, window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(84.))
+                                    .text_center()
+                                    .text_size(px(12.))
+                                    .text_color(theme::muted())
+                                    .child(if page_count > 0 {
+                                        format!("{} / {page_count}", page + 1)
+                                    } else {
+                                        format!("{}", page + 1)
+                                    }),
+                            )
+                            .child(
+                                Button::ghost("page-next", "›")
+                                    .disabled(page_count == 0 || page + 1 >= page_count)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.change_page(1, window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .children(sidebar)
+                    .child(page_scroll),
+            )
+            .child(self.status_bar(
+                "← → pages · c contents · b bookmark · m marks · ⌘C copy · esc library",
+            ))
+    }
+
+    fn sidebar(
+        &self,
+        toc: &[TocEntry],
+        bookmarks: &[Bookmark],
+        tab: SidebarTab,
+        current_page: u32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let contents_active = tab == SidebarTab::Contents;
+        let count = if contents_active {
+            toc.len()
+        } else {
+            bookmarks.len()
+        };
+
+        let tab_button = |id: &'static str,
+                          label: &'static str,
+                          target: SidebarTab,
+                          active: bool,
+                          cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(4.))
+                .text_size(px(10.5))
+                .font_weight(theme::WEIGHT_SEMIBOLD)
+                .cursor_pointer()
+                .text_color(if active {
+                    theme::ink().into()
+                } else {
+                    theme::faint()
+                })
+                .when(active, |element| element.bg(theme::surface()))
+                .hover(|style| style.text_color(theme::ink()))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.switch_sidebar_tab(target, window, cx);
+                }))
+                .child(label)
+        };
+
+        let body = if contents_active {
+            self.contents_list(toc, current_page, cx)
+        } else {
+            self.bookmarks_list(bookmarks, cx)
+        };
+
+        div()
+            .w(px(SIDEBAR_WIDTH))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme::paper())
+            .border_r_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(40.))
+                    .px(px(10.))
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(tab_button(
+                                "tab-contents",
+                                "CONTENTS",
+                                SidebarTab::Contents,
+                                contents_active,
+                                cx,
+                            ))
+                            .child(tab_button(
+                                "tab-bookmarks",
+                                "MARKS",
+                                SidebarTab::Bookmarks,
+                                !contents_active,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme::faint())
+                            .child(format!("{count}")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sidebar-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(8.))
+                    .child(body),
+            )
+    }
+
+    fn contents_list(&self, toc: &[TocEntry], current_page: u32, cx: &mut Context<Self>) -> Div {
+        if toc.is_empty() {
+            return div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .px(px(16.))
+                .py(px(28.))
+                .text_center()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::muted())
+                        .child("This PDF has no table of contents."),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(17.))
+                        .text_color(theme::faint())
+                        .child("You can still bookmark pages with b."),
+                );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .children(toc.iter().enumerate().map(|(index, entry)| {
+                let page = entry.page;
+                let depth = entry.depth as f32;
+                let title = entry.title.clone();
+                let clickable = page.is_some();
+                let current = page == Some(current_page);
+                div()
+                    .id(format!("toc-row-{index}"))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pl(px(8. + depth * 12.))
+                    .pr(px(8.))
+                    .py(px(5.))
+                    .rounded(px(4.))
+                    .when(clickable, |element| element.cursor_pointer())
+                    .hover(|style| style.bg(theme::surface()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if let Some(page) = page {
+                            this.jump_to_page(page, window, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .line_clamp(2)
+                            .text_size(px(11.5))
+                            .font_weight(if entry.depth == 0 {
+                                theme::WEIGHT_MEDIUM
+                            } else {
+                                theme::WEIGHT_REGULAR
+                            })
+                            .text_color(if current {
+                                theme::accent().into()
+                            } else if clickable {
+                                theme::ink().into()
+                            } else {
+                                theme::faint()
+                            })
+                            .child(title),
+                    )
+                    .children(page.map(|page| {
+                        div()
+                            .text_size(px(10.))
+                            .text_color(if current {
+                                theme::accent().into()
+                            } else {
+                                theme::faint()
+                            })
+                            .child(format!("{}", page + 1))
+                    }))
+            }))
+    }
+
+    fn bookmarks_list(&self, bookmarks: &[Bookmark], cx: &mut Context<Self>) -> Div {
+        if bookmarks.is_empty() {
+            return div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .px(px(16.))
+                .py(px(28.))
+                .text_center()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::muted())
+                        .child("No bookmarks yet."),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(17.))
+                        .text_color(theme::faint())
+                        .child("Press b or use the Bookmark button to mark a page."),
+                );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .children(bookmarks.iter().enumerate().map(|(index, bookmark)| {
+                let page = bookmark.page;
+                div()
+                    .id(format!("bookmark-row-{index}"))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::surface()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.jump_to_page(page, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(3.))
+                                    .h(px(14.))
+                                    .rounded_full()
+                                    .bg(theme::accent()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::ink())
+                                    .child(format!("Page {}", page + 1)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(format!("bookmark-remove-{index}"))
+                            .px(px(4.))
+                            .rounded(px(3.))
+                            .text_size(px(14.))
+                            .text_color(theme::faint())
+                            .hover(|style| style.text_color(theme::danger()))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                cx.stop_propagation();
+                                this.remove_bookmark(page, cx);
+                            }))
+                            .child("×"),
+                    )
+            }))
+    }
+}
+
+/// A rendered page with an invisible text layer: drag to select, ⌘C to copy.
+fn selectable_page(
+    image: Arc<RenderImage>,
+    display_width: f32,
+    display_height: f32,
+    glyphs: Arc<Vec<TextGlyph>>,
+    selection: Option<(usize, usize)>,
+    entity: Entity<GenesisApp>,
+) -> Canvas<Bounds<Pixels>> {
+    canvas(
+        move |bounds, _window, _cx| bounds,
+        move |bounds, _prepaint, window, _cx| {
+            if let Err(error) =
+                window.paint_image(bounds, bounds, Corners::default(), image, 0, false)
+            {
+                tracing::error!(%error, "could not paint the PDF page");
+            }
+
+            if let Some((start, end)) = selection {
+                let width = f32::from(bounds.size.width);
+                let height = f32::from(bounds.size.height);
+                for glyph in glyphs.iter().take(end + 1).skip(start) {
+                    let origin = point(
+                        bounds.left() + px(glyph.rect[0] * width),
+                        bounds.top() + px(glyph.rect[1] * height),
+                    );
+                    let glyph_size = size(
+                        px((glyph.rect[2] - glyph.rect[0]) * width),
+                        px((glyph.rect[3] - glyph.rect[1]) * height),
+                    );
+                    window.paint_quad(fill(
+                        Bounds::new(origin, glyph_size),
+                        theme::accent_soft(0.28),
+                    ));
+                }
+            }
+
+            if glyphs.is_empty() {
+                return;
+            }
+
+            let down_entity = entity.clone();
+            let down_glyphs = glyphs.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Bubble
+                    || event.button != MouseButton::Left
+                    || !bounds.contains(&event.position)
+                {
+                    return;
+                }
+                let index = hit_test(&down_glyphs, bounds, event.position);
+                down_entity.update(cx, |app, cx| app.begin_selection(index, cx));
+            });
+
+            let move_entity = entity.clone();
+            let move_glyphs = glyphs.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let selecting = move_entity.read_with(cx, |app: &GenesisApp, _| {
+                    app.reader.as_ref().is_some_and(|reader| reader.selecting)
+                });
+                if !selecting {
+                    return;
+                }
+                let position = point(
+                    event.position.x.clamp(bounds.left(), bounds.right()),
+                    event.position.y.clamp(bounds.top(), bounds.bottom()),
+                );
+                let index = hit_test(&move_glyphs, bounds, position);
+                move_entity.update(cx, |app, cx| app.extend_selection(index, cx));
+            });
+
+            let up_entity = entity;
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, _window, cx| {
+                if phase == DispatchPhase::Bubble {
+                    up_entity.update(cx, |app, cx| app.end_selection(cx));
+                }
+            });
+        },
+    )
+    .w(px(display_width))
+    .h(px(display_height))
+    .cursor(CursorStyle::IBeam)
+}
+
+/// Find the glyph under a point, falling back to the closest one so dragging
+/// into whitespace still extends the selection sensibly.
+fn hit_test(glyphs: &[TextGlyph], bounds: Bounds<Pixels>, position: Point<Pixels>) -> usize {
+    if glyphs.is_empty() {
+        return 0;
+    }
+    let width = f32::from(bounds.size.width).max(1.0);
+    let height = f32::from(bounds.size.height).max(1.0);
+    let x = (f32::from(position.x - bounds.left()) / width).clamp(0.0, 1.0);
+    let y = (f32::from(position.y - bounds.top()) / height).clamp(0.0, 1.0);
+
+    let mut best: Option<(usize, f32)> = None;
+    for (index, glyph) in glyphs.iter().enumerate() {
+        if glyph.contains(x, y) {
+            let area = (glyph.rect[2] - glyph.rect[0]) * (glyph.rect[3] - glyph.rect[1]);
+            if best.is_none_or(|(_, best_area)| area < best_area) {
+                best = Some((index, area));
+            }
+        }
+    }
+    if let Some((index, _)) = best {
+        return index;
+    }
+
+    glyphs
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            glyph_distance(a, x, y)
+                .partial_cmp(&glyph_distance(b, x, y))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(index, _)| index)
+        .unwrap_or(0)
+}
+
+fn glyph_distance(glyph: &TextGlyph, x: f32, y: f32) -> f32 {
+    let (center_x, center_y) = glyph.center();
+    let horizontal = if x < glyph.rect[0] {
+        glyph.rect[0] - x
+    } else if x > glyph.rect[2] {
+        x - glyph.rect[2]
+    } else {
+        0.0
+    };
+    (center_y - y).abs() * 4.0 + horizontal + (center_x - x).abs() * 0.05
+}

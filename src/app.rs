@@ -1,0 +1,1226 @@
+//! The root view and shared application state.
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use gpui::{
+    App, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, KeyBinding,
+    RenderImage, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Window, actions, div,
+    prelude::*, px,
+};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use crate::{
+    components::TextInput,
+    config::BucketConfig,
+    db::{Bookmark, Db, Document, LibraryEntry},
+    import::import_pdf_file,
+    paths::AppPaths,
+    pdf::{PdfEvents, PdfRenderer, RenderOutcome},
+    sync::{BucketSync, SyncEvent, SyncEvents},
+    text_layer::{TextGlyph, selection_text},
+    theme,
+    thumbnails::{ThumbnailEvents, ThumbnailService},
+    toc::TocEntry,
+};
+
+/// Width of the reader's contents/bookmarks sidebar.
+pub(crate) const SIDEBAR_WIDTH: f32 = 288.0;
+
+actions!(
+    genesis,
+    [
+        NextPage,
+        PrevPage,
+        FirstPage,
+        LastPage,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        BackToLibrary,
+        OpenSettings,
+        OpenFile,
+        SyncNow,
+        ToggleBookmark,
+        ToggleBookmarksPanel,
+        ToggleContentsPanel,
+        CopySelection,
+        ToggleFullscreen,
+        Quit
+    ]
+);
+
+/// Key bindings for the whole app, including the text input's bindings.
+pub fn key_bindings() -> Vec<KeyBinding> {
+    let mut bindings = crate::components::text_input::key_bindings();
+    bindings.extend([
+        KeyBinding::new("cmd-o", OpenFile, None),
+        KeyBinding::new("ctrl-o", OpenFile, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("cmd-s", SyncNow, None),
+        KeyBinding::new("ctrl-s", SyncNow, None),
+        KeyBinding::new("escape", BackToLibrary, Some("Reader")),
+        KeyBinding::new("escape", BackToLibrary, Some("Settings")),
+        KeyBinding::new("left", PrevPage, Some("Reader")),
+        KeyBinding::new("right", NextPage, Some("Reader")),
+        KeyBinding::new("k", PrevPage, Some("Reader")),
+        KeyBinding::new("j", NextPage, Some("Reader")),
+        KeyBinding::new("space", NextPage, Some("Reader")),
+        KeyBinding::new("shift-space", PrevPage, Some("Reader")),
+        KeyBinding::new("home", FirstPage, Some("Reader")),
+        KeyBinding::new("end", LastPage, Some("Reader")),
+        KeyBinding::new("+", ZoomIn, Some("Reader")),
+        KeyBinding::new("=", ZoomIn, Some("Reader")),
+        KeyBinding::new("-", ZoomOut, Some("Reader")),
+        KeyBinding::new("0", ZoomReset, Some("Reader")),
+        KeyBinding::new("b", ToggleBookmark, Some("Reader")),
+        KeyBinding::new("m", ToggleBookmarksPanel, Some("Reader")),
+        KeyBinding::new("c", ToggleContentsPanel, Some("Reader")),
+        KeyBinding::new("cmd-c", CopySelection, Some("Reader")),
+        KeyBinding::new("ctrl-c", CopySelection, Some("Reader")),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
+        KeyBinding::new("f11", ToggleFullscreen, None),
+    ]);
+    bindings
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum View {
+    Library,
+    Reader,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatusKind {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Status {
+    pub text: SharedString,
+    pub kind: StatusKind,
+}
+
+pub(crate) struct ReaderState {
+    pub document: Document,
+    pub page: u32,
+    pub page_count: u32,
+    pub zoom: f32,
+    pub generation: u64,
+    pub image: Option<Arc<RenderImage>>,
+    pub display_width: f32,
+    pub display_height: f32,
+    pub requested_width: u32,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub bookmarks: Vec<Bookmark>,
+    pub toc: Vec<TocEntry>,
+    pub scroll_handle: ScrollHandle,
+    pub last_scroll_turn: Option<Instant>,
+    pub text: Arc<Vec<TextGlyph>>,
+    pub selection: Option<Selection>,
+    pub selecting: bool,
+    prefetched_around: Option<(u32, u32)>,
+    pub sidebar_tab: SidebarTab,
+    pub show_sidebar: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SidebarTab {
+    Contents,
+    Bookmarks,
+}
+
+/// A text selection, stored as glyph indices into the page's text layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Selection {
+    pub anchor: usize,
+    pub head: usize,
+}
+
+impl Selection {
+    /// Inclusive glyph range, independent of drag direction.
+    pub fn range(&self) -> (usize, usize) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+}
+
+pub(crate) struct SettingsState {
+    pub namespace: Entity<TextInput>,
+    pub bucket: Entity<TextInput>,
+    pub prefix: Entity<TextInput>,
+    pub access_key: Entity<TextInput>,
+    pub secret_key: Entity<TextInput>,
+}
+
+pub struct GenesisApp {
+    pub(crate) db: Db,
+    pub(crate) paths: AppPaths,
+    pub(crate) renderer: PdfRenderer,
+    pub(crate) bucket: BucketSync,
+    pub(crate) library: Vec<LibraryEntry>,
+    pub(crate) view: View,
+    pub(crate) reader: Option<ReaderState>,
+    pub(crate) settings: Option<SettingsState>,
+    pub(crate) status: Option<Status>,
+    pub(crate) bucket_config: BucketConfig,
+    pub(crate) sync_running: bool,
+    pub(crate) thumbnails: HashMap<String, Arc<RenderImage>>,
+    thumbnail_service: ThumbnailService,
+    requested_thumbnails: HashSet<String>,
+    focus_handle: FocusHandle,
+    generation: u64,
+    status_sequence: u64,
+}
+
+impl GenesisApp {
+    pub fn new(
+        paths: AppPaths,
+        db: Db,
+        initial_pdf: Option<PathBuf>,
+        open_urls: UnboundedReceiver<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let library = db.list_library().unwrap_or_default();
+        let bucket_config = BucketConfig::load(&db).unwrap_or_default();
+        let (renderer, render_events) = PdfRenderer::start();
+        let (bucket, sync_events) = BucketSync::start();
+        let (thumbnail_service, thumbnail_events) = ThumbnailService::start();
+
+        Self::spawn_render_pump(render_events, window, cx);
+        Self::spawn_sync_pump(sync_events, window, cx);
+        Self::spawn_thumbnail_pump(thumbnail_events, window, cx);
+        Self::spawn_open_url_pump(open_urls, window, cx);
+
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.handle_resize(window, cx);
+        })
+        .detach();
+
+        let mut app = Self {
+            db,
+            paths,
+            renderer,
+            bucket,
+            library,
+            view: View::Library,
+            reader: None,
+            settings: None,
+            status: None,
+            bucket_config,
+            sync_running: false,
+            thumbnails: HashMap::new(),
+            thumbnail_service,
+            requested_thumbnails: HashSet::new(),
+            focus_handle: cx.focus_handle(),
+            generation: 0,
+            status_sequence: 0,
+        };
+        if let Some(path) = initial_pdf {
+            app.import_paths(vec![path], window, cx);
+        }
+        app.enqueue_thumbnails();
+        app
+    }
+
+    fn spawn_render_pump(mut events: PdfEvents, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(outcome) = events.next().await {
+                let updated =
+                    this.update_in(cx, |app, window, cx| app.handle_render(outcome, window, cx));
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn spawn_sync_pump(mut events: SyncEvents, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = events.next().await {
+                let updated = this.update_in(cx, |app, _window, cx| app.handle_sync(event, cx));
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Files opened through the OS (e.g. Finder's "Open With") arrive as
+    /// `file://` URLs and are imported just like files opened in-app.
+    fn spawn_open_url_pump(
+        mut urls: UnboundedReceiver<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(url) = urls.recv().await {
+                let Some(path) = file_url_to_path(&url) else {
+                    continue;
+                };
+                let updated = this.update_in(cx, |app, window, cx| {
+                    app.import_paths(vec![path], window, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn spawn_thumbnail_pump(
+        mut events: ThumbnailEvents,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(thumbnail) = events.next().await {
+                let updated = this.update_in(cx, |app, _window, cx| {
+                    app.thumbnails
+                        .insert(thumbnail.document_id, thumbnail.image);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn reload_library(&mut self) {
+        self.library = self.db.list_library().unwrap_or_default();
+        self.enqueue_thumbnails();
+    }
+
+    fn enqueue_thumbnails(&mut self) {
+        for entry in &self.library {
+            let document_id = entry.document.id.clone();
+            if self.thumbnails.contains_key(&document_id)
+                || !self.requested_thumbnails.insert(document_id.clone())
+            {
+                continue;
+            }
+            tracing::debug!(%document_id, "queueing cover thumbnail");
+            self.thumbnail_service.request(
+                &document_id,
+                PathBuf::from(&entry.document.local_path),
+                self.paths.covers_dir.clone(),
+            );
+        }
+    }
+
+    pub(crate) fn set_status(
+        &mut self,
+        text: impl Into<SharedString>,
+        kind: StatusKind,
+        cx: &mut Context<Self>,
+    ) {
+        let text: SharedString = text.into();
+        self.status = Some(Status {
+            text: text.clone(),
+            kind,
+        });
+        self.status_sequence += 1;
+        let sequence = self.status_sequence;
+        let timeout = if kind == StatusKind::Error { 12 } else { 6 };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(timeout))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.status_sequence == sequence {
+                    app.status = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn open_document(
+        &mut self,
+        document: Document,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = PathBuf::from(&document.local_path);
+        if !path.exists() {
+            self.set_status(
+                format!("File is missing: {}", document.local_path),
+                StatusKind::Error,
+                cx,
+            );
+            return;
+        }
+        let reading = self.db.reading_state(&document.id).unwrap_or_default();
+        let page_count = document.page_count.unwrap_or(0);
+        let page = if page_count > 0 {
+            reading.page.min(page_count.saturating_sub(1))
+        } else {
+            reading.page
+        };
+        let _ = self.db.touch_opened(&document.id);
+        let bookmarks = self.db.bookmarks(&document.id).unwrap_or_default();
+        self.generation += 1;
+        let generation = self.generation;
+        self.renderer.open(&document.id, path, generation);
+        self.reader = Some(ReaderState {
+            document,
+            page,
+            page_count,
+            zoom: reading.zoom.clamp(0.5, 3.0),
+            generation,
+            image: None,
+            display_width: 0.0,
+            display_height: 0.0,
+            requested_width: 0,
+            loading: true,
+            error: None,
+            bookmarks,
+            toc: Vec::new(),
+            scroll_handle: ScrollHandle::new(),
+            last_scroll_turn: None,
+            text: Arc::new(Vec::new()),
+            selection: None,
+            selecting: false,
+            prefetched_around: None,
+            sidebar_tab: SidebarTab::Contents,
+            show_sidebar: false,
+        });
+        self.view = View::Reader;
+        self.persist_progress();
+        self.reader_focus(window, cx);
+        cx.notify();
+    }
+
+    fn reader_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub(crate) fn request_page_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        let viewport_width = f32::from(window.bounds().size.width);
+        let sidebar_width = if reader.show_sidebar {
+            SIDEBAR_WIDTH
+        } else {
+            0.0
+        };
+        let available = (viewport_width - 128.0 - sidebar_width).clamp(320.0, 1600.0);
+        let logical_width = available * reader.zoom;
+        let scale = window.scale_factor();
+        let render_width = (logical_width * scale).round().clamp(64.0, 4096.0) as u32;
+        if reader.requested_width == render_width && (reader.image.is_some() || reader.loading) {
+            return;
+        }
+        reader.requested_width = render_width;
+        reader.loading = true;
+        reader.error = None;
+        self.renderer.render(
+            &reader.document.id,
+            reader.generation,
+            reader.page,
+            render_width,
+        );
+        cx.notify();
+    }
+
+    fn handle_render(
+        &mut self,
+        outcome: RenderOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            RenderOutcome::Loaded {
+                doc_id,
+                generation,
+                page_count,
+                toc,
+            } => {
+                let matches = self.reader.as_ref().is_some_and(|reader| {
+                    reader.document.id == doc_id && reader.generation == generation
+                });
+                if matches {
+                    if let Some(reader) = self.reader.as_mut() {
+                        reader.page_count = page_count;
+                        if page_count > 0 {
+                            reader.page = reader.page.min(page_count - 1);
+                        }
+                        reader.toc = toc;
+                        if !reader.toc.is_empty() {
+                            reader.show_sidebar = true;
+                            reader.sidebar_tab = SidebarTab::Contents;
+                        }
+                        reader.requested_width = 0;
+                    }
+                    self.request_page_render(window, cx);
+                }
+            }
+            RenderOutcome::Rendered {
+                doc_id,
+                generation,
+                page,
+                width,
+                image,
+                text,
+                elapsed_ms,
+            } => {
+                let matches = self.reader.as_ref().is_some_and(|reader| {
+                    reader.document.id == doc_id
+                        && reader.generation == generation
+                        && reader.page == page
+                        && reader.requested_width == width
+                });
+                if matches {
+                    let scale = window.scale_factor();
+                    let size = image.size(0);
+                    if let Some(reader) = self.reader.as_mut() {
+                        reader.display_width = width as f32 / scale;
+                        reader.display_height = u32::from(size.height) as f32 / scale;
+                        reader.image = Some(image);
+                        reader.text = text;
+                        reader.selection = None;
+                        reader.loading = false;
+                        reader.error = None;
+                        tracing::debug!(page, width, elapsed_ms, "rendered PDF page");
+                    }
+                    self.prefetch_neighbors();
+                }
+            }
+            RenderOutcome::Failed {
+                doc_id,
+                generation,
+                page: _,
+                message,
+            } => {
+                let matches = self.reader.as_ref().is_some_and(|reader| {
+                    reader.document.id == doc_id && reader.generation == generation
+                });
+                if matches && let Some(reader) = self.reader.as_mut() {
+                    reader.loading = false;
+                    reader.error = Some(message);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_sync(&mut self, event: SyncEvent, cx: &mut Context<Self>) {
+        match event {
+            SyncEvent::Status(message) => {
+                self.set_status(message, StatusKind::Info, cx);
+            }
+            SyncEvent::Progress { done, total, label } => {
+                self.status_sequence += 1;
+                self.status = Some(Status {
+                    text: format!("{label} · {done}/{total}").into(),
+                    kind: StatusKind::Info,
+                });
+                cx.notify();
+            }
+            SyncEvent::Downloaded { title, .. } => {
+                self.reload_library();
+                self.set_status(format!("Downloaded {title}"), StatusKind::Success, cx);
+            }
+            SyncEvent::Uploaded { key, .. } => {
+                self.reload_library();
+                self.set_status(format!("Uploaded {key}"), StatusKind::Success, cx);
+            }
+            SyncEvent::Finished {
+                downloaded,
+                uploaded,
+                skipped,
+                failed,
+            } => {
+                self.sync_running = false;
+                self.reload_library();
+                let message = format!(
+                    "Sync finished · {downloaded} downloaded · {uploaded} uploaded · \
+                     {skipped} up to date · {failed} failed"
+                );
+                self.set_status(
+                    message,
+                    if failed > 0 {
+                        StatusKind::Error
+                    } else {
+                        StatusKind::Success
+                    },
+                    cx,
+                );
+            }
+            SyncEvent::Failed(message) => {
+                self.set_status(message, StatusKind::Error, cx);
+            }
+        }
+    }
+
+    fn handle_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view != View::Reader {
+            return;
+        }
+        let Some(reader) = self.reader.as_ref() else {
+            return;
+        };
+        let viewport_width = f32::from(window.bounds().size.width);
+        let sidebar_width = if reader.show_sidebar {
+            SIDEBAR_WIDTH
+        } else {
+            0.0
+        };
+        let available = (viewport_width - 128.0 - sidebar_width).clamp(320.0, 1600.0);
+        let logical_width = available * reader.zoom;
+        let wanted = (logical_width * window.scale_factor()).round() as u32;
+        if (wanted as i64 - reader.requested_width as i64).abs() > 32 {
+            self.request_page_render(window, cx);
+        }
+    }
+
+    /// Render the neighbouring pages while the reader is idle, so turning a
+    /// page usually costs only a channel round-trip.
+    fn prefetch_neighbors(&mut self) {
+        let Some(reader) = self.reader.as_ref() else {
+            return;
+        };
+        let width = reader.requested_width;
+        if width == 0 || reader.loading || reader.prefetched_around == Some((reader.page, width)) {
+            return;
+        }
+        let doc_id = reader.document.id.clone();
+        let generation = reader.generation;
+        let page = reader.page;
+        let page_count = reader.page_count;
+        if let Some(previous) = page.checked_sub(1) {
+            self.renderer.prefetch(&doc_id, generation, previous, width);
+        }
+        if page + 1 < page_count {
+            self.renderer.prefetch(&doc_id, generation, page + 1, width);
+        }
+        if let Some(reader) = self.reader.as_mut() {
+            reader.prefetched_around = Some((page, width));
+        }
+    }
+
+    pub(crate) fn change_page(&mut self, delta: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        let max = reader.page_count.saturating_sub(1);
+        let next = (reader.page as i64 + delta).clamp(0, max as i64) as u32;
+        if next != reader.page {
+            reader.page = next;
+            reader.image = None;
+            reader.text = Arc::new(Vec::new());
+            reader.selection = None;
+            reader.requested_width = 0;
+            reader.loading = true;
+            reader.scroll_handle = ScrollHandle::new();
+        }
+        self.persist_progress();
+        self.request_page_render(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn jump_to_page(&mut self, page: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        let max = reader.page_count.saturating_sub(1);
+        let next = page.min(max);
+        if next != reader.page {
+            reader.page = next;
+            reader.image = None;
+            reader.text = Arc::new(Vec::new());
+            reader.selection = None;
+            reader.requested_width = 0;
+            reader.loading = true;
+            reader.scroll_handle = ScrollHandle::new();
+        }
+        self.persist_progress();
+        self.request_page_render(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn change_zoom(&mut self, factor: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        let next = (reader.zoom * factor).clamp(0.5, 3.0);
+        if (next - reader.zoom).abs() < f32::EPSILON {
+            return;
+        }
+        reader.zoom = next;
+        reader.requested_width = 0;
+        reader.loading = true;
+        self.persist_progress();
+        self.request_page_render(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reset_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(reader) = self.reader.as_mut() {
+            reader.zoom = 1.0;
+            reader.requested_width = 0;
+            reader.loading = true;
+        }
+        self.persist_progress();
+        self.request_page_render(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn persist_progress(&mut self) {
+        if let Some(reader) = &self.reader {
+            let _ = self
+                .db
+                .save_reading_state(&reader.document.id, reader.page, reader.zoom);
+        }
+    }
+
+    pub(crate) fn back_to_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.persist_progress();
+        self.view = View::Library;
+        self.reader = None;
+        self.settings = None;
+        self.reload_library();
+        self.reader_focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.bucket_config = BucketConfig::load(&self.db).unwrap_or_default();
+        let config = self.bucket_config.clone();
+        self.settings = Some(SettingsState {
+            namespace: cx.new(|cx| TextInput::new(cx, "your-name or org", config.namespace)),
+            bucket: cx.new(|cx| TextInput::new(cx, "my-bucket", config.bucket)),
+            prefix: cx.new(|cx| TextInput::new(cx, "pdfs", config.prefix)),
+            access_key: cx.new(|cx| TextInput::new(cx, "HFAK…", config.access_key)),
+            secret_key: cx
+                .new(|cx| TextInput::new(cx, "S3 secret key", config.secret_key).masked(true)),
+        });
+        self.view = View::Settings;
+        cx.notify();
+    }
+
+    pub(crate) fn collect_bucket_config(&self, cx: &App) -> BucketConfig {
+        match self.settings.as_ref() {
+            Some(settings) => BucketConfig {
+                namespace: settings.namespace.read(cx).content().trim().to_string(),
+                bucket: settings.bucket.read(cx).content().trim().to_string(),
+                prefix: settings.prefix.read(cx).content().trim().to_string(),
+                access_key: settings.access_key.read(cx).content().trim().to_string(),
+                secret_key: settings.secret_key.read(cx).content().trim().to_string(),
+            },
+            None => self.bucket_config.clone(),
+        }
+    }
+
+    pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let config = self.collect_bucket_config(cx);
+        match config.save(&self.db) {
+            Ok(()) => {
+                self.bucket_config = BucketConfig::from_db(&self.db).unwrap_or(config);
+                self.set_status("Bucket settings saved.", StatusKind::Success, cx);
+                self.view = View::Library;
+                self.settings = None;
+            }
+            Err(error) => {
+                self.set_status(
+                    format!("Could not save settings: {error}"),
+                    StatusKind::Error,
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn start_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_running {
+            return;
+        }
+        let config = self.collect_bucket_config(cx);
+        if let Err(message) = config.validate() {
+            self.set_status(message, StatusKind::Error, cx);
+            if self.settings.is_none() {
+                self.open_settings(window, cx);
+            } else {
+                self.view = View::Settings;
+                cx.notify();
+            }
+            return;
+        }
+        self.bucket_config = config.clone();
+        let _ = config.save(&self.db);
+        self.sync_running = true;
+        self.set_status("Contacting the bucket…", StatusKind::Info, cx);
+        self.bucket
+            .sync(config, self.db.clone(), self.paths.library_dir.clone());
+    }
+
+    pub(crate) fn test_connection(&mut self, cx: &mut Context<Self>) {
+        let config = self.collect_bucket_config(cx);
+        if let Err(message) = config.validate() {
+            self.set_status(message, StatusKind::Error, cx);
+            return;
+        }
+        self.set_status("Testing the bucket connection…", StatusKind::Info, cx);
+        self.bucket.test_connection(config);
+    }
+
+    pub(crate) fn pick_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The native file dialog runs its own event loop. Calling it directly
+        // from a click handler would re-enter the app while GPUI still holds a
+        // mutable borrow, so open it from a task instead.
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = rfd::AsyncFileDialog::new()
+                .add_filter("PDF", &["pdf"])
+                .pick_files()
+                .await;
+            let Some(files) = picked else {
+                return;
+            };
+            let paths: Vec<PathBuf> = files
+                .into_iter()
+                .map(|file| file.path().to_path_buf())
+                .collect();
+            let _ = this.update_in(cx, |app, window, cx| app.import_paths(paths, window, cx));
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_file_drop(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.import_paths(paths.paths().to_vec(), window, cx);
+    }
+
+    pub(crate) fn import_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pdfs: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|path| {
+                path.extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+            })
+            .collect();
+        if pdfs.is_empty() {
+            self.set_status("Drop a PDF file to add it.", StatusKind::Info, cx);
+            return;
+        }
+        for path in pdfs {
+            let library_dir = self.paths.library_dir.clone();
+            let db = self.db.clone();
+            let display_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string());
+            cx.spawn_in(window, async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { import_pdf_file(&path, &library_dir, &db) })
+                    .await;
+                let _ = this.update_in(cx, |app, window, cx| match result {
+                    Ok(document) => {
+                        app.reload_library();
+                        app.open_document(document, window, cx);
+                    }
+                    Err(error) => {
+                        app.set_status(
+                            format!("Could not import {display_name}: {error:#}"),
+                            StatusKind::Error,
+                            cx,
+                        );
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn begin_selection(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(reader) = self.reader.as_mut() {
+            reader.selection = Some(Selection {
+                anchor: index,
+                head: index,
+            });
+            reader.selecting = true;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn extend_selection(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(reader) = self.reader.as_mut()
+            && reader.selecting
+            && let Some(selection) = reader.selection.as_mut()
+            && selection.head != index
+        {
+            selection.head = index;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn end_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(reader) = self.reader.as_mut()
+            && reader.selecting
+        {
+            reader.selecting = false;
+            cx.notify();
+        }
+    }
+
+    fn handle_copy_selection(
+        &mut self,
+        _: &CopySelection,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_selection(cx);
+    }
+
+    pub(crate) fn on_copy_click(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_selection(cx);
+    }
+
+    pub(crate) fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        let copied = {
+            let Some(reader) = self.reader.as_ref() else {
+                return;
+            };
+            let Some(selection) = reader.selection else {
+                return;
+            };
+            let (start, end) = selection.range();
+            selection_text(&reader.text, start, end)
+        };
+        if copied.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+        self.set_status(
+            format!("Copied {} characters", copied.chars().count()),
+            StatusKind::Success,
+            cx,
+        );
+    }
+
+    /// Turn pages when a scroll gesture reaches the edge of the current page.
+    pub(crate) fn handle_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let turn = {
+            let Some(reader) = self.reader.as_mut() else {
+                return;
+            };
+            let now = Instant::now();
+            if reader
+                .last_scroll_turn
+                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(450))
+            {
+                return;
+            }
+            let delta_y = match event.delta {
+                ScrollDelta::Pixels(point) => f32::from(point.y),
+                ScrollDelta::Lines(point) => point.y * 40.0,
+            };
+            if delta_y == 0.0 {
+                return;
+            }
+            let offset = reader.scroll_handle.offset().y;
+            let max = reader.scroll_handle.max_offset().y;
+            let at_top = offset >= px(-1.);
+            let at_bottom = offset <= -max + px(1.);
+            if (delta_y < 0.0 && at_bottom) || (delta_y > 0.0 && at_top) {
+                reader.last_scroll_turn = Some(now);
+                Some(if delta_y < 0.0 { 1 } else { -1 })
+            } else {
+                None
+            }
+        };
+        if let Some(delta) = turn {
+            self.change_page(delta, window, cx);
+        }
+    }
+
+    fn handle_next_page(&mut self, _: &NextPage, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_page(1, window, cx);
+    }
+
+    fn handle_prev_page(&mut self, _: &PrevPage, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_page(-1, window, cx);
+    }
+
+    fn handle_first_page(&mut self, _: &FirstPage, window: &mut Window, cx: &mut Context<Self>) {
+        self.jump_to_page(0, window, cx);
+    }
+
+    fn handle_last_page(&mut self, _: &LastPage, window: &mut Window, cx: &mut Context<Self>) {
+        self.jump_to_page(u32::MAX, window, cx);
+    }
+
+    fn handle_zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_zoom(1.18, window, cx);
+    }
+
+    fn handle_zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_zoom(0.85, window, cx);
+    }
+
+    fn handle_zoom_reset(&mut self, _: &ZoomReset, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_zoom(window, cx);
+    }
+
+    fn handle_toggle_bookmark(
+        &mut self,
+        _: &ToggleBookmark,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_bookmark(cx);
+    }
+
+    fn handle_toggle_bookmarks_panel(
+        &mut self,
+        _: &ToggleBookmarksPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_sidebar(SidebarTab::Bookmarks, window, cx);
+    }
+
+    fn handle_toggle_contents_panel(
+        &mut self,
+        _: &ToggleContentsPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_sidebar(SidebarTab::Contents, window, cx);
+    }
+
+    pub(crate) fn toggle_sidebar(
+        &mut self,
+        tab: SidebarTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        if reader.show_sidebar && reader.sidebar_tab == tab {
+            reader.show_sidebar = false;
+        } else {
+            reader.show_sidebar = true;
+            reader.sidebar_tab = tab;
+        }
+        reader.requested_width = 0;
+        self.request_page_render(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn switch_sidebar_tab(
+        &mut self,
+        tab: SidebarTab,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        if reader.sidebar_tab != tab {
+            reader.sidebar_tab = tab;
+            reader.show_sidebar = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_bookmark(&mut self, cx: &mut Context<Self>) {
+        let Some(reader) = self.reader.as_ref() else {
+            return;
+        };
+        let document_id = reader.document.id.clone();
+        let page = reader.page;
+        match self.db.toggle_bookmark(&document_id, page) {
+            Ok(true) => self.set_status(
+                format!("Bookmarked page {}", page + 1),
+                StatusKind::Success,
+                cx,
+            ),
+            Ok(false) => self.set_status(
+                format!("Removed bookmark on page {}", page + 1),
+                StatusKind::Info,
+                cx,
+            ),
+            Err(error) => self.set_status(
+                format!("Could not update bookmark: {error}"),
+                StatusKind::Error,
+                cx,
+            ),
+        }
+        self.reload_bookmarks();
+    }
+
+    pub(crate) fn remove_bookmark(&mut self, page: u32, cx: &mut Context<Self>) {
+        let Some(reader) = self.reader.as_ref() else {
+            return;
+        };
+        let document_id = reader.document.id.clone();
+        if let Err(error) = self.db.remove_bookmark(&document_id, page) {
+            self.set_status(
+                format!("Could not remove bookmark: {error}"),
+                StatusKind::Error,
+                cx,
+            );
+            return;
+        }
+        self.reload_bookmarks();
+    }
+
+    fn reload_bookmarks(&mut self) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        reader.bookmarks = self.db.bookmarks(&reader.document.id).unwrap_or_default();
+    }
+
+    fn handle_open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_pdf(window, cx);
+    }
+
+    fn handle_open_settings(
+        &mut self,
+        _: &OpenSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings(window, cx);
+    }
+
+    fn handle_sync_action(&mut self, _: &SyncNow, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_sync(window, cx);
+    }
+
+    fn handle_back(&mut self, _: &BackToLibrary, window: &mut Window, cx: &mut Context<Self>) {
+        self.back_to_library(window, cx);
+    }
+
+    fn handle_toggle_fullscreen(
+        &mut self,
+        _: &ToggleFullscreen,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        window.toggle_fullscreen();
+    }
+
+    fn handle_quit(&mut self, _: &Quit, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.quit();
+    }
+}
+
+impl Render for GenesisApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match self.view {
+            View::Library => self.render_library(window, cx).into_any_element(),
+            View::Reader => self.render_reader(window, cx).into_any_element(),
+            View::Settings => self.render_settings(window, cx).into_any_element(),
+        };
+
+        let key_context = match self.view {
+            View::Library => "Library",
+            View::Reader => "Reader",
+            View::Settings => "Settings",
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(theme::paper())
+            .font_family(theme::MONO)
+            .text_color(theme::ink())
+            .key_context(key_context)
+            .track_focus(&self.focus_handle)
+            .on_drop(cx.listener(Self::handle_file_drop))
+            .on_action(cx.listener(Self::handle_next_page))
+            .on_action(cx.listener(Self::handle_prev_page))
+            .on_action(cx.listener(Self::handle_first_page))
+            .on_action(cx.listener(Self::handle_last_page))
+            .on_action(cx.listener(Self::handle_zoom_in))
+            .on_action(cx.listener(Self::handle_zoom_out))
+            .on_action(cx.listener(Self::handle_zoom_reset))
+            .on_action(cx.listener(Self::handle_toggle_bookmark))
+            .on_action(cx.listener(Self::handle_toggle_bookmarks_panel))
+            .on_action(cx.listener(Self::handle_toggle_contents_panel))
+            .on_action(cx.listener(Self::handle_copy_selection))
+            .on_action(cx.listener(Self::handle_open_file))
+            .on_action(cx.listener(Self::handle_open_settings))
+            .on_action(cx.listener(Self::handle_sync_action))
+            .on_action(cx.listener(Self::handle_back))
+            .on_action(cx.listener(Self::handle_toggle_fullscreen))
+            .on_action(cx.listener(Self::handle_quit))
+            .child(content)
+    }
+}
+
+fn file_url_to_path(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let decoded = urlencoding::decode(rest).ok()?;
+    Some(PathBuf::from(decoded.into_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_url_to_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn file_urls_become_paths() {
+        assert_eq!(
+            file_url_to_path("file:///Users/me/My%20Book.pdf"),
+            Some(PathBuf::from("/Users/me/My Book.pdf"))
+        );
+        assert_eq!(
+            file_url_to_path("file://localhost/tmp/a.pdf"),
+            Some(PathBuf::from("/tmp/a.pdf"))
+        );
+        assert_eq!(file_url_to_path("https://example.com/a.pdf"), None);
+    }
+}

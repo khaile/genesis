@@ -1,0 +1,370 @@
+//! The library: every PDF this reader knows about.
+
+use gpui::{
+    ClickEvent, Context, Div, ImageSource, ObjectFit, Stateful, Window, div, img, prelude::*, px,
+    relative,
+};
+
+use crate::{
+    app::{GenesisApp, View},
+    components::{Button, eyebrow},
+    theme,
+};
+
+impl GenesisApp {
+    pub(crate) fn render_library(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let syncing = self.sync_running;
+        let has_bucket = !self.bucket_config.bucket.is_empty();
+
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(self.library_header(syncing, has_bucket, cx));
+
+        if self.library.is_empty() {
+            page = page.child(self.empty_library(cx));
+        } else {
+            let mut list = div()
+                .id("library-list")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(48.))
+                .pb(px(40.));
+            for index in 0..self.library.len() {
+                list = list.child(self.library_row(index, cx));
+            }
+            page = page.child(list);
+        }
+
+        page.child(self.status_bar("⌘O open · ⌘S sync · ⌘, settings · drop a PDF anywhere"))
+    }
+
+    fn library_header(&mut self, syncing: bool, has_bucket: bool, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_end()
+            .justify_between()
+            .px(px(48.))
+            .pt(px(38.))
+            .pb(px(22.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_family(theme::SERIF)
+                            .text_size(px(42.))
+                            .line_height(px(44.))
+                            .child("Genesis"),
+                    )
+                    .child(eyebrow("A quiet place to read PDFs")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::ghost("library-open", "Open PDF")
+                                    .on_click(cx.listener(Self::on_open_click)),
+                            )
+                            .child(
+                                Button::new(
+                                    "library-sync",
+                                    if syncing { "Syncing…" } else { "Sync bucket" },
+                                )
+                                .disabled(syncing)
+                                .on_click(cx.listener(Self::on_sync_click)),
+                            )
+                            .child(
+                                Button::ghost("library-settings", "Settings")
+                                    .on_click(cx.listener(Self::on_settings_click)),
+                            ),
+                    )
+                    .child(div().text_size(px(11.)).text_color(theme::faint()).child(
+                        if has_bucket {
+                            self.bucket_config.bucket_id()
+                        } else {
+                            "No bucket connected".to_string()
+                        },
+                    )),
+            )
+    }
+
+    fn library_row(&self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let entry = &self.library[index];
+        let document = &entry.document;
+        let reading = entry.reading;
+        let page_count = document.page_count.unwrap_or(0);
+        let opened = reading.updated_at > 0;
+        let progress = if page_count > 0 && opened {
+            ((reading.page as f32 + 1.0) / page_count as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let meta = match (page_count, opened) {
+            (count, true) if count > 0 => {
+                format!("Page {} of {count}", reading.page + 1)
+            }
+            (count, _) if count > 0 => format!("{count} pages"),
+            _ => "Not opened yet".to_string(),
+        };
+        let meta = if document.remote_key.is_some() {
+            format!("{meta} · synced")
+        } else {
+            meta
+        };
+        div()
+            .id(index)
+            .flex()
+            .items_center()
+            .gap(px(20.))
+            .py(px(18.))
+            .px(px(4.))
+            .border_b_1()
+            .border_color(theme::border())
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::surface()))
+            .on_click(cx.listener(
+                move |this: &mut GenesisApp,
+                      _: &ClickEvent,
+                      window: &mut Window,
+                      cx: &mut Context<GenesisApp>| {
+                    this.open_document_at(index, window, cx);
+                },
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(48.))
+                    .h(px(64.))
+                    .rounded(px(3.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::surface())
+                    .child(match self.thumbnails.get(&document.id) {
+                        Some(image) => img(ImageSource::Render(image.clone()))
+                            .object_fit(ObjectFit::Contain)
+                            .w_full()
+                            .h_full()
+                            .into_any_element(),
+                        None => pdf_file_icon().into_any_element(),
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_family(theme::SERIF)
+                            .text_size(px(23.))
+                            .line_height(px(26.))
+                            .child(document.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .text_size(px(12.))
+                            .text_color(theme::muted())
+                            .child(meta),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .w(px(84.))
+                            .h(px(3.))
+                            .rounded_full()
+                            .bg(theme::border())
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .w(relative(progress))
+                                    .bg(theme::accent()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .text_color(theme::faint())
+                            .child("›"),
+                    ),
+            )
+    }
+
+    fn empty_library(&mut self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_5()
+            .px(px(48.))
+            .child(
+                div()
+                    .font_family(theme::SERIF)
+                    .text_size(px(34.))
+                    .line_height(px(38.))
+                    .text_color(theme::ink())
+                    .child("Your reading room is empty."),
+            )
+            .child(
+                div()
+                    .max_w(px(420.))
+                    .text_center()
+                    .text_size(px(13.5))
+                    .line_height(px(21.))
+                    .text_color(theme::muted())
+                    .child(
+                        "Open a PDF from your computer, or connect a Hugging Face bucket to \
+                         bring your library along.",
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Button::primary("empty-open", "Open a PDF")
+                            .on_click(cx.listener(Self::on_open_click)),
+                    )
+                    .child(
+                        Button::new("empty-settings", "Connect a bucket")
+                            .on_click(cx.listener(Self::on_settings_click)),
+                    ),
+            )
+    }
+
+    pub(crate) fn open_document_at(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.library.get(index) else {
+            return;
+        };
+        let document = entry.document.clone();
+        self.open_document(document, window, cx);
+    }
+
+    pub(crate) fn on_open_click(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pick_pdf(window, cx);
+    }
+
+    pub(crate) fn on_sync_click(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_sync(window, cx);
+    }
+
+    pub(crate) fn on_settings_click(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings(window, cx);
+    }
+
+    pub(crate) fn on_back_click(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.back_to_library(window, cx);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn go_library(&mut self, cx: &mut Context<Self>) {
+        self.view = View::Library;
+        self.reader = None;
+        self.reload_library();
+        cx.notify();
+    }
+}
+
+/// A tiny document icon: a page with a bookmark ribbon and a few text lines.
+fn pdf_file_icon() -> Div {
+    div()
+        .relative()
+        .w(px(19.))
+        .h(px(24.))
+        .rounded(px(2.))
+        .bg(theme::surface())
+        .border_1()
+        .border_color(theme::ink().opacity(0.35))
+        .child(
+            div()
+                .absolute()
+                .top(px(0.))
+                .right(px(3.))
+                .w(px(5.))
+                .h(px(10.))
+                .bg(theme::accent()),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(11.))
+                .left(px(3.))
+                .w(px(8.))
+                .h(px(1.5))
+                .bg(theme::ink().opacity(0.45)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(15.))
+                .left(px(3.))
+                .w(px(11.))
+                .h(px(1.5))
+                .bg(theme::ink().opacity(0.3)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(19.))
+                .left(px(3.))
+                .w(px(6.))
+                .h(px(1.5))
+                .bg(theme::ink().opacity(0.2)),
+        )
+}

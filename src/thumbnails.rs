@@ -1,0 +1,150 @@
+//! First-page cover thumbnails for the library.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+};
+
+use anyhow::{Context, Result, anyhow};
+use gpui::RenderImage;
+use hayro::{
+    PixmapSettings, RenderCache, RenderSettings, hayro_interpret::InterpreterSettings,
+    hayro_syntax::Pdf, vello_cpu::color::palette::css::WHITE,
+};
+use tokio::sync::mpsc as async_mpsc;
+
+use crate::pdf::render_image_from_rgba;
+
+/// Rendered width of a cover. Displayed at ~46×56 logical pixels, so this
+/// leaves room for 2× displays.
+const THUMBNAIL_WIDTH: u32 = 160;
+
+#[derive(Clone)]
+pub struct Thumbnail {
+    pub document_id: String,
+    pub image: Arc<RenderImage>,
+}
+
+enum Request {
+    Load {
+        document_id: String,
+        path: PathBuf,
+        covers_dir: PathBuf,
+    },
+}
+
+/// Handle for asking the thumbnail worker for covers.
+#[derive(Clone)]
+pub struct ThumbnailService {
+    tx: mpsc::Sender<Request>,
+}
+
+/// Results produced by the thumbnail worker.
+pub struct ThumbnailEvents {
+    rx: async_mpsc::UnboundedReceiver<Thumbnail>,
+}
+
+impl ThumbnailService {
+    pub fn start() -> (Self, ThumbnailEvents) {
+        let (request_tx, request_rx) = mpsc::channel();
+        let (event_tx, event_rx) = async_mpsc::unbounded_channel();
+        std::thread::Builder::new()
+            .name("genesis-thumbnails".to_string())
+            .spawn(move || worker(request_rx, event_tx))
+            .expect("failed to spawn the thumbnail thread");
+        (Self { tx: request_tx }, ThumbnailEvents { rx: event_rx })
+    }
+
+    pub fn request(&self, document_id: &str, path: PathBuf, covers_dir: PathBuf) {
+        let _ = self.tx.send(Request::Load {
+            document_id: document_id.to_string(),
+            path,
+            covers_dir,
+        });
+    }
+}
+
+impl ThumbnailEvents {
+    pub async fn next(&mut self) -> Option<Thumbnail> {
+        self.rx.recv().await
+    }
+}
+
+fn worker(requests: mpsc::Receiver<Request>, events: async_mpsc::UnboundedSender<Thumbnail>) {
+    while let Ok(Request::Load {
+        document_id,
+        path,
+        covers_dir,
+    }) = requests.recv()
+    {
+        tracing::debug!(%document_id, path = %path.display(), "rendering cover thumbnail");
+        match load_thumbnail(&document_id, &path, &covers_dir) {
+            Ok(image) => {
+                tracing::debug!(%document_id, "cover thumbnail ready");
+                let _ = events.send(Thumbnail { document_id, image });
+            }
+            Err(error) => {
+                tracing::warn!(%document_id, %error, "could not render a cover thumbnail");
+            }
+        }
+    }
+}
+
+fn load_thumbnail(document_id: &str, path: &Path, covers_dir: &Path) -> Result<Arc<RenderImage>> {
+    let cache_path = covers_dir.join(format!("{document_id}.png"));
+    if cache_path.exists() {
+        return load_cached(&cache_path);
+    }
+
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let pdf = Pdf::new(bytes).map_err(|error| anyhow!("parsing PDF: {error}"))?;
+    let pages = pdf.pages();
+    let page = pages
+        .first()
+        .ok_or_else(|| anyhow!("the PDF has no pages"))?;
+    let (page_width, _) = page.render_dimensions();
+    if page_width <= 0.0 {
+        return Err(anyhow!("the first page has an empty size"));
+    }
+    let scale = THUMBNAIL_WIDTH as f32 / page_width;
+    let settings = InterpreterSettings::default();
+    let render_settings = RenderSettings::default();
+    let pixmap = hayro::render(
+        page,
+        &RenderCache::new(),
+        &settings,
+        &render_settings,
+        &PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: WHITE,
+        },
+    );
+    let image = render_image_from_rgba(
+        pixmap.width() as u32,
+        pixmap.height() as u32,
+        pixmap.data_as_u8_slice(),
+    )
+    .ok_or_else(|| anyhow!("invalid thumbnail pixels"))?;
+
+    // Cache the RGBA pixels as PNG. The page is opaque (white background), so
+    // premultiplied alpha is not a problem here.
+    if let Some(buffer) = image::RgbaImage::from_raw(
+        pixmap.width() as u32,
+        pixmap.height() as u32,
+        pixmap.data_as_u8_slice().to_vec(),
+    ) && let Err(error) = buffer.save_with_format(&cache_path, image::ImageFormat::Png)
+    {
+        tracing::warn!(%error, "could not cache the cover thumbnail");
+    }
+    Ok(image)
+}
+
+fn load_cached(path: &Path) -> Result<Arc<RenderImage>> {
+    let bytes = std::fs::read(path)?;
+    let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?;
+    let rgba = decoded.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    render_image_from_rgba(width, height, rgba.as_raw())
+        .ok_or_else(|| anyhow!("invalid cached thumbnail"))
+}

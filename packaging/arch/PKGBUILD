@@ -1,0 +1,53 @@
+# Maintainer: Genesis contributors
+#
+# Builds the current checkout. Run from this directory:
+#
+#   cd packaging/arch
+#   makepkg -si
+#
+pkgname=genesis-pdf-reader
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="A quiet, local-first PDF reader with Hugging Face Storage Bucket sync"
+arch=('x86_64' 'aarch64')
+url=""
+license=('MIT')
+depends=(
+  'fontconfig'
+  'freetype2'
+  'wayland'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'libxcb'
+  'xcb-util'
+  'libx11'
+  'vulkan-icd-loader'
+  'mesa'
+)
+makedepends=(
+  'rust'
+  'clang'
+  'cmake'
+  'pkgconf'
+  'wayland-protocols'
+  'vulkan-headers'
+)
+source=()
+sha256sums=()
+
+_root="$(realpath "$startdir/../..")"
+
+build() {
+  cd "$_root"
+  cargo build --release --locked
+}
+
+package() {
+  cd "$_root"
+  install -Dm755 target/release/genesis "$pkgdir/usr/bin/genesis"
+  install -Dm644 packaging/genesis.desktop \
+    "$pkgdir/usr/share/applications/genesis.desktop"
+  install -Dm644 assets/logo/genesis-icon-256.png \
+    "$pkgdir/usr/share/icons/hicolor/256x256/apps/genesis.png"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

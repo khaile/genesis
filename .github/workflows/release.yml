@@ -1,0 +1,148 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macOS (universal)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Metal toolchain
+        run: |
+          if xcodebuild -showComponent MetalToolchain 2>/dev/null | grep -q 'Status: uninstalled'; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+
+      - name: Build both architectures
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Package Genesis.app
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          APP="dist/Genesis.app"
+          ICONSET="dist/AppIcon.iconset"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$ICONSET"
+
+          lipo -create -output "$APP/Contents/MacOS/genesis" \
+            target/aarch64-apple-darwin/release/genesis \
+            target/x86_64-apple-darwin/release/genesis
+
+          for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" assets/logo/genesis-icon.png \
+              --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+            sips -z "$((size * 2))" "$((size * 2))" assets/logo/genesis-icon.png \
+              --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+
+          sed -e "s/__VERSION__/${VERSION}/g" packaging/Info.plist \
+            > "$APP/Contents/Info.plist"
+
+          codesign --force --deep --sign - "$APP"
+          ditto -c -k --keepParent "$APP" \
+            "dist/genesis-${GITHUB_REF_NAME}-macos-universal.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: genesis-macos-universal
+          path: dist/genesis-*-macos-universal.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config \
+            libfontconfig1-dev libfreetype6-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shm0-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev libxcb-composite0-dev libxcb-util-dev \
+            libvulkan-dev libegl1-mesa-dev libgl1-mesa-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-${{ matrix.arch }}
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          NAME="genesis-${VERSION}-${{ matrix.target }}"
+          mkdir -p "dist/$NAME/share/applications" \
+                   "dist/$NAME/share/icons/hicolor/256x256/apps"
+          install -Dm755 target/release/genesis "dist/$NAME/genesis"
+          cp README.md LICENSE "dist/$NAME/"
+          cp packaging/genesis.desktop "dist/$NAME/share/applications/"
+          cp assets/logo/genesis-icon-256.png \
+            "dist/$NAME/share/icons/hicolor/256x256/apps/genesis.png"
+          install -Dm755 packaging/install.sh "dist/$NAME/install.sh"
+          tar -czf "dist/$NAME.tar.gz" -C dist "$NAME"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: genesis-linux-${{ matrix.arch }}
+          path: dist/genesis-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [macos, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

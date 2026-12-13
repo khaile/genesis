@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Genesis
+GenericName=PDF Reader
+Comment=A quiet, local-first PDF reader
+Exec=genesis %f
+Icon=genesis
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;

@@ -1,0 +1,181 @@
+use anyhow::Result;
+
+use crate::db::Db;
+
+const KEY_NAMESPACE: &str = "bucket.namespace";
+const KEY_BUCKET: &str = "bucket.name";
+const KEY_PREFIX: &str = "bucket.prefix";
+const KEY_ACCESS_KEY: &str = "bucket.access_key";
+const KEY_SECRET_KEY: &str = "bucket.secret_key";
+
+pub const DEFAULT_PREFIX: &str = "pdfs";
+
+/// Connection settings for a Hugging Face Storage Bucket.
+///
+/// Buckets speak the S3 protocol through `https://<namespace>.s3.hf.co`. The
+/// access key/secret pair is generated from a Hugging Face token ("Generate S3
+/// credentials" in the token settings menu).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BucketConfig {
+    /// Hugging Face user or organization that owns the bucket.
+    pub namespace: String,
+    /// Bucket name, without the namespace.
+    pub bucket: String,
+    /// Folder prefix inside the bucket used for PDFs.
+    pub prefix: String,
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+impl BucketConfig {
+    /// Read the stored configuration, then apply environment overrides.
+    ///
+    /// - `HF_BUCKET` (`namespace/bucket`) or `GENESIS_BUCKET`
+    /// - `HF_S3_ACCESS_KEY`, `HF_S3_SECRET_KEY`
+    pub fn load(db: &Db) -> Result<Self> {
+        let mut config = Self::from_db(db)?;
+
+        if let Ok(value) = std::env::var("HF_BUCKET").or_else(|_| std::env::var("GENESIS_BUCKET"))
+            && let Some((namespace, bucket)) = value.split_once('/')
+        {
+            config.namespace = namespace.trim().to_string();
+            config.bucket = bucket.trim().to_string();
+        }
+        if let Ok(value) = std::env::var("HF_S3_ACCESS_KEY") {
+            config.access_key = value;
+        }
+        if let Ok(value) = std::env::var("HF_S3_SECRET_KEY") {
+            config.secret_key = value;
+        }
+        Ok(config)
+    }
+
+    pub fn from_db(db: &Db) -> Result<Self> {
+        Ok(Self {
+            namespace: db.setting(KEY_NAMESPACE)?.unwrap_or_default(),
+            bucket: db.setting(KEY_BUCKET)?.unwrap_or_default(),
+            prefix: db
+                .setting(KEY_PREFIX)?
+                .unwrap_or_else(|| DEFAULT_PREFIX.to_string()),
+            access_key: db.setting(KEY_ACCESS_KEY)?.unwrap_or_default(),
+            secret_key: db.setting(KEY_SECRET_KEY)?.unwrap_or_default(),
+        })
+    }
+
+    pub fn save(&self, db: &Db) -> Result<()> {
+        db.set_setting(KEY_NAMESPACE, self.namespace.trim())?;
+        db.set_setting(KEY_BUCKET, self.bucket.trim())?;
+        db.set_setting(KEY_PREFIX, &normalize_prefix(&self.prefix))?;
+        db.set_setting(KEY_ACCESS_KEY, self.access_key.trim())?;
+        db.set_setting(KEY_SECRET_KEY, self.secret_key.trim())?;
+        Ok(())
+    }
+
+    /// The namespace-scoped S3 endpoint used by every request.
+    pub fn endpoint(&self) -> String {
+        format!("https://{}.s3.hf.co", self.namespace.trim())
+    }
+
+    /// Normalized object prefix (no leading or trailing slash; empty means root).
+    pub fn normalized_prefix(&self) -> String {
+        normalize_prefix(&self.prefix)
+    }
+
+    /// Full object key for a file name.
+    pub fn object_key(&self, file_name: &str) -> String {
+        let prefix = self.normalized_prefix();
+        let file_name = file_name.trim_start_matches('/');
+        if prefix.is_empty() {
+            file_name.to_string()
+        } else {
+            format!("{prefix}/{file_name}")
+        }
+    }
+
+    /// Human-readable `namespace/bucket` identifier.
+    pub fn bucket_id(&self) -> String {
+        format!("{}/{}", self.namespace.trim(), self.bucket.trim())
+    }
+
+    /// Check that every field required to talk to the bucket is present.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.namespace.trim().is_empty() {
+            return Err("Bucket namespace is missing (your Hugging Face user or org).".into());
+        }
+        if self.bucket.trim().is_empty() {
+            return Err("Bucket name is missing.".into());
+        }
+        if self.access_key.trim().is_empty() || self.secret_key.trim().is_empty() {
+            return Err(
+                "S3 credentials are missing. Generate them from a Hugging Face token and paste \
+                 the access key and secret."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+pub fn normalize_prefix(prefix: &str) -> String {
+    prefix.trim().trim_matches('/').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_is_normalized() {
+        assert_eq!(normalize_prefix("/pdfs/books/"), "pdfs/books");
+        assert_eq!(normalize_prefix("  "), "");
+    }
+
+    #[test]
+    fn object_keys_join_prefix_and_file_name() {
+        let config = BucketConfig {
+            prefix: "/pdfs/".into(),
+            ..Default::default()
+        };
+        assert_eq!(config.object_key("book.pdf"), "pdfs/book.pdf");
+        assert_eq!(config.object_key("/book.pdf"), "pdfs/book.pdf");
+
+        let root = BucketConfig::default();
+        assert_eq!(root.object_key("book.pdf"), "book.pdf");
+    }
+
+    #[test]
+    fn endpoint_is_namespace_scoped() {
+        let config = BucketConfig {
+            namespace: "khai".into(),
+            ..Default::default()
+        };
+        assert_eq!(config.endpoint(), "https://khai.s3.hf.co");
+    }
+
+    #[test]
+    fn validation_reports_missing_fields() {
+        assert!(BucketConfig::default().validate().is_err());
+        let config = BucketConfig {
+            namespace: "khai".into(),
+            bucket: "books".into(),
+            access_key: "HFAK".into(),
+            secret_key: "secret".into(),
+            ..Default::default()
+        };
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn config_round_trips_through_the_database() {
+        let db = Db::open_in_memory().unwrap();
+        let config = BucketConfig {
+            namespace: "khai".into(),
+            bucket: "books".into(),
+            prefix: "library".into(),
+            access_key: "HFAK".into(),
+            secret_key: "secret".into(),
+        };
+        config.save(&db).unwrap();
+        assert_eq!(BucketConfig::from_db(&db).unwrap(), config);
+    }
+}
