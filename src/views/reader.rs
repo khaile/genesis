@@ -1,11 +1,13 @@
 //! The page reader.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, rc::Rc, sync::Arc};
 
 use gpui_kit::{
-    Bounds, Canvas, ClickEvent, Context, Corners, CursorStyle, DispatchPhase, Div, Entity,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, Window,
+    Axis, Bounds, Canvas, ClickEvent, Context, Corners, CursorStyle, DispatchPhase, Div,
+    DragMoveEvent, Entity, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, RenderImage, Window,
     assets::IconName,
+    base::{HandleEdge, ResizeHandleState, resize_handle},
     canvas,
     component::{
         Disableable as _, Icon, Selectable as _, Sizable as _,
@@ -20,7 +22,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    app::{GenesisApp, READER_PADDING, SIDEBAR_WIDTH, SidebarTab},
+    app::{GenesisApp, READER_PADDING, SidebarTab},
     components::eyebrow,
     db::Bookmark,
     text_layer::TextGlyph,
@@ -49,11 +51,16 @@ impl GenesisApp {
         let toc = reader.toc.clone();
         let sidebar_tab = reader.sidebar_tab;
         let show_sidebar = reader.show_sidebar;
+        let stored_sidebar_width = reader.sidebar_width;
         let scroll_id = format!("reader-scroll-{page}");
         let is_bookmarked = bookmarks.iter().any(|bookmark| bookmark.page == page);
 
         let viewport = f32::from(window.bounds().size.width);
-        let sidebar_width = if show_sidebar { SIDEBAR_WIDTH } else { 0.0 };
+        let sidebar_width = if show_sidebar {
+            stored_sidebar_width
+        } else {
+            0.0
+        };
         let placeholder_width = if display_width > 0.0 {
             display_width
         } else {
@@ -168,7 +175,16 @@ impl GenesisApp {
             page_scroll
         };
 
-        let sidebar = show_sidebar.then(|| self.sidebar(&toc, &bookmarks, sidebar_tab, page, cx));
+        let sidebar = show_sidebar.then(|| {
+            self.sidebar(
+                &toc,
+                &bookmarks,
+                sidebar_tab,
+                page,
+                stored_sidebar_width,
+                cx,
+            )
+        });
 
         div()
             .key_context("Reader")
@@ -332,6 +348,11 @@ impl GenesisApp {
                     .flex()
                     .flex_1()
                     .min_h_0()
+                    .on_drag_move::<SidebarResize>(cx.listener(
+                        |this, event: &DragMoveEvent<SidebarResize>, window, cx| {
+                            this.resize_sidebar(f32::from(event.event.position.x), window, cx);
+                        },
+                    ))
                     .children(sidebar)
                     .child(page_scroll),
             )
@@ -346,6 +367,7 @@ impl GenesisApp {
         bookmarks: &[Bookmark],
         tab: SidebarTab,
         current_page: u32,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> Div {
         let contents_active = tab == SidebarTab::Contents;
@@ -377,7 +399,8 @@ impl GenesisApp {
         };
 
         div()
-            .w(px(SIDEBAR_WIDTH))
+            .relative()
+            .w(px(width))
             .flex_none()
             .h_full()
             .flex()
@@ -410,6 +433,22 @@ impl GenesisApp {
                     .overflow_y_scrollbar()
                     .p(px(8.))
                     .child(body),
+            )
+            // Last child so the handle paints above the list and its
+            // scrollbar; otherwise the scrollbar owns the hover and the
+            // resize cursor never appears on the sidebar edge.
+            .child(
+                resize_handle("sidebar-resize", Axis::Horizontal)
+                    .inside(HandleEdge::Trailing)
+                    .with_appearance(Rc::new(|handle, _, _| {
+                        let color = match handle.state() {
+                            ResizeHandleState::Idle => theme::border(),
+                            ResizeHandleState::Hovered => theme::accent_soft(0.55),
+                            _ => theme::accent_soft(0.9),
+                        };
+                        Some(div().h_full().w(px(1.)).bg(color).into_any_element())
+                    }))
+                    .on_drag(SidebarResize, |drag, _, _, cx| cx.new(|_| *drag)),
             )
     }
 
@@ -779,6 +818,16 @@ fn glyph_distance(glyph: &TextGlyph, x: f32, y: f32) -> f32 {
     (center_y - y).abs() * 4.0 + horizontal + (center_x - x).abs() * 0.05
 }
 
+/// Drag payload for the sidebar's resize handle.
+#[derive(Clone, Copy)]
+struct SidebarResize;
+
+impl Render for SidebarResize {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
 /// Which outline entries are visible with the given entries collapsed.
 ///
 /// A collapsed entry hides the entries that follow it at a greater depth,
@@ -821,7 +870,7 @@ fn active_toc_entry(toc: &[TocEntry], current_page: u32, selected: Option<usize>
         .enumerate()
         .filter(|(_, entry)| entry.page.is_some_and(|page| page <= current_page))
         .map(|(index, _)| index)
-        .last()
+        .next_back()
 }
 
 #[cfg(test)]

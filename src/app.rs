@@ -37,8 +37,20 @@ use crate::{
     toc::TocEntry,
 };
 
-/// Width of the reader's contents/bookmarks sidebar.
+/// Default width of the reader's contents/bookmarks sidebar.
 pub(crate) const SIDEBAR_WIDTH: f32 = 288.0;
+
+/// Narrowest the reader's sidebar can be dragged to.
+pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 180.0;
+
+/// Keep the reading area at least this wide when the sidebar is dragged out.
+const READER_MIN_WIDTH: f32 = 320.0;
+
+/// Clamp a dragged sidebar edge at window x-coordinate `x` to sensible bounds.
+fn clamp_sidebar_width(x: f32, viewport: f32) -> f32 {
+    let max = (viewport - READER_PADDING - READER_MIN_WIDTH).max(SIDEBAR_MIN_WIDTH);
+    x.clamp(SIDEBAR_MIN_WIDTH, max)
+}
 
 /// Number of library entries shown per page.
 pub(crate) const LIBRARY_PAGE_SIZE: usize = 10;
@@ -164,6 +176,8 @@ pub(crate) struct ReaderState {
     prefetched_around: Option<(u32, u32)>,
     pub sidebar_tab: SidebarTab,
     pub show_sidebar: bool,
+    /// Width of the sidebar when shown, in logical pixels.
+    pub sidebar_width: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -552,6 +566,7 @@ impl GenesisApp {
             prefetched_around: None,
             sidebar_tab: SidebarTab::Contents,
             show_sidebar: false,
+            sidebar_width: SIDEBAR_WIDTH,
         });
         self.view = View::Reader;
         self.persist_progress();
@@ -569,7 +584,7 @@ impl GenesisApp {
         };
         let viewport_width = f32::from(window.bounds().size.width);
         let sidebar_width = if reader.show_sidebar {
-            SIDEBAR_WIDTH
+            reader.sidebar_width
         } else {
             0.0
         };
@@ -756,7 +771,7 @@ impl GenesisApp {
         };
         let viewport_width = f32::from(window.bounds().size.width);
         let sidebar_width = if reader.show_sidebar {
-            SIDEBAR_WIDTH
+            reader.sidebar_width
         } else {
             0.0
         };
@@ -1305,6 +1320,25 @@ impl GenesisApp {
         cx.notify();
     }
 
+    /// Resize the sidebar as its edge is dragged to window x-coordinate `x`.
+    pub(crate) fn resize_sidebar(&mut self, x: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let viewport = f32::from(window.bounds().size.width);
+        let width = clamp_sidebar_width(x, viewport);
+        {
+            let Some(reader) = self.reader.as_mut() else {
+                return;
+            };
+            if (reader.sidebar_width - width).abs() < 0.5 {
+                return;
+            }
+            reader.sidebar_width = width;
+        }
+        // Only re-render the page once the width has moved enough to matter;
+        // the sidebar itself follows the pointer on every frame.
+        self.handle_resize(window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn switch_sidebar_tab(
         &mut self,
         tab: SidebarTab,
@@ -1527,8 +1561,21 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::file_url_to_path;
+    use super::{READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, file_url_to_path};
     use std::path::PathBuf;
+
+    #[test]
+    fn sidebar_width_stays_within_bounds() {
+        assert_eq!(clamp_sidebar_width(20.0, 1400.0), SIDEBAR_MIN_WIDTH);
+        assert_eq!(clamp_sidebar_width(320.0, 1400.0), 320.0);
+        // Leave at least 320px of reading area plus the page padding.
+        assert_eq!(
+            clamp_sidebar_width(1200.0, 1400.0),
+            1400.0 - READER_PADDING - 320.0
+        );
+        // On a tiny window the minimum wins over the reading area.
+        assert_eq!(clamp_sidebar_width(500.0, 400.0), SIDEBAR_MIN_WIDTH);
+    }
 
     #[test]
     fn file_urls_become_paths() {
