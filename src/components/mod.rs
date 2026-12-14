@@ -1,5 +1,14 @@
-pub mod button;
-pub mod text_input;
+//! Small shared UI helpers.
 
-pub use button::{Button, ButtonVariant, eyebrow};
-pub use text_input::TextInput;
+use gpui_kit::{Div, SharedString, div, prelude::*, px};
+
+use crate::theme;
+
+/// A small uppercase label used above sections and fields.
+pub fn eyebrow(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(10.5))
+        .font_weight(theme::WEIGHT_SEMIBOLD)
+        .text_color(theme::faint())
+        .child(text.into())
+}

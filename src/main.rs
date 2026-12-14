@@ -1,10 +1,9 @@
 use std::{borrow::Cow, path::PathBuf};
 
-use gpui::{
+use gpui_kit::{
     App, Bounds, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds, WindowOptions,
     prelude::*, px, size,
 };
-use gpui_platform::application;
 
 use genesis::{
     app::{
@@ -40,7 +39,7 @@ fn main() {
     let paths = AppPaths::discover().expect("could not set up application directories");
     let db = Db::open(&paths.db_path).expect("could not open the library database");
 
-    let platform = application();
+    let platform = gpui_kit::application().with_assets(genesis::assets::AppAssets);
     platform.on_open_urls(move |urls| {
         for url in urls {
             let _ = open_tx.send(url);
@@ -48,6 +47,8 @@ fn main() {
     });
     platform.run(move |cx: &mut App| {
         load_fonts(cx);
+        gpui_kit::init(cx);
+        genesis::theme::init(cx);
         cx.bind_keys(key_bindings());
         cx.set_menus([
             Menu::new("Genesis").items([
@@ -75,7 +76,7 @@ fn main() {
         .detach();
 
         let bounds = Bounds::centered(None, size(px(1120.), px(780.)), cx);
-        cx.open_window(
+        gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -85,6 +86,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
+            cx,
             move |window, cx| {
                 cx.new(|cx| {
                     GenesisApp::new(

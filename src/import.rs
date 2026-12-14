@@ -38,6 +38,18 @@ pub fn import_pdf_bytes(
             .with_context(|| format!("moving into {}", target.display()))?;
     }
 
+    // Re-importing an existing document must not overwrite the title (or
+    // reading state) derived from its original file name with the hash name.
+    if let Some(mut existing) = db.get_document(&id)? {
+        if existing.remote_key.is_none()
+            && let Some(key) = remote_key
+        {
+            db.set_remote_key(&id, Some(&key))?;
+            existing.remote_key = Some(key);
+        }
+        return Ok(existing);
+    }
+
     let size_bytes = bytes.len() as u64;
     let page_count = hayro::hayro_syntax::Pdf::new(bytes)
         .ok()
@@ -133,6 +145,27 @@ mod tests {
         assert_eq!(first.id, second.id);
         assert_eq!(first.page_count, Some(1));
         assert!(Path::new(&first.local_path).exists());
+        assert_eq!(db.list_library().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reimport_keeps_the_existing_title() {
+        let db = Db::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = tiny_pdf();
+
+        let first = import_pdf_bytes(
+            bytes.clone(),
+            "attention_is_all_you_need.pdf",
+            dir.path(),
+            &db,
+            None,
+        )
+        .unwrap();
+        let second = import_pdf_bytes(bytes, "4f2a9c1e.pdf", dir.path(), &db, None).unwrap();
+
+        assert_eq!(first.id, second.id);
+        assert_eq!(second.title, "attention is all you need");
         assert_eq!(db.list_library().unwrap().len(), 1);
     }
 

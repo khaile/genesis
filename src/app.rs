@@ -7,20 +7,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{
+use gpui_kit::{
     App, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, KeyBinding,
-    RenderImage, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Window, actions, div,
-    prelude::*, px,
+    RenderImage, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Window, actions,
+    component::input::InputState, div, prelude::*, px,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::{
-    components::TextInput,
     config::BucketConfig,
     db::{Bookmark, Db, Document, LibraryEntry},
     import::import_pdf_file,
     paths::AppPaths,
-    pdf::{PdfEvents, PdfRenderer, RenderOutcome},
+    pdf::{MAX_RENDER_WIDTH, PdfEvents, PdfRenderer, RenderOutcome},
     sync::{BucketSync, SyncEvent, SyncEvents},
     text_layer::{TextGlyph, selection_text},
     theme,
@@ -30,6 +29,13 @@ use crate::{
 
 /// Width of the reader's contents/bookmarks sidebar.
 pub(crate) const SIDEBAR_WIDTH: f32 = 288.0;
+
+/// Horizontal padding of the reader's page area (32px on each side).
+pub(crate) const READER_PADDING: f32 = 64.0;
+
+/// Zoom bounds, as a multiplier of the reading area's width.
+const MIN_ZOOM: f32 = 0.1;
+const MAX_ZOOM: f32 = 4.0;
 
 actions!(
     genesis,
@@ -54,9 +60,9 @@ actions!(
     ]
 );
 
-/// Key bindings for the whole app, including the text input's bindings.
+/// Key bindings for the whole app. The text inputs register their own.
 pub fn key_bindings() -> Vec<KeyBinding> {
-    let mut bindings = crate::components::text_input::key_bindings();
+    let mut bindings = Vec::new();
     bindings.extend([
         KeyBinding::new("cmd-o", OpenFile, None),
         KeyBinding::new("ctrl-o", OpenFile, None),
@@ -121,12 +127,18 @@ pub(crate) struct ReaderState {
     pub display_width: f32,
     pub display_height: f32,
     pub requested_width: u32,
+    pub requested_logical_width: f32,
     pub loading: bool,
     pub error: Option<String>,
     pub bookmarks: Vec<Bookmark>,
     pub toc: Vec<TocEntry>,
     pub scroll_handle: ScrollHandle,
     pub last_scroll_turn: Option<Instant>,
+    pub last_scroll_event: Option<Instant>,
+    /// Going back a page should land at the bottom of it.
+    scroll_to_bottom_pending: bool,
+    /// Direction of the last page turn: 1 forward, -1 backward, 0 none.
+    last_turn_direction: i64,
     pub text: Arc<Vec<TextGlyph>>,
     pub selection: Option<Selection>,
     pub selecting: bool,
@@ -160,11 +172,12 @@ impl Selection {
 }
 
 pub(crate) struct SettingsState {
-    pub namespace: Entity<TextInput>,
-    pub bucket: Entity<TextInput>,
-    pub prefix: Entity<TextInput>,
-    pub access_key: Entity<TextInput>,
-    pub secret_key: Entity<TextInput>,
+    pub namespace: Entity<InputState>,
+    pub bucket: Entity<InputState>,
+    pub prefix: Entity<InputState>,
+    pub access_key: Entity<InputState>,
+    pub secret_key: Entity<InputState>,
+    pub auto_sync: bool,
 }
 
 pub struct GenesisApp {
@@ -235,7 +248,34 @@ impl GenesisApp {
             app.import_paths(vec![path], window, cx);
         }
         app.enqueue_thumbnails();
+        if app.bucket_config.auto_sync && app.bucket_config.validate().is_ok() {
+            app.start_sync(window, cx);
+        }
+        app.spawn_auto_sync(window, cx);
         app
+    }
+
+    /// Re-run the bucket sync every few minutes while auto sync is on.
+    fn spawn_auto_sync(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(5 * 60))
+                    .await;
+                let updated = this.update_in(cx, |app, window, cx| {
+                    if app.bucket_config.auto_sync
+                        && !app.sync_running
+                        && app.bucket_config.validate().is_ok()
+                    {
+                        app.start_sync(window, cx);
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn spawn_render_pump(mut events: PdfEvents, window: &mut Window, cx: &mut Context<Self>) {
@@ -388,18 +428,22 @@ impl GenesisApp {
             document,
             page,
             page_count,
-            zoom: reading.zoom.clamp(0.5, 3.0),
+            zoom: reading.zoom.clamp(MIN_ZOOM, MAX_ZOOM),
             generation,
             image: None,
             display_width: 0.0,
             display_height: 0.0,
             requested_width: 0,
+            requested_logical_width: 0.0,
             loading: true,
             error: None,
             bookmarks,
             toc: Vec::new(),
             scroll_handle: ScrollHandle::new(),
             last_scroll_turn: None,
+            last_scroll_event: None,
+            scroll_to_bottom_pending: false,
+            last_turn_direction: 0,
             text: Arc::new(Vec::new()),
             selection: None,
             selecting: false,
@@ -427,11 +471,29 @@ impl GenesisApp {
         } else {
             0.0
         };
-        let available = (viewport_width - 128.0 - sidebar_width).clamp(320.0, 1600.0);
+        let available = (viewport_width - READER_PADDING - sidebar_width).max(320.0);
         let logical_width = available * reader.zoom;
         let scale = window.scale_factor();
-        let render_width = (logical_width * scale).round().clamp(64.0, 4096.0) as u32;
+        let render_width = (logical_width * scale)
+            .round()
+            .clamp(64.0, MAX_RENDER_WIDTH as f32) as u32;
+        // Lay the page out at its target width right away; the rendered bitmap
+        // may be capped below that on large windows or at high zoom.
+        let aspect = if reader.display_width > 0.0 && reader.display_height > 0.0 {
+            reader.display_height / reader.display_width
+        } else {
+            1.32
+        };
+        let logical_changed = (reader.display_width - logical_width).abs() > 0.5;
+        reader.requested_logical_width = logical_width;
+        if logical_changed {
+            reader.display_width = logical_width;
+            reader.display_height = logical_width * aspect;
+        }
         if reader.requested_width == render_width && (reader.image.is_some() || reader.loading) {
+            if logical_changed {
+                cx.notify();
+            }
             return;
         }
         reader.requested_width = render_width;
@@ -494,16 +556,21 @@ impl GenesisApp {
                         && reader.requested_width == width
                 });
                 if matches {
-                    let scale = window.scale_factor();
                     let size = image.size(0);
+                    let image_width = u32::from(size.width).max(1) as f32;
+                    let image_height = u32::from(size.height) as f32;
                     if let Some(reader) = self.reader.as_mut() {
-                        reader.display_width = width as f32 / scale;
-                        reader.display_height = u32::from(size.height) as f32 / scale;
+                        reader.display_width = reader.requested_logical_width;
+                        reader.display_height = reader.display_width * image_height / image_width;
                         reader.image = Some(image);
                         reader.text = text;
                         reader.selection = None;
                         reader.loading = false;
                         reader.error = None;
+                        if reader.scroll_to_bottom_pending {
+                            reader.scroll_to_bottom_pending = false;
+                            reader.scroll_handle.scroll_to_bottom();
+                        }
                         tracing::debug!(page, width, elapsed_ms, "rendered PDF page");
                     }
                     self.prefetch_neighbors();
@@ -589,7 +656,7 @@ impl GenesisApp {
         } else {
             0.0
         };
-        let available = (viewport_width - 128.0 - sidebar_width).clamp(320.0, 1600.0);
+        let available = (viewport_width - READER_PADDING - sidebar_width).max(320.0);
         let logical_width = available * reader.zoom;
         let wanted = (logical_width * window.scale_factor()).round() as u32;
         if (wanted as i64 - reader.requested_width as i64).abs() > 32 {
@@ -630,12 +697,12 @@ impl GenesisApp {
         let next = (reader.page as i64 + delta).clamp(0, max as i64) as u32;
         if next != reader.page {
             reader.page = next;
-            reader.image = None;
             reader.text = Arc::new(Vec::new());
             reader.selection = None;
             reader.requested_width = 0;
             reader.loading = true;
             reader.scroll_handle = ScrollHandle::new();
+            reader.scroll_to_bottom_pending = delta < 0;
         }
         self.persist_progress();
         self.request_page_render(window, cx);
@@ -650,12 +717,12 @@ impl GenesisApp {
         let next = page.min(max);
         if next != reader.page {
             reader.page = next;
-            reader.image = None;
             reader.text = Arc::new(Vec::new());
             reader.selection = None;
             reader.requested_width = 0;
             reader.loading = true;
             reader.scroll_handle = ScrollHandle::new();
+            reader.scroll_to_bottom_pending = false;
         }
         self.persist_progress();
         self.request_page_render(window, cx);
@@ -666,7 +733,7 @@ impl GenesisApp {
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
-        let next = (reader.zoom * factor).clamp(0.5, 3.0);
+        let next = (reader.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
         if (next - reader.zoom).abs() < f32::EPSILON {
             return;
         }
@@ -678,12 +745,15 @@ impl GenesisApp {
         cx.notify();
     }
 
+    /// Fit the page to the available width. `zoom` is a multiplier of that
+    /// width, so one is exactly fit-to-width.
     pub(crate) fn reset_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(reader) = self.reader.as_mut() {
-            reader.zoom = 1.0;
-            reader.requested_width = 0;
-            reader.loading = true;
-        }
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        reader.zoom = 1.0;
+        reader.requested_width = 0;
+        reader.loading = true;
         self.persist_progress();
         self.request_page_render(window, cx);
         cx.notify();
@@ -707,16 +777,37 @@ impl GenesisApp {
         cx.notify();
     }
 
-    pub(crate) fn open_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.bucket_config = BucketConfig::load(&self.db).unwrap_or_default();
         let config = self.bucket_config.clone();
         self.settings = Some(SettingsState {
-            namespace: cx.new(|cx| TextInput::new(cx, "your-name or org", config.namespace)),
-            bucket: cx.new(|cx| TextInput::new(cx, "my-bucket", config.bucket)),
-            prefix: cx.new(|cx| TextInput::new(cx, "pdfs", config.prefix)),
-            access_key: cx.new(|cx| TextInput::new(cx, "HFAK…", config.access_key)),
-            secret_key: cx
-                .new(|cx| TextInput::new(cx, "S3 secret key", config.secret_key).masked(true)),
+            namespace: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("your-name or org")
+                    .default_value(config.namespace)
+            }),
+            bucket: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("my-bucket")
+                    .default_value(config.bucket)
+            }),
+            prefix: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("pdfs")
+                    .default_value(config.prefix)
+            }),
+            access_key: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("HFAK…")
+                    .default_value(config.access_key)
+            }),
+            secret_key: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("S3 secret key")
+                    .default_value(config.secret_key)
+                    .masked(true)
+            }),
+            auto_sync: config.auto_sync,
         });
         self.view = View::Settings;
         cx.notify();
@@ -725,11 +816,12 @@ impl GenesisApp {
     pub(crate) fn collect_bucket_config(&self, cx: &App) -> BucketConfig {
         match self.settings.as_ref() {
             Some(settings) => BucketConfig {
-                namespace: settings.namespace.read(cx).content().trim().to_string(),
-                bucket: settings.bucket.read(cx).content().trim().to_string(),
-                prefix: settings.prefix.read(cx).content().trim().to_string(),
-                access_key: settings.access_key.read(cx).content().trim().to_string(),
-                secret_key: settings.secret_key.read(cx).content().trim().to_string(),
+                namespace: settings.namespace.read(cx).value().trim().to_string(),
+                bucket: settings.bucket.read(cx).value().trim().to_string(),
+                prefix: settings.prefix.read(cx).value().trim().to_string(),
+                access_key: settings.access_key.read(cx).value().trim().to_string(),
+                secret_key: settings.secret_key.read(cx).value().trim().to_string(),
+                auto_sync: settings.auto_sync,
             },
             None => self.bucket_config.clone(),
         }
@@ -949,12 +1041,13 @@ impl GenesisApp {
                 return;
             };
             let now = Instant::now();
-            if reader
-                .last_scroll_turn
-                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(450))
-            {
-                return;
-            }
+            let previous_event = reader.last_scroll_event.replace(now);
+            // A turn is followed by the edge of the new page. Wait until that
+            // page has actually been scrolled away from the edge (or the
+            // gesture paused), so one flick cannot flip several pages, while
+            // a long gesture can still turn again after reading a page.
+            let paused = previous_event
+                .is_none_or(|event| now.duration_since(event) >= Duration::from_millis(220));
             let delta_y = match event.delta {
                 ScrollDelta::Pixels(point) => f32::from(point.y),
                 ScrollDelta::Lines(point) => point.y * 40.0,
@@ -964,14 +1057,51 @@ impl GenesisApp {
             }
             let offset = reader.scroll_handle.offset().y;
             let max = reader.scroll_handle.max_offset().y;
-            let at_top = offset >= px(-1.);
-            let at_bottom = offset <= -max + px(1.);
-            if (delta_y < 0.0 && at_bottom) || (delta_y > 0.0 && at_top) {
-                reader.last_scroll_turn = Some(now);
-                Some(if delta_y < 0.0 { 1 } else { -1 })
+            // Judge the edge the scroll is heading for, so the page turns on
+            // the event that reaches it rather than one event later.
+            let projected = (offset + px(delta_y)).clamp(-max, px(0.));
+            let at_top = projected >= px(-1.);
+            let at_bottom = projected <= -max + px(1.);
+            let wants = if delta_y < 0.0 && at_bottom {
+                Some(1)
+            } else if delta_y > 0.0 && at_top {
+                Some(-1)
             } else {
                 None
+            };
+            let continuing = wants == Some(reader.last_turn_direction);
+            let left_edge = !continuing
+                || paused
+                || match wants {
+                    // Only a page with real room to scroll can re-arm by being
+                    // traversed; a short page needs the gesture to pause.
+                    Some(1) => max > px(96.) && offset < px(-48.),
+                    Some(-1) => max > px(96.) && offset > -max + px(48.),
+                    _ => true,
+                };
+            let cooling_down = continuing
+                && reader
+                    .last_scroll_turn
+                    .is_some_and(|last| now.duration_since(last) < Duration::from_millis(150));
+            let turn = if left_edge && !cooling_down {
+                wants
+            } else {
+                None
+            };
+            if let Some(direction) = turn {
+                reader.last_scroll_turn = Some(now);
+                reader.last_turn_direction = direction;
             }
+            tracing::trace!(
+                delta_y,
+                offset = f32::from(offset),
+                max = f32::from(max),
+                at_top,
+                at_bottom,
+                ?turn,
+                "scroll"
+            );
+            turn
         };
         if let Some(delta) = turn {
             self.change_page(delta, window, cx);

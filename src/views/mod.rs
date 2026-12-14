@@ -4,13 +4,13 @@ pub mod library;
 pub mod reader;
 pub mod settings;
 
-use gpui::{Div, SharedString, div, prelude::*, px};
+use gpui_kit::{SharedString, component::status_bar::StatusBar, div, prelude::*, px};
 
 use crate::{app::GenesisApp, theme};
 
 impl GenesisApp {
     /// The thin footer shown at the bottom of every view.
-    pub(crate) fn status_bar(&self, hint: &'static str) -> Div {
+    pub(crate) fn status_bar(&self, hint: &'static str) -> impl IntoElement {
         let (text, color) = match &self.status {
             Some(status) => (
                 status.text.clone(),
@@ -24,18 +24,10 @@ impl GenesisApp {
         };
         let has_status = self.status.is_some();
 
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
+        StatusBar::new()
             .h(px(32.))
             .px(px(20.))
-            .border_t_1()
-            .border_color(theme::border())
-            .bg(theme::paper())
-            .text_size(px(11.5))
-            .text_color(theme::muted())
-            .child(
+            .left(
                 div()
                     .flex()
                     .items_center()
@@ -47,7 +39,7 @@ impl GenesisApp {
                     }))
                     .child(div().text_color(color).child(text)),
             )
-            .child(
+            .right(
                 div()
                     .text_color(theme::faint())
                     .child(SharedString::from(hint)),

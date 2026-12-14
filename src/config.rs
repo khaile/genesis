@@ -7,6 +7,7 @@ const KEY_BUCKET: &str = "bucket.name";
 const KEY_PREFIX: &str = "bucket.prefix";
 const KEY_ACCESS_KEY: &str = "bucket.access_key";
 const KEY_SECRET_KEY: &str = "bucket.secret_key";
+const KEY_AUTO_SYNC: &str = "bucket.auto_sync";
 
 pub const DEFAULT_PREFIX: &str = "pdfs";
 
@@ -25,6 +26,8 @@ pub struct BucketConfig {
     pub prefix: String,
     pub access_key: String,
     pub secret_key: String,
+    /// Sync at launch and periodically while Genesis is running.
+    pub auto_sync: bool,
 }
 
 impl BucketConfig {
@@ -59,6 +62,7 @@ impl BucketConfig {
                 .unwrap_or_else(|| DEFAULT_PREFIX.to_string()),
             access_key: db.setting(KEY_ACCESS_KEY)?.unwrap_or_default(),
             secret_key: db.setting(KEY_SECRET_KEY)?.unwrap_or_default(),
+            auto_sync: db.setting(KEY_AUTO_SYNC)?.is_some_and(|value| value == "1"),
         })
     }
 
@@ -68,6 +72,7 @@ impl BucketConfig {
         db.set_setting(KEY_PREFIX, &normalize_prefix(&self.prefix))?;
         db.set_setting(KEY_ACCESS_KEY, self.access_key.trim())?;
         db.set_setting(KEY_SECRET_KEY, self.secret_key.trim())?;
+        db.set_setting(KEY_AUTO_SYNC, if self.auto_sync { "1" } else { "0" })?;
         Ok(())
     }
 
@@ -174,6 +179,7 @@ mod tests {
             prefix: "library".into(),
             access_key: "HFAK".into(),
             secret_key: "secret".into(),
+            auto_sync: true,
         };
         config.save(&db).unwrap();
         assert_eq!(BucketConfig::from_db(&db).unwrap(), config);

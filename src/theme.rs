@@ -1,6 +1,6 @@
 //! Visual language for Genesis: warm paper, ink, and a single rust accent.
 
-use gpui::{FontWeight, Hsla, Rgba, hsla, rgb};
+use gpui_kit::{App, FontWeight, Hsla, Rgba, component::Theme, hsla, px, rgb};
 
 pub const MONO: &str = "IBM Plex Mono";
 pub const SERIF: &str = "Instrument Serif";
@@ -70,4 +70,103 @@ pub fn danger() -> Rgba {
 /// Subtle elevation for white cards.
 pub fn card_shadow() -> Hsla {
     hsla(42.0 / 360.0, 0.12, 0.12, 0.12)
+}
+
+/// Project Genesis' palette and typography onto the GPUI Kit theme, so kit
+/// components share the app's paper-and-ink visual language.
+pub fn init(cx: &mut App) {
+    Theme::update(cx, |theme| {
+        theme.font_family = MONO.into();
+        theme.mono_font_family = MONO.into();
+        theme.font_size = px(16.);
+        theme.mono_font_size = px(13.);
+        theme.radius = px(6.);
+        theme.radius_lg = px(10.);
+
+        let ink = ink().into();
+        let paper = paper().into();
+        let surface = surface().into();
+        let canvas = canvas().into();
+        let accent = accent().into();
+        let border = border();
+        let muted = muted();
+
+        let colors = &mut theme.colors;
+        colors.background = paper;
+        colors.foreground = ink;
+        colors.border = border;
+        colors.input = border;
+        colors.ring = accent;
+        colors.caret = accent;
+        colors.selection = accent_soft(0.22);
+        colors.overlay = Hsla::black().opacity(0.35);
+
+        colors.primary = accent;
+        colors.primary_foreground = surface;
+        colors.primary_hover = rgb(0x9e3f24).into();
+        colors.primary_active = rgb(0x8a361e).into();
+
+        colors.button_primary = accent;
+        colors.button_primary_foreground = surface;
+        colors.button_primary_hover = rgb(0x9e3f24).into();
+        colors.button_primary_active = rgb(0x8a361e).into();
+        colors.button_secondary = surface;
+        colors.button_secondary_foreground = ink;
+        colors.button_secondary_hover = canvas;
+        colors.button_secondary_active = canvas;
+        colors.button_danger = danger().into();
+        colors.button_danger_foreground = surface;
+        colors.button_danger_hover = rgb(0x8f2c24).into();
+        colors.button_danger_active = rgb(0x7a251e).into();
+
+        colors.secondary = surface;
+        colors.secondary_foreground = ink;
+        colors.secondary_hover = canvas;
+        colors.secondary_active = canvas;
+
+        colors.muted = canvas;
+        colors.muted_foreground = muted;
+        colors.accent = surface;
+        colors.accent_foreground = ink;
+
+        colors.button = surface;
+        colors.button_foreground = ink;
+        colors.button_hover = paper;
+        colors.button_active = canvas;
+
+        colors.popover = surface;
+        colors.popover_foreground = ink;
+        colors.list = surface;
+        colors.list_hover = canvas;
+        colors.list_active = accent_soft(0.16);
+        colors.list_active_border = accent;
+        colors.list_even = paper;
+        colors.list_head = paper;
+
+        colors.sidebar = paper;
+        colors.sidebar_foreground = ink;
+        colors.sidebar_border = border;
+        colors.title_bar = paper;
+        colors.title_bar_border = border;
+        colors.status_bar = paper;
+        colors.status_bar_border = border;
+
+        colors.tab = paper;
+        colors.tab_active = surface;
+        colors.tab_foreground = muted;
+        colors.tab_active_foreground = ink;
+        colors.tab_bar = paper;
+
+        colors.danger = danger().into();
+        colors.success = success().into();
+        colors.warning = rgb(0xb07a2a).into();
+        colors.info = rgb(0x4a6b7a).into();
+        colors.link = accent;
+        colors.link_hover = rgb(0x9e3f24).into();
+
+        colors.scrollbar = Hsla::transparent_black();
+        colors.scrollbar_thumb = border;
+        colors.scrollbar_thumb_hover = muted;
+        colors.skeleton = canvas;
+    });
 }

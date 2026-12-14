@@ -1,13 +1,21 @@
 //! The library: every PDF this reader knows about.
 
-use gpui::{
-    ClickEvent, Context, Div, ImageSource, ObjectFit, Stateful, Window, div, img, prelude::*, px,
-    relative,
+use gpui_kit::{
+    ClickEvent, Context, Div, ImageSource, ObjectFit, Stateful, Window,
+    assets::IconName,
+    component::{
+        Disableable as _, Icon, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        scroll::ScrollableElement as _,
+    },
+    div, img,
+    prelude::*,
+    px, relative,
 };
 
 use crate::{
     app::{GenesisApp, View},
-    components::{Button, eyebrow},
+    components::eyebrow,
     theme,
 };
 
@@ -32,7 +40,7 @@ impl GenesisApp {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .px(px(48.))
                 .pb(px(40.));
             for index in 0..self.library.len() {
@@ -78,19 +86,25 @@ impl GenesisApp {
                             .items_center()
                             .gap_2()
                             .child(
-                                Button::ghost("library-open", "Open PDF")
+                                Button::new("library-open")
+                                    .ghost()
+                                    .icon(IconName::FolderOpen)
+                                    .label("Open PDF")
                                     .on_click(cx.listener(Self::on_open_click)),
                             )
                             .child(
-                                Button::new(
-                                    "library-sync",
-                                    if syncing { "Syncing…" } else { "Sync bucket" },
-                                )
-                                .disabled(syncing)
-                                .on_click(cx.listener(Self::on_sync_click)),
+                                Button::new("library-sync")
+                                    .icon(IconName::RefreshCw)
+                                    .label(if syncing { "Syncing…" } else { "Sync bucket" })
+                                    .loading(syncing)
+                                    .disabled(syncing)
+                                    .on_click(cx.listener(Self::on_sync_click)),
                             )
                             .child(
-                                Button::ghost("library-settings", "Settings")
+                                Button::new("library-settings")
+                                    .ghost()
+                                    .icon(IconName::Settings)
+                                    .label("Settings")
                                     .on_click(cx.listener(Self::on_settings_click)),
                             ),
                     )
@@ -128,7 +142,7 @@ impl GenesisApp {
             meta
         };
         div()
-            .id(index)
+            .id(document.id.clone())
             .flex()
             .items_center()
             .gap(px(20.))
@@ -210,10 +224,9 @@ impl GenesisApp {
                             ),
                     )
                     .child(
-                        div()
-                            .text_size(px(16.))
-                            .text_color(theme::faint())
-                            .child("›"),
+                        Icon::new(IconName::ChevronRight)
+                            .small()
+                            .text_color(theme::faint()),
                     ),
             )
     }
@@ -253,11 +266,15 @@ impl GenesisApp {
                     .items_center()
                     .gap_3()
                     .child(
-                        Button::primary("empty-open", "Open a PDF")
+                        Button::new("empty-open")
+                            .primary()
+                            .icon(IconName::FolderOpen)
+                            .label("Open a PDF")
                             .on_click(cx.listener(Self::on_open_click)),
                     )
                     .child(
-                        Button::new("empty-settings", "Connect a bucket")
+                        Button::new("empty-settings")
+                            .label("Connect a bucket")
                             .on_click(cx.listener(Self::on_settings_click)),
                     ),
             )

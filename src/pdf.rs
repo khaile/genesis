@@ -5,7 +5,7 @@ use std::{
     time::Instant,
 };
 
-use gpui::RenderImage;
+use gpui_kit::RenderImage;
 use hayro::{
     PixmapSettings, RenderCache, RenderSettings, hayro_interpret::InterpreterSettings,
     hayro_syntax::Pdf, vello_cpu::color::palette::css::WHITE,
@@ -17,7 +17,7 @@ use crate::{
     toc::{TocEntry, extract_toc},
 };
 
-const MAX_RENDER_WIDTH: u32 = 3200;
+pub(crate) const MAX_RENDER_WIDTH: u32 = 3200;
 const MAX_RENDER_HEIGHT: u32 = 4800;
 const BITMAP_CACHE_ENTRIES: usize = 10;
 
