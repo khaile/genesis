@@ -1,6 +1,3 @@
-[build]
-rustc-wrapper = "sccache" # Requires: `cargo install sccache` and `sccache --start-server` (shared compilation cache, great for CI)
-
 [profile.dev]
 opt-level = 0
 debug = "line-tables-only"

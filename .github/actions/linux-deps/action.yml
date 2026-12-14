@@ -14,7 +14,7 @@ runs:
         if command -v pacman >/dev/null 2>&1; then
           pacman -Syu --noconfirm
           pacman -S --noconfirm --needed \
-            base-devel rust clang mold sccache cmake pkgconf git curl ca-certificates \
+            base-devel rust clang mold cmake pkgconf git curl ca-certificates \
             fontconfig freetype2 wayland wayland-protocols \
             libxkbcommon libxkbcommon-x11 libxcb xcb-util libx11 \
             vulkan-icd-loader vulkan-headers mesa
