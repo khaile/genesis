@@ -146,6 +146,8 @@ pub(crate) struct ReaderState {
     pub error: Option<String>,
     pub bookmarks: Vec<Bookmark>,
     pub toc: Vec<TocEntry>,
+    /// Outline entries whose descendants are hidden in the contents list.
+    pub collapsed_toc: HashSet<usize>,
     pub scroll_handle: ScrollHandle,
     pub last_scroll_turn: Option<Instant>,
     pub last_scroll_event: Option<Instant>,
@@ -534,6 +536,7 @@ impl GenesisApp {
             error: None,
             bookmarks,
             toc: Vec::new(),
+            collapsed_toc: HashSet::new(),
             scroll_handle: ScrollHandle::new(),
             last_scroll_turn: None,
             last_scroll_event: None,
@@ -626,6 +629,7 @@ impl GenesisApp {
                             reader.page = reader.page.min(page_count - 1);
                         }
                         reader.toc = toc;
+                        reader.collapsed_toc.clear();
                         if !reader.toc.is_empty() {
                             reader.show_sidebar = true;
                             reader.sidebar_tab = SidebarTab::Contents;
