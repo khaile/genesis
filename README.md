@@ -51,7 +51,7 @@ version or change the prefix with `sh install.sh v0.1.0` or
 cargo run # or: cargo run -- /path/to/book.pdf
 ```
 
-Requires Rust 1.92 or newer.
+Requires Rust 1.88 or newer.
 
 - **macOS:** if the build reports a missing Metal toolchain, run
   `xcodebuild -downloadComponent MetalToolchain` once.

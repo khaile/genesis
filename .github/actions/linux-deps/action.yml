@@ -1,0 +1,30 @@
+name: Linux dependencies
+description: Install Genesis build dependencies on Linux - Ubuntu/apt or Arch/pacman (shared by CI and Release)
+
+# clang + mold are required by the Linux targets in .cargo/config.toml
+# (linker = "clang", rustflags "-C link-arg=-fuse-ld=mold").
+# The pacman list is the Arch equivalent of the apt list; keep them in sync.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Linux dependencies
+      shell: bash
+      run: |
+        if command -v pacman >/dev/null 2>&1; then
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed \
+            base-devel rust clang mold sccache cmake pkgconf git curl ca-certificates \
+            fontconfig freetype2 wayland wayland-protocols \
+            libxkbcommon libxkbcommon-x11 libxcb xcb-util libx11 \
+            vulkan-icd-loader vulkan-headers mesa
+        else
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang mold cmake pkg-config \
+            libfontconfig1-dev libfreetype6-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shm0-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev libxcb-composite0-dev libxcb-util-dev \
+            libvulkan-dev libegl1-mesa-dev libgl1-mesa-dev
+        fi
