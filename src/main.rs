@@ -7,7 +7,7 @@ use gpui_kit::{
 
 use genesis::{
     app::{
-        BackToLibrary, GenesisApp, OpenFile, OpenSettings, Quit, SyncNow, ToggleFullscreen,
+        About, BackToLibrary, GenesisApp, OpenFile, OpenSettings, Quit, SyncNow, ToggleFullscreen,
         key_bindings,
     },
     db::Db,
@@ -52,6 +52,8 @@ fn main() {
         cx.bind_keys(key_bindings());
         cx.set_menus([
             Menu::new("Genesis").items([
+                MenuItem::action("About Genesis", About),
+                MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),
                 MenuItem::action("Settings…", OpenSettings),

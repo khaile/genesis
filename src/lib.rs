@@ -9,6 +9,7 @@
 
 pub mod app;
 pub mod assets;
+pub mod build_info;
 pub mod components;
 pub mod config;
 pub mod db;

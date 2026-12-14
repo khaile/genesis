@@ -7,7 +7,7 @@ use gpui_kit::{
     assets::{Assets as ComponentAssets, icon_assets},
 };
 
-icon_assets!(ExtraIcons, [Bookmark, BookmarkCheck, PlugZap]);
+icon_assets!(ExtraIcons, [Bookmark, BookmarkCheck, PlugZap, Trash]);
 
 pub struct AppAssets;
 
@@ -25,5 +25,22 @@ impl AssetSource for AppAssets {
         paths.sort();
         paths.dedup();
         Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_icons_resolve() {
+        assert!(AppAssets.load("icons/trash.svg").unwrap().is_some());
+        assert!(
+            AppAssets
+                .list("icons/")
+                .unwrap()
+                .iter()
+                .any(|path| path == "icons/trash.svg")
+        );
     }
 }

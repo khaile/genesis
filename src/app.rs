@@ -10,11 +10,21 @@ use std::{
 use gpui_kit::{
     App, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, KeyBinding,
     RenderImage, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Window, actions,
-    component::input::InputState, div, prelude::*, px,
+    component::{
+        WindowExt as _,
+        button::{Button, ButtonVariants as _},
+        dialog::{DialogClose, DialogFooter},
+        input::InputState,
+    },
+    div,
+    prelude::*,
+    px,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::{
+    build_info,
+    components::eyebrow,
     config::BucketConfig,
     db::{Bookmark, Db, Document, LibraryEntry},
     import::import_pdf_file,
@@ -29,6 +39,9 @@ use crate::{
 
 /// Width of the reader's contents/bookmarks sidebar.
 pub(crate) const SIDEBAR_WIDTH: f32 = 288.0;
+
+/// Number of library entries shown per page.
+pub(crate) const LIBRARY_PAGE_SIZE: usize = 10;
 
 /// Horizontal padding of the reader's page area (32px on each side).
 pub(crate) const READER_PADDING: f32 = 64.0;
@@ -49,6 +62,7 @@ actions!(
         ZoomReset,
         BackToLibrary,
         OpenSettings,
+        About,
         OpenFile,
         SyncNow,
         ToggleBookmark,
@@ -186,6 +200,7 @@ pub struct GenesisApp {
     pub(crate) renderer: PdfRenderer,
     pub(crate) bucket: BucketSync,
     pub(crate) library: Vec<LibraryEntry>,
+    pub(crate) library_page: usize,
     pub(crate) view: View,
     pub(crate) reader: Option<ReaderState>,
     pub(crate) settings: Option<SettingsState>,
@@ -231,6 +246,7 @@ impl GenesisApp {
             renderer,
             bucket,
             library,
+            library_page: 0,
             view: View::Library,
             reader: None,
             settings: None,
@@ -334,6 +350,14 @@ impl GenesisApp {
         cx.spawn_in(window, async move |this, cx| {
             while let Some(thumbnail) = events.next().await {
                 let updated = this.update_in(cx, |app, _window, cx| {
+                    // A thumbnail can finish after its document was removed.
+                    if !app
+                        .library
+                        .iter()
+                        .any(|entry| entry.document.id == thumbnail.document_id)
+                    {
+                        return;
+                    }
                     app.thumbnails
                         .insert(thumbnail.document_id, thumbnail.image);
                     cx.notify();
@@ -348,7 +372,78 @@ impl GenesisApp {
 
     pub(crate) fn reload_library(&mut self) {
         self.library = self.db.list_library().unwrap_or_default();
+        self.clamp_library_page();
         self.enqueue_thumbnails();
+    }
+
+    pub(crate) fn library_page_count(&self) -> usize {
+        self.library.len().div_ceil(LIBRARY_PAGE_SIZE).max(1)
+    }
+
+    pub(crate) fn library_page_bounds(&self) -> (usize, usize) {
+        let start = (self.library_page * LIBRARY_PAGE_SIZE).min(self.library.len());
+        let end = (start + LIBRARY_PAGE_SIZE).min(self.library.len());
+        (start, end)
+    }
+
+    pub(crate) fn clamp_library_page(&mut self) {
+        self.library_page = self.library_page.min(self.library_page_count() - 1);
+    }
+
+    pub(crate) fn change_library_page(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let last = self.library_page_count() as isize - 1;
+        let next = (self.library_page as isize + delta).clamp(0, last) as usize;
+        if next != self.library_page {
+            self.library_page = next;
+            cx.notify();
+        }
+    }
+
+    /// Delete a document's database row, local PDF and cached cover.
+    pub(crate) fn remove_document_now(&mut self, document: &Document, cx: &mut Context<Self>) {
+        if let Err(error) = self.db.remove_document(&document.id) {
+            self.set_status(
+                format!("Could not remove “{}”: {error}", document.title),
+                StatusKind::Error,
+                cx,
+            );
+            return;
+        }
+
+        let mut warning = None;
+        match std::fs::remove_file(&document.local_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                warning = Some(format!("could not delete {}: {error}", document.local_path));
+            }
+        }
+        let cover = self.paths.covers_dir.join(format!("{}.png", document.id));
+        if let Err(error) = std::fs::remove_file(&cover)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            warning.get_or_insert_with(|| format!("could not delete {}: {error}", cover.display()));
+        }
+
+        self.thumbnails.remove(&document.id);
+        self.requested_thumbnails.remove(&document.id);
+        self.reload_library();
+
+        match warning {
+            Some(warning) => self.set_status(
+                format!(
+                    "Removed “{}” from the library, but {warning}.",
+                    document.title
+                ),
+                StatusKind::Error,
+                cx,
+            ),
+            None => self.set_status(
+                format!("Removed “{}” from the library.", document.title),
+                StatusKind::Success,
+                cx,
+            ),
+        }
     }
 
     fn enqueue_thumbnails(&mut self) {
@@ -1261,6 +1356,56 @@ impl GenesisApp {
         self.open_settings(window, cx);
     }
 
+    fn handle_about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_about(window, cx);
+    }
+
+    pub(crate) fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.open_dialog(cx, |dialog, _, _| {
+            dialog
+                .title("About Genesis")
+                .w(px(420.))
+                .content(|content, _, _| {
+                    content.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .font_family(theme::SERIF)
+                                    .text_size(px(32.))
+                                    .line_height(px(34.))
+                                    .child("Genesis"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .line_height(px(19.))
+                                    .text_color(theme::muted())
+                                    .child("A quiet, local-first PDF reader."),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_4()
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(theme::border())
+                                    .bg(theme::surface())
+                                    .child(build_info_row("Version", build_info::VERSION))
+                                    .child(build_info_row("Commit", build_info::COMMIT)),
+                            ),
+                    )
+                })
+                .footer(DialogFooter::new().child(
+                    DialogClose::new().child(Button::new("about-close").primary().label("Close")),
+                ))
+        });
+    }
+
     fn handle_sync_action(&mut self, _: &SyncNow, window: &mut Window, cx: &mut Context<Self>) {
         self.start_sync(window, cx);
     }
@@ -1321,12 +1466,29 @@ impl Render for GenesisApp {
             .on_action(cx.listener(Self::handle_copy_selection))
             .on_action(cx.listener(Self::handle_open_file))
             .on_action(cx.listener(Self::handle_open_settings))
+            .on_action(cx.listener(Self::handle_about))
             .on_action(cx.listener(Self::handle_sync_action))
             .on_action(cx.listener(Self::handle_back))
             .on_action(cx.listener(Self::handle_toggle_fullscreen))
             .on_action(cx.listener(Self::handle_quit))
             .child(content)
     }
+}
+
+/// A label-and-value row in the About dialog.
+fn build_info_row(label: &'static str, value: &'static str) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(eyebrow(label))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_family(theme::MONO)
+                .child(value),
+        )
 }
 
 fn file_url_to_path(url: &str) -> Option<PathBuf> {

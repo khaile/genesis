@@ -4,8 +4,8 @@ use gpui_kit::{
     ClickEvent, Context, Div, ImageSource, ObjectFit, Stateful, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, Sizable as _,
-        button::{Button, ButtonVariants as _},
+        Disableable as _, Icon, Sizable as _, WindowExt as _,
+        button::{Button, ButtonVariant, ButtonVariants as _},
         scroll::ScrollableElement as _,
     },
     div, img,
@@ -34,8 +34,9 @@ impl GenesisApp {
         if self.library.is_empty() {
             page = page.child(self.empty_library(cx));
         } else {
+            let (start, end) = self.library_page_bounds();
             let mut list = div()
-                .id("library-list")
+                .id(format!("library-list-{}", self.library_page))
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -43,13 +44,75 @@ impl GenesisApp {
                 .overflow_y_scrollbar()
                 .px(px(48.))
                 .pb(px(40.));
-            for index in 0..self.library.len() {
+            for index in start..end {
                 list = list.child(self.library_row(index, cx));
             }
-            page = page.child(list);
+            page = page.child(list).child(self.library_pagination(cx));
         }
 
         page.child(self.status_bar("⌘O open · ⌘S sync · ⌘, settings · drop a PDF anywhere"))
+    }
+
+    /// Previous/next controls for the library, ten documents at a time.
+    fn library_pagination(&mut self, cx: &mut Context<Self>) -> Div {
+        let pages = self.library_page_count();
+        if pages <= 1 {
+            return div();
+        }
+        let (start, end) = self.library_page_bounds();
+        let page = self.library_page;
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(48.))
+            .py(px(12.))
+            .border_t_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme::faint())
+                    .child(format!(
+                        "Showing {}–{} of {}",
+                        start + 1,
+                        end,
+                        self.library.len()
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Button::new("library-previous-page")
+                            .ghost()
+                            .icon(IconName::ChevronLeft)
+                            .label("Previous")
+                            .disabled(page == 0)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.change_library_page(-1, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme::muted())
+                            .child(format!("Page {} of {pages}", page + 1)),
+                    )
+                    .child(
+                        Button::new("library-next-page")
+                            .ghost()
+                            .label("Next")
+                            .disabled(page + 1 >= pages)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.change_library_page(1, cx);
+                            }))
+                            .icon(IconName::ChevronRight),
+                    ),
+            )
     }
 
     fn library_header(&mut self, syncing: bool, has_bucket: bool, cx: &mut Context<Self>) -> Div {
@@ -106,6 +169,14 @@ impl GenesisApp {
                                     .icon(IconName::Settings)
                                     .label("Settings")
                                     .on_click(cx.listener(Self::on_settings_click)),
+                            )
+                            .child(
+                                Button::new("library-about")
+                                    .ghost()
+                                    .icon(IconName::Info)
+                                    .tooltip("About Genesis")
+                                    .accessibility_label("About Genesis")
+                                    .on_click(cx.listener(Self::on_about_click)),
                             ),
                     )
                     .child(div().text_size(px(11.)).text_color(theme::faint()).child(
@@ -123,6 +194,7 @@ impl GenesisApp {
         let document = &entry.document;
         let reading = entry.reading;
         let page_count = document.page_count.unwrap_or(0);
+        let document_id = document.id.clone();
         let opened = reading.updated_at > 0;
         let progress = if page_count > 0 && opened {
             ((reading.page as f32 + 1.0) / page_count as f32).clamp(0.0, 1.0)
@@ -224,6 +296,18 @@ impl GenesisApp {
                             ),
                     )
                     .child(
+                        Button::new(format!("remove-{document_id}"))
+                            .ghost()
+                            .small()
+                            .icon(IconName::Trash)
+                            .tooltip("Remove from library")
+                            .accessibility_label("Remove from library")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.confirm_remove_document(document_id.clone(), window, cx);
+                            })),
+                    )
+                    .child(
                         Icon::new(IconName::ChevronRight)
                             .small()
                             .text_color(theme::faint()),
@@ -318,6 +402,60 @@ impl GenesisApp {
         cx: &mut Context<Self>,
     ) {
         self.open_settings(window, cx);
+    }
+
+    pub(crate) fn on_about_click(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_about(window, cx);
+    }
+
+    /// Ask before deleting a document's local copy.
+    pub(crate) fn confirm_remove_document(
+        &mut self,
+        document_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self
+            .library
+            .iter()
+            .find(|entry| entry.document.id == document_id)
+        else {
+            return;
+        };
+        let document = entry.document.clone();
+        let title = document.title.clone();
+        let synced = document.remote_key.is_some();
+        let app = cx.entity();
+
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let app = app.clone();
+            let document = document.clone();
+            let title = title.clone();
+            let description = if synced {
+                format!(
+                    "“{title}” will be deleted from this device. It is also in your bucket, so \
+                     it will come back on the next sync."
+                )
+            } else {
+                format!("“{title}” will be permanently deleted from this device.")
+            };
+            alert
+                .title("Remove from library?")
+                .description(description)
+                .confirm()
+                .ok_text("Remove")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, _, cx| {
+                    let document = document.clone();
+                    app.update(cx, |this, cx| this.remove_document_now(&document, cx));
+                    true
+                })
+        });
     }
 
     pub(crate) fn on_back_click(

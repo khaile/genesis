@@ -48,7 +48,7 @@ version or change the prefix with `sh install.sh v0.1.0` or
 ## Build from source
 
 ```sh
-cargo run                        # or: cargo run -- /path/to/book.pdf
+cargo run # or: cargo run -- /path/to/book.pdf
 ```
 
 Requires Rust 1.92 or newer.
