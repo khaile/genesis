@@ -148,6 +148,9 @@ pub(crate) struct ReaderState {
     pub toc: Vec<TocEntry>,
     /// Outline entries whose descendants are hidden in the contents list.
     pub collapsed_toc: HashSet<usize>,
+    /// Contents entry the reader arrived through, highlighted until the page
+    /// changes by another route.
+    pub active_toc: Option<usize>,
     pub scroll_handle: ScrollHandle,
     pub last_scroll_turn: Option<Instant>,
     pub last_scroll_event: Option<Instant>,
@@ -537,6 +540,7 @@ impl GenesisApp {
             bookmarks,
             toc: Vec::new(),
             collapsed_toc: HashSet::new(),
+            active_toc: None,
             scroll_handle: ScrollHandle::new(),
             last_scroll_turn: None,
             last_scroll_event: None,
@@ -630,6 +634,7 @@ impl GenesisApp {
                         }
                         reader.toc = toc;
                         reader.collapsed_toc.clear();
+                        reader.active_toc = None;
                         if !reader.toc.is_empty() {
                             reader.show_sidebar = true;
                             reader.sidebar_tab = SidebarTab::Contents;
@@ -792,6 +797,7 @@ impl GenesisApp {
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
+        reader.active_toc = None;
         let max = reader.page_count.saturating_sub(1);
         let next = (reader.page as i64 + delta).clamp(0, max as i64) as u32;
         if next != reader.page {
@@ -812,6 +818,7 @@ impl GenesisApp {
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
+        reader.active_toc = None;
         let max = reader.page_count.saturating_sub(1);
         let next = page.min(max);
         if next != reader.page {
@@ -825,6 +832,22 @@ impl GenesisApp {
         }
         self.persist_progress();
         self.request_page_render(window, cx);
+        cx.notify();
+    }
+
+    /// Jump to the page of a contents entry and keep that entry highlighted,
+    /// even when other entries start on the same page.
+    pub(crate) fn jump_to_toc_entry(
+        &mut self,
+        index: usize,
+        page: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.jump_to_page(page, window, cx);
+        if let Some(reader) = self.reader.as_mut() {
+            reader.active_toc = Some(index);
+        }
         cx.notify();
     }
 

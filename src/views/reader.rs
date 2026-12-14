@@ -438,6 +438,8 @@ impl GenesisApp {
                 );
         }
 
+        let selected = self.reader.as_ref().and_then(|reader| reader.active_toc);
+        let active = active_toc_entry(toc, current_page, selected);
         let collapsed = self
             .reader
             .as_ref()
@@ -454,7 +456,7 @@ impl GenesisApp {
                     let depth = entry.depth as f32;
                     let title = entry.title.clone();
                     let clickable = page.is_some();
-                    let current = page == Some(current_page);
+                    let current = active == Some(index);
                     let has_children = toc
                         .get(index + 1)
                         .is_some_and(|next| next.depth > entry.depth);
@@ -475,7 +477,7 @@ impl GenesisApp {
                         .hover(|style| style.bg(theme::surface()))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             if let Some(page) = page {
-                                this.jump_to_page(page, window, cx);
+                                this.jump_to_toc_entry(index, page, window, cx);
                             } else if has_children {
                                 this.toggle_toc_entry(index, cx);
                             }
@@ -802,9 +804,29 @@ fn visible_toc_entries(toc: &[TocEntry], collapsed: &HashSet<usize>) -> Vec<bool
     visible
 }
 
+/// The single outline entry that represents `current_page`.
+///
+/// Several entries can start on one page (short sections often do). The entry
+/// the reader arrived through wins; otherwise the last entry that started at or
+/// before the page is the section being read.
+fn active_toc_entry(toc: &[TocEntry], current_page: u32, selected: Option<usize>) -> Option<usize> {
+    if let Some(index) = selected
+        && toc
+            .get(index)
+            .is_some_and(|entry| entry.page == Some(current_page))
+    {
+        return Some(index);
+    }
+    toc.iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.page.is_some_and(|page| page <= current_page))
+        .map(|(index, _)| index)
+        .last()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::visible_toc_entries;
+    use super::{active_toc_entry, visible_toc_entries};
     use crate::toc::TocEntry;
     use std::collections::HashSet;
 
@@ -814,6 +836,42 @@ mod tests {
             page: None,
             depth,
         }
+    }
+
+    fn page_entry(title: &str, page: u32) -> TocEntry {
+        TocEntry {
+            title: title.to_string(),
+            page: Some(page),
+            depth: 1,
+        }
+    }
+
+    #[test]
+    fn one_entry_is_active_per_page() {
+        let toc = vec![
+            page_entry("One", 0),
+            page_entry("Two", 2),
+            page_entry("Three", 2),
+            page_entry("Four", 4),
+        ];
+        assert_eq!(active_toc_entry(&toc, 0, None), Some(0));
+        assert_eq!(active_toc_entry(&toc, 1, None), Some(0));
+        // Entries sharing a page collapse to the last one that started there.
+        assert_eq!(active_toc_entry(&toc, 2, None), Some(2));
+        assert_eq!(active_toc_entry(&toc, 3, None), Some(2));
+    }
+
+    #[test]
+    fn the_entry_clicked_wins_over_its_page_neighbours() {
+        let toc = vec![
+            page_entry("Two", 2),
+            page_entry("Three", 2),
+            page_entry("Four", 4),
+        ];
+        assert_eq!(active_toc_entry(&toc, 2, Some(0)), Some(0));
+        assert_eq!(active_toc_entry(&toc, 2, Some(1)), Some(1));
+        // A stale selection from another page is ignored.
+        assert_eq!(active_toc_entry(&toc, 4, Some(0)), Some(2));
     }
 
     #[test]
