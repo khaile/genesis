@@ -1,0 +1,28 @@
+[build]
+rustc-wrapper = "sccache" # Requires: `cargo install sccache` and `sccache --start-server` (shared compilation cache, great for CI)
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+opt-level = "s" # optimizes for binary size
+lto = "thin" # "thin" is a good balance
+codegen-units = 1 # better optimization, slower compile
+strip = true # smaller binary in prod (smaller than `strip = "symbols"`)
+
+# Linux (x86_64 & arm64): use mold as the linker for faster builds. This is optional, but highly recommended.
+# Requires: `sudo apt install mold clang` (or pacman)
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+[target.aarch64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+[net]
+retry = 3 # Retry failed network requests

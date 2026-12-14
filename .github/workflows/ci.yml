@@ -27,6 +27,8 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      SCCACHE_GHA_ENABLED: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -39,15 +41,7 @@ jobs:
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential clang cmake pkg-config \
-            libfontconfig1-dev libfreetype6-dev \
-            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shm0-dev \
-            libxcb-randr0-dev libxcb-xfixes0-dev libxcb-composite0-dev libxcb-util-dev \
-            libvulkan-dev libegl1-mesa-dev libgl1-mesa-dev
+        uses: ./.github/actions/linux-deps
 
       - name: Install Metal toolchain
         if: runner.os == 'macOS'
@@ -59,6 +53,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+
+      - uses: mozilla-actions/sccache-action@v0.0.11
 
       - uses: Swatinem/rust-cache@v2
 
@@ -73,16 +69,11 @@ jobs:
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
-      - name: Install dependencies
-        run: |
-          pacman -Syu --noconfirm
-          pacman -S --noconfirm --needed \
-            base-devel rust clang cmake pkgconf git curl ca-certificates \
-            fontconfig freetype2 wayland wayland-protocols \
-            libxkbcommon libxkbcommon-x11 libxcb xcb-util libx11 \
-            vulkan-icd-loader vulkan-headers mesa
-
       - uses: actions/checkout@v7
+
+      - name: Install Linux dependencies
+        uses: ./.github/actions/linux-deps
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
