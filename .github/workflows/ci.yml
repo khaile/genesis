@@ -3,7 +3,19 @@ name: CI
 on:
   push:
     branches: [main]
+    paths: &rust-paths
+      - "**/*.rs"
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/**
+      - .rustfmt.toml
+      - rustfmt.toml
+      - clippy.toml
+      - rust-toolchain*
+      - .github/workflows/ci.yml
+      - .github/actions/**
   pull_request:
+    paths: *rust-paths
   workflow_dispatch:
 
 concurrency:
