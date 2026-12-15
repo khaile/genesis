@@ -229,4 +229,27 @@ mod tests {
         assert_eq!(title_from_file_name("clean-code.pdf"), "clean code");
         assert_eq!(title_from_file_name(".pdf"), "Untitled");
     }
+
+    #[test]
+    fn document_names_are_cleaned_up() {
+        assert_eq!(normalize_document_name("  My Book.pdf "), "My Book");
+        assert_eq!(normalize_document_name("a/b: c"), "A B C");
+        assert_eq!(
+            normalize_document_name("attention is all you need"),
+            "Attention Is All You Need"
+        );
+        assert_eq!(
+            normalize_document_name("attention_is_all_you_need.pdf"),
+            "Attention Is All You Need"
+        );
+        assert_eq!(
+            normalize_document_name("the PDF handbook"),
+            "The PDF Handbook"
+        );
+        assert_eq!(
+            normalize_document_name("(Draft) don't panic!"),
+            "Draft Don't Panic"
+        );
+        assert_eq!(normalize_document_name("   "), "");
+    }
 }

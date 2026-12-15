@@ -1,11 +1,15 @@
 //! The library: every PDF this reader knows about.
 
+use std::cell::Cell;
+
 use gpui_kit::{
-    ClickEvent, Context, Div, ImageSource, ObjectFit, Stateful, Window,
+    ClickEvent, Context, Div, Focusable as _, ImageSource, ObjectFit, Stateful, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
+        dialog::DialogFooter,
+        input::{Input, InputEvent, InputState},
         scroll::ScrollableElement as _,
     },
     div, img,
@@ -198,6 +202,7 @@ impl GenesisApp {
         let reading = entry.reading;
         let page_count = document.page_count.unwrap_or(0);
         let document_id = document.id.clone();
+        let rename_id = document.id.clone();
         let opened = reading.updated_at > 0;
         let progress = if page_count > 0 && opened {
             ((reading.page as f32 + 1.0) / page_count as f32).clamp(0.0, 1.0)
@@ -299,9 +304,23 @@ impl GenesisApp {
                             ),
                     )
                     .child(
+                        Button::new(format!("rename-{rename_id}"))
+                            .ghost()
+                            .small()
+                            .cursor_pointer()
+                            .icon(IconName::Pencil)
+                            .tooltip("Rename File")
+                            .accessibility_label("Rename File")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.confirm_rename_document(rename_id.clone(), window, cx);
+                            })),
+                    )
+                    .child(
                         Button::new(format!("remove-{document_id}"))
                             .ghost()
                             .small()
+                            .cursor_pointer()
                             .icon(IconName::Trash)
                             .tooltip("Remove from library")
                             .accessibility_label("Remove from library")
@@ -417,6 +436,78 @@ impl GenesisApp {
     }
 
     /// Ask before deleting a document's local copy.
+    pub(crate) fn confirm_rename_document(
+        &mut self,
+        document_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self
+            .library
+            .iter()
+            .find(|entry| entry.document.id == document_id)
+        else {
+            return;
+        };
+        let document = entry.document.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(document.title.clone()));
+        let initial_focus = Cell::new(true);
+        let app = cx.entity();
+
+        let enter_document = document.clone();
+        cx.subscribe_in(
+            &input,
+            window,
+            move |this, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let value = input.read(cx).value().to_string();
+                    this.rename_document_now(&enter_document, &value, cx);
+                    window.close_dialog(cx);
+                }
+            },
+        )
+        .detach();
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                input.focus_handle(cx).focus(window, cx);
+                input.update(cx, |input, cx| input.select_all(window, cx));
+            }
+            let ok_input = input.clone();
+            let ok_document = document.clone();
+            let ok_app = app.clone();
+            let save_input = input.clone();
+            let save_document = document.clone();
+            let save_app = app.clone();
+            dialog
+                .title("Rename File")
+                .close_button(false)
+                .child(Input::new(&input))
+                .footer(
+                    DialogFooter::new().child(
+                        Button::new("rename-save")
+                            .label("Save")
+                            .icon(IconName::Check)
+                            .primary()
+                            .on_click(move |_, window, cx| {
+                                let value = save_input.read(cx).value().to_string();
+                                save_app.update(cx, |this, cx| {
+                                    this.rename_document_now(&save_document, &value, cx)
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    ),
+                )
+                .on_ok(move |_, _, cx| {
+                    let value = ok_input.read(cx).value().to_string();
+                    ok_app.update(cx, |this, cx| {
+                        this.rename_document_now(&ok_document, &value, cx)
+                    });
+                    true
+                })
+        });
+    }
+
     pub(crate) fn confirm_remove_document(
         &mut self,
         document_id: String,

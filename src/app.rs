@@ -532,6 +532,70 @@ impl GenesisApp {
         }
     }
 
+    /// Rename a document locally and, when it is synced, in the bucket as well.
+    /// The bucket rename is stored first so a failed request is retried by the
+    /// next sync instead of being lost.
+    pub(crate) fn rename_document_now(
+        &mut self,
+        document: &Document,
+        input: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let name = normalize_document_name(input);
+        if name.is_empty() {
+            self.set_status("A document name cannot be empty.", StatusKind::Error, cx);
+            return;
+        }
+        // Read the current row: a queued rename or a double submit may have
+        // changed it since the caller captured the document.
+        let current = self.db.get_document(&document.id).ok().flatten();
+        let (title, file_name, remote_key) = match current {
+            Some(current) => (current.title, current.file_name, current.remote_key),
+            None => (
+                document.title.clone(),
+                document.file_name.clone(),
+                document.remote_key.clone(),
+            ),
+        };
+        if name == title && file_name == format!("{name}.pdf") {
+            return;
+        }
+        let file_name = format!("{name}.pdf");
+        if let Err(error) = self.db.rename_document(&document.id, &name, &file_name) {
+            self.set_status(
+                format!("Could not rename “{}”: {error}", document.title),
+                StatusKind::Error,
+                cx,
+            );
+            return;
+        }
+
+        if let Some(old_key) = remote_key {
+            let new_key = self.bucket_config.object_key(&file_name);
+            if let Err(error) = self
+                .db
+                .mark_pending_rename(&document.id, &old_key, &new_key)
+            {
+                self.set_status(
+                    format!("Renamed locally, but could not queue the bucket rename: {error}"),
+                    StatusKind::Error,
+                    cx,
+                );
+            } else {
+                self.bucket.rename(
+                    self.bucket_config.clone(),
+                    self.db.clone(),
+                    document.id.clone(),
+                    old_key,
+                    new_key,
+                );
+            }
+        }
+
+        self.reload_library();
+        self.set_status(format!("Renamed to “{name}”."), StatusKind::Success, cx);
+    }
+
     /// Keep only the covers the current library page can show. Only one page
     /// is visible at a time, so caching every cover in the library would grow
     /// with the library for no benefit.

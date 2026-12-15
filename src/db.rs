@@ -268,6 +268,16 @@ impl Db {
         Ok(())
     }
 
+    /// Rename a document in the library. The file on disk keeps its content-hash
+    /// name; `file_name` is what the bucket object is called.
+    pub fn rename_document(&self, id: &str, title: &str, file_name: &str) -> Result<()> {
+        self.lock().execute(
+            "UPDATE documents SET title = ?2, file_name = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id, title, file_name, now_unix()],
+        )?;
+        Ok(())
+    }
+
     pub fn reading_state(&self, id: &str) -> Result<ReadingState> {
         let conn = self.lock();
         let mut stmt = conn
@@ -642,6 +652,53 @@ mod tests {
         let record = db.sync_record("books/a.pdf").unwrap().unwrap();
         assert_eq!(record.etag, "etag-1");
         assert_eq!(record.size_bytes, 42);
+    }
+
+    #[test]
+    fn deleted_objects_persist_until_cleared() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db.deleted_objects().unwrap().is_empty());
+
+        db.mark_object_deleted("books/a.pdf").unwrap();
+        db.mark_object_deleted("books/b.pdf").unwrap();
+        assert_eq!(
+            db.deleted_objects().unwrap(),
+            vec!["books/a.pdf".to_string(), "books/b.pdf".to_string()]
+        );
+
+        db.clear_object_deleted("books/a.pdf").unwrap();
+        assert_eq!(
+            db.deleted_objects().unwrap(),
+            vec!["books/b.pdf".to_string()]
+        );
+    }
+
+    #[test]
+    fn renaming_updates_the_document_and_tracks_the_bucket_move() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_document(&sample_document("abc")).unwrap();
+
+        db.rename_document("abc", "New title", "New title.pdf")
+            .unwrap();
+        let document = db.get_document("abc").unwrap().unwrap();
+        assert_eq!(document.title, "New title");
+        assert_eq!(document.file_name, "New title.pdf");
+
+        db.mark_pending_rename("abc", "pdfs/old.pdf", "pdfs/New title.pdf")
+            .unwrap();
+        assert_eq!(
+            db.pending_rename("abc").unwrap(),
+            Some(("pdfs/old.pdf".to_string(), "pdfs/New title.pdf".to_string()))
+        );
+        assert_eq!(db.pending_renames().unwrap().len(), 1);
+
+        db.clear_pending_rename("abc").unwrap();
+        assert!(db.pending_rename("abc").unwrap().is_none());
+
+        db.mark_pending_rename("abc", "pdfs/old.pdf", "pdfs/new.pdf")
+            .unwrap();
+        db.remove_document("abc").unwrap();
+        assert!(db.pending_renames().unwrap().is_empty());
     }
 
     #[test]
