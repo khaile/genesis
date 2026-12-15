@@ -96,8 +96,8 @@ fn load_thumbnail(document_id: &str, path: &Path, covers_dir: &Path) -> Result<A
         return load_cached(&cache_path);
     }
 
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let pdf = Pdf::new(bytes).map_err(|error| anyhow!("parsing PDF: {error}"))?;
+    let bytes = crate::pdf::map_pdf(path).with_context(|| format!("reading {}", path.display()))?;
+    let pdf = Pdf::new(Arc::new(bytes)).map_err(|error| anyhow!("parsing PDF: {error}"))?;
     let pages = pdf.pages();
     let page = pages
         .first()
