@@ -10,6 +10,7 @@ directories = "6.0.0"
 gpui-kit = "1.0.0"
 hayro = "0.10.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+memmap2 = "0.9.12"
 rfd = "0.18.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rust-s3 = { version = "0.39.0", default-features = false, features = [

@@ -19,7 +19,9 @@ use crate::{
 
 pub(crate) const MAX_RENDER_WIDTH: u32 = 3200;
 const MAX_RENDER_HEIGHT: u32 = 4800;
-const BITMAP_CACHE_ENTRIES: usize = 10;
+/// Byte budget for cached page bitmaps. A full-width page is tens of
+/// megabytes, so the cache is budgeted by bytes rather than entries.
+const BITMAP_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 /// A finished (or failed) piece of PDF work.
 #[derive(Clone)]
@@ -122,6 +124,7 @@ fn worker_loop(
     events: async_mpsc::UnboundedSender<RenderOutcome>,
 ) {
     let mut current: Option<LoadedDoc> = None;
+    let mut render_ahead = RenderAhead::default();
     while let Ok(command) = commands.recv() {
         match command {
             Command::Open {
@@ -129,6 +132,7 @@ fn worker_loop(
                 path,
                 generation,
             } => {
+                render_ahead = RenderAhead::default();
                 if current.as_ref().is_some_and(|doc| doc.doc_id == doc_id) {
                     let doc = current.as_ref().unwrap();
                     let _ = events.send(RenderOutcome::Loaded {
@@ -166,6 +170,12 @@ fn worker_loop(
                 page,
                 width,
             } => {
+                // Prefetches queued behind a page the reader is waiting for
+                // are stale by the time they run: the UI only keeps one page
+                // on screen, so skip them instead of rasterizing for nothing.
+                if render_ahead.is_skippable(page) {
+                    continue;
+                }
                 let Some(doc) = current.as_mut().filter(|doc| doc.doc_id == doc_id) else {
                     let _ = events.send(RenderOutcome::Failed {
                         doc_id,
@@ -177,7 +187,10 @@ fn worker_loop(
                 };
                 let width = width.clamp(64, MAX_RENDER_WIDTH);
                 let started = Instant::now();
-                match doc.render(page, width) {
+                render_ahead.requested(page);
+                let outcome = doc.render(page, width);
+                render_ahead.finished();
+                match outcome {
                     Ok((image, text)) => {
                         let _ = events.send(RenderOutcome::Rendered {
                             doc_id,
@@ -210,12 +223,50 @@ pub(crate) fn render_image_from_rgba(
     height: u32,
     rgba: &[u8],
 ) -> Option<Arc<RenderImage>> {
-    let mut bgra = Vec::with_capacity(rgba.len());
-    for pixel in rgba.as_chunks::<4>().0 {
-        bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+    // GPUI uploads BGRA. Copy once, then swap R and B in place: a second
+    // full-size buffer would double the transient memory of every render.
+    let mut bgra = rgba.to_vec();
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
     }
     let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+/// Memory-map a PDF file.
+///
+/// Library files are immutable, content-addressed blobs, so the mapping stays
+/// valid for as long as it is held; the OS can page it out instead of the
+/// process keeping the whole file resident.
+pub(crate) fn map_pdf(path: &Path) -> std::io::Result<memmap2::Mmap> {
+    let file = std::fs::File::open(path)?;
+    // SAFETY: the file is never rewritten or truncated while open, and a
+    // deleted file keeps its inode alive through the open descriptor.
+    unsafe { memmap2::Mmap::map(&file) }
+}
+
+/// Decides whether a queued render is worth doing.
+///
+/// Requests arrive in order and the UI shows at most one page, so once a
+/// render is pending for a page, a queued prefetch of a different page would
+/// only be shown if the reader navigated there before the main render ran.
+#[derive(Default)]
+struct RenderAhead {
+    pending: Option<u32>,
+}
+
+impl RenderAhead {
+    fn requested(&mut self, page: u32) {
+        self.pending = Some(page);
+    }
+
+    fn finished(&mut self) {
+        self.pending = None;
+    }
+
+    fn is_skippable(&self, page: u32) -> bool {
+        self.pending.is_some_and(|pending| pending != page)
+    }
 }
 
 struct LoadedDoc {
@@ -225,15 +276,22 @@ struct LoadedDoc {
     interpreter_settings: InterpreterSettings,
     render_settings: RenderSettings,
     cache_order: VecDeque<(u32, u32)>,
-    bitmaps: HashMap<(u32, u32), Arc<RenderImage>>,
-    text_layers: HashMap<u32, Arc<Vec<TextGlyph>>>,
+    bitmaps: HashMap<(u32, u32), CachedPage>,
+    bitmap_bytes: usize,
+    bitmap_budget: usize,
+}
+
+struct CachedPage {
+    image: Arc<RenderImage>,
+    text: Arc<Vec<TextGlyph>>,
+    bytes: usize,
 }
 
 impl LoadedDoc {
     fn load(doc_id: &str, path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path)
-            .map_err(|err| format!("could not read {}: {err}", path.display()))?;
-        let pdf = Pdf::new(bytes).map_err(|err| format!("could not parse PDF: {err}"))?;
+        let bytes =
+            map_pdf(path).map_err(|err| format!("could not read {}: {err}", path.display()))?;
+        let pdf = Pdf::new(Arc::new(bytes)).map_err(|err| format!("could not parse PDF: {err}"))?;
         let toc = extract_toc(&pdf);
         Ok(Self {
             doc_id: doc_id.to_string(),
@@ -243,7 +301,8 @@ impl LoadedDoc {
             render_settings: RenderSettings::default(),
             cache_order: VecDeque::new(),
             bitmaps: HashMap::new(),
-            text_layers: HashMap::new(),
+            bitmap_bytes: 0,
+            bitmap_budget: BITMAP_CACHE_BYTES,
         })
     }
 
@@ -258,19 +317,24 @@ impl LoadedDoc {
     ) -> Result<(Arc<RenderImage>, Arc<Vec<TextGlyph>>), String> {
         let key = (page_index, width);
         if let Some(cached) = self.bitmaps.get(&key) {
-            let text = self
-                .text_layers
-                .get(&page_index)
-                .cloned()
-                .unwrap_or_else(|| Arc::new(Vec::new()));
-            return Ok((cached.clone(), text));
+            let image = cached.image.clone();
+            let text = cached.text.clone();
+            self.touch_bitmap(key);
+            return Ok((image, text));
         }
+
+        // Text is width-independent: reuse it from another cached width of
+        // the same page when possible.
+        let cached_text = self
+            .bitmaps
+            .iter()
+            .find(|((page, _), _)| *page == page_index)
+            .map(|(_, cached)| cached.text.clone());
 
         let Self {
             pdf,
             interpreter_settings,
             render_settings,
-            text_layers,
             ..
         } = self;
         let pages = pdf.pages();
@@ -292,7 +356,7 @@ impl LoadedDoc {
             bg_color: WHITE,
         };
 
-        let extracted_text = if text_layers.contains_key(&page_index) {
+        let extracted_text = if cached_text.is_some() {
             None
         } else {
             Some(
@@ -316,32 +380,50 @@ impl LoadedDoc {
         }))
         .map_err(|_| "the PDF renderer panicked on this page".to_string())?;
 
-        let image = render_image_from_rgba(
-            pixmap.width() as u32,
-            pixmap.height() as u32,
-            pixmap.data_as_u8_slice(),
-        )
-        .ok_or_else(|| "renderer produced an invalid pixel buffer".to_string())?;
+        let pixmap_width = u32::from(pixmap.width());
+        let pixmap_height = u32::from(pixmap.height());
+        let image = render_image_from_rgba(pixmap_width, pixmap_height, pixmap.data_as_u8_slice())
+            .ok_or_else(|| "renderer produced an invalid pixel buffer".to_string())?;
         let text = match extracted_text {
-            Some(glyphs) => {
-                let text = Arc::new(glyphs);
-                text_layers.insert(page_index, text.clone());
-                text
-            }
-            None => text_layers
-                .get(&page_index)
-                .cloned()
-                .unwrap_or_else(|| Arc::new(Vec::new())),
+            Some(glyphs) => Arc::new(glyphs),
+            None => cached_text.unwrap_or_default(),
         };
 
-        self.bitmaps.insert(key, image.clone());
-        self.cache_order.push_back(key);
-        while self.cache_order.len() > BITMAP_CACHE_ENTRIES {
-            if let Some(oldest) = self.cache_order.pop_front() {
-                self.bitmaps.remove(&oldest);
+        let bytes = pixmap_width as usize * pixmap_height as usize * 4;
+        self.remember_bitmap(
+            key,
+            CachedPage {
+                image: image.clone(),
+                text: text.clone(),
+                bytes,
+            },
+        );
+        Ok((image, text))
+    }
+
+    /// Insert a rendered page, evicting least recently used pages while the
+    /// cache is over budget.
+    fn remember_bitmap(&mut self, key: (u32, u32), page: CachedPage) {
+        self.bitmap_bytes += page.bytes;
+        if let Some(previous) = self.bitmaps.insert(key, page) {
+            self.bitmap_bytes -= previous.bytes;
+        }
+        self.touch_bitmap(key);
+        while self.bitmap_bytes > self.bitmap_budget && self.bitmaps.len() > 1 {
+            let Some(oldest) = self.cache_order.pop_front() else {
+                break;
+            };
+            if let Some(page) = self.bitmaps.remove(&oldest) {
+                self.bitmap_bytes -= page.bytes;
             }
         }
-        Ok((image, text))
+    }
+
+    fn touch_bitmap(&mut self, key: (u32, u32)) {
+        if let Some(index) = self.cache_order.iter().position(|cached| *cached == key) {
+            self.cache_order.remove(index);
+        }
+        self.cache_order.push_back(key);
     }
 }
 
@@ -409,5 +491,32 @@ mod tests {
     fn reports_out_of_range_pages() {
         let (mut doc, _dir) = loaded_doc();
         assert!(doc.render(5, 100).is_err());
+    }
+
+    #[test]
+    fn evicts_pages_past_the_byte_budget() {
+        let (mut doc, _dir) = loaded_doc();
+        doc.bitmap_budget = 1;
+        doc.render(0, 100).unwrap();
+        assert_eq!(doc.bitmaps.len(), 1);
+        doc.render(0, 101).unwrap();
+        assert_eq!(doc.bitmaps.len(), 1);
+        assert!(doc.bitmaps.contains_key(&(0, 101)));
+        let size = doc.bitmaps[&(0, 101)].image.size(0);
+        assert_eq!(
+            doc.bitmap_bytes,
+            u32::from(size.width) as usize * u32::from(size.height) as usize * 4
+        );
+    }
+
+    #[test]
+    fn skips_prefetches_queued_behind_another_page() {
+        let mut ahead = RenderAhead::default();
+        assert!(!ahead.is_skippable(3));
+        ahead.requested(3);
+        assert!(!ahead.is_skippable(3));
+        assert!(ahead.is_skippable(4));
+        ahead.finished();
+        assert!(!ahead.is_skippable(4));
     }
 }

@@ -2067,6 +2067,7 @@ dependencies = [
  "gpui-kit",
  "hayro",
  "image",
+ "memmap2",
  "rfd",
  "rusqlite",
  "rust-s3",

@@ -369,9 +369,10 @@ impl GenesisApp {
         cx.spawn_in(window, async move |this, cx| {
             while let Some(thumbnail) = events.next().await {
                 let updated = this.update_in(cx, |app, _window, cx| {
-                    // A thumbnail can finish after its document was removed.
-                    if !app
-                        .library
+                    // A thumbnail can finish after its document was removed or
+                    // after the library moved to another page.
+                    let (start, end) = app.library_page_bounds();
+                    if !app.library[start..end]
                         .iter()
                         .any(|entry| entry.document.id == thumbnail.document_id)
                     {
@@ -392,6 +393,7 @@ impl GenesisApp {
     pub(crate) fn reload_library(&mut self) {
         self.library = self.db.list_library().unwrap_or_default();
         self.clamp_library_page();
+        self.prune_thumbnails();
         self.enqueue_thumbnails();
     }
 
@@ -414,6 +416,8 @@ impl GenesisApp {
         let next = (self.library_page as isize + delta).clamp(0, last) as usize;
         if next != self.library_page {
             self.library_page = next;
+            self.prune_thumbnails();
+            self.enqueue_thumbnails();
             cx.notify();
         }
     }
@@ -465,8 +469,22 @@ impl GenesisApp {
         }
     }
 
+    /// Keep only the covers the current library page can show. Only one page
+    /// is visible at a time, so caching every cover in the library would grow
+    /// with the library for no benefit.
+    fn prune_thumbnails(&mut self) {
+        let (start, end) = self.library_page_bounds();
+        let visible: HashSet<String> = self.library[start..end]
+            .iter()
+            .map(|entry| entry.document.id.clone())
+            .collect();
+        self.thumbnails.retain(|id, _| visible.contains(id));
+        self.requested_thumbnails.retain(|id| visible.contains(id));
+    }
+
     fn enqueue_thumbnails(&mut self) {
-        for entry in &self.library {
+        let (start, end) = self.library_page_bounds();
+        for entry in &self.library[start..end] {
             let document_id = entry.document.id.clone();
             if self.thumbnails.contains_key(&document_id)
                 || !self.requested_thumbnails.insert(document_id.clone())
