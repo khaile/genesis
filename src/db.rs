@@ -416,6 +416,92 @@ impl Db {
         )?;
         Ok(())
     }
+
+    /// Forget the sync bookkeeping for an object that no longer exists.
+    pub fn remove_sync_record(&self, object_key: &str) -> Result<()> {
+        self.lock()
+            .execute("DELETE FROM sync_state WHERE object_key = ?1", [object_key])?;
+        Ok(())
+    }
+
+    /// Remember that an object was deleted locally and must be deleted from the bucket.
+    pub fn mark_object_deleted(&self, object_key: &str) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO deleted_objects (object_key, deleted_at) VALUES (?1, ?2)
+             ON CONFLICT(object_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+            params![object_key, now_unix()],
+        )?;
+        Ok(())
+    }
+
+    /// Drop a deletion marker once the object is gone from the bucket.
+    pub fn clear_object_deleted(&self, object_key: &str) -> Result<()> {
+        self.lock().execute(
+            "DELETE FROM deleted_objects WHERE object_key = ?1",
+            [object_key],
+        )?;
+        Ok(())
+    }
+
+    /// Objects deleted locally whose bucket deletion has not completed yet.
+    pub fn deleted_objects(&self) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT object_key FROM deleted_objects ORDER BY deleted_at, object_key")?;
+        let keys = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(keys)
+    }
+
+    /// Remember a bucket rename that still has to happen.
+    pub fn mark_pending_rename(
+        &self,
+        document_id: &str,
+        old_key: &str,
+        new_key: &str,
+    ) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO pending_renames (document_id, old_key, new_key)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(document_id) DO UPDATE SET
+                old_key = excluded.old_key,
+                new_key = excluded.new_key",
+            params![document_id, old_key, new_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_pending_rename(&self, document_id: &str) -> Result<()> {
+        self.lock().execute(
+            "DELETE FROM pending_renames WHERE document_id = ?1",
+            [document_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_rename(&self, document_id: &str) -> Result<Option<(String, String)>> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT old_key, new_key FROM pending_renames WHERE document_id = ?1")?;
+        Ok(stmt
+            .query_row([document_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?)
+    }
+
+    /// Every unfinished rename, oldest first, as `(document_id, old_key, new_key)`.
+    pub fn pending_renames(&self) -> Result<Vec<(String, String, String)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT p.document_id, p.old_key, p.new_key
+             FROM pending_renames p JOIN documents d ON d.id = p.document_id
+             ORDER BY p.rowid",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
 }
 
 fn migrate(conn: &mut Connection) -> Result<()> {
@@ -477,6 +563,29 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             CREATE INDEX IF NOT EXISTS bookmarks_document
                 ON bookmarks (document_id, page);
             PRAGMA user_version = 2;",
+        )?;
+        tx.commit()?;
+    }
+    if version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS deleted_objects (
+                object_key TEXT PRIMARY KEY,
+                deleted_at INTEGER NOT NULL
+            );
+            PRAGMA user_version = 3;",
+        )?;
+        tx.commit()?;
+    }
+    if version < 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pending_renames (
+                document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                old_key TEXT NOT NULL,
+                new_key TEXT NOT NULL
+            );
+            PRAGMA user_version = 4;",
         )?;
         tx.commit()?;
     }

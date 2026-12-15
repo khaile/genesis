@@ -440,10 +440,7 @@ impl GenesisApp {
             let document = document.clone();
             let title = title.clone();
             let description = if synced {
-                format!(
-                    "“{title}” will be deleted from this device. It is also in your bucket, so \
-                     it will come back on the next sync."
-                )
+                format!("“{title}” will be deleted from this device and from your bucket.")
             } else {
                 format!("“{title}” will be permanently deleted from this device.")
             };

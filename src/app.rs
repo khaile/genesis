@@ -436,6 +436,23 @@ impl GenesisApp {
 
     /// Delete a document's database row, local PDF and cached cover.
     pub(crate) fn remove_document_now(&mut self, document: &Document, cx: &mut Context<Self>) {
+        let mut warning = None;
+        // Every bucket key this document may occupy: its current key plus both
+        // ends of a rename that has not finished yet.
+        let mut keys: Vec<String> = document.remote_key.clone().into_iter().collect();
+        match self.db.pending_rename(&document.id) {
+            Ok(Some((old_key, new_key))) => {
+                keys.push(old_key);
+                keys.push(new_key);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                warning = Some(format!("could not read the pending rename: {error}"));
+            }
+        }
+        keys.sort();
+        keys.dedup();
+
         if let Err(error) = self.db.remove_document(&document.id) {
             self.set_status(
                 format!("Could not remove “{}”: {error}", document.title),
@@ -445,7 +462,19 @@ impl GenesisApp {
             return;
         }
 
-        let mut warning = None;
+        for key in keys {
+            // Mark it before the bucket request: if that fails or the app
+            // quits, the next sync retries the deletion instead of
+            // re-downloading the file.
+            if let Err(error) = self.db.mark_object_deleted(&key) {
+                warning.get_or_insert_with(|| {
+                    format!("could not remember to delete {key} from the bucket: {error}")
+                });
+            }
+            self.bucket
+                .delete(self.bucket_config.clone(), self.db.clone(), key);
+        }
+
         match std::fs::remove_file(&document.local_path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -763,6 +792,25 @@ impl GenesisApp {
             SyncEvent::Uploaded { key, .. } => {
                 self.reload_library();
                 self.set_status(format!("Uploaded {key}"), StatusKind::Success, cx);
+            }
+            SyncEvent::Deleted { key } => {
+                self.set_status(
+                    format!("Deleted {key} from the bucket"),
+                    StatusKind::Success,
+                    cx,
+                );
+            }
+            SyncEvent::Renamed {
+                document_id: _,
+                old_key,
+                new_key,
+            } => {
+                self.reload_library();
+                self.set_status(
+                    format!("Renamed {old_key} to {new_key} in the bucket"),
+                    StatusKind::Success,
+                    cx,
+                );
             }
             SyncEvent::Finished {
                 downloaded,
