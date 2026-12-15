@@ -40,9 +40,29 @@ impl GenesisApp {
         let page = reader.page;
         let page_count = reader.page_count;
         let zoom = reader.zoom;
-        let image = reader.image.clone();
+        let tiles = reader.tiles.clone();
+        let spans = reader.tile_spans.clone();
         let text = reader.text.clone();
         let selection = reader.selection.map(|selection| selection.range());
+        let selection_head = reader.selection.map(|selection| selection.head);
+        let selecting = reader.selecting;
+        let marks = PageMarks {
+            selection,
+            matches: reader
+                .find
+                .as_ref()
+                .map(|find| {
+                    find.matches
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, matched)| matched.page == page)
+                        .map(|(index, matched)| {
+                            (matched.start, matched.end, Some(index) == find.current)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
         let display_width = reader.display_width;
         let display_height = reader.display_height;
         let loading = reader.loading;
@@ -72,21 +92,7 @@ impl GenesisApp {
             placeholder_width * 1.32
         };
 
-        let page_area = if let Some(image) = image {
-            div()
-                .flex()
-                .justify_center()
-                .min_w_full()
-                .child(div().shadow_lg().bg(white()).child(selectable_page(
-                    image,
-                    display_width,
-                    display_height,
-                    text,
-                    selection,
-                    cx.entity(),
-                )))
-                .into_any_element()
-        } else if let Some(error) = error {
+        let page_area = if let Some(error) = error {
             div()
                 .flex()
                 .flex_col()
@@ -116,9 +122,83 @@ impl GenesisApp {
                         .icon(IconName::RefreshCw)
                         .label("Try again")
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.request_page_render(window, cx);
+                            this.retry_page_render(window, cx);
                         })),
                 )
+                .into_any_element()
+        } else if !spans.is_empty() {
+            let mut column = div().flex().flex_col();
+            for (index, (top, bottom)) in spans.iter().enumerate() {
+                let tile_height = (display_height * (bottom - top)).max(1.0);
+                match tiles.get(index).and_then(|tile| tile.clone()) {
+                    Some(image) => {
+                        column = column.child(selectable_page(
+                            image,
+                            display_width,
+                            tile_height,
+                            text.clone(),
+                            marks.clone(),
+                            (*top, *bottom),
+                            cx.entity(),
+                        ));
+                    }
+                    None => {
+                        let mut cell = div().w(px(display_width)).h(px(tile_height)).bg(white());
+                        if loading && index == 0 {
+                            cell = cell
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Spinner::new());
+                        }
+                        column = column.child(cell);
+                    }
+                }
+            }
+            let mut page_column = div().relative().shadow_lg().bg(white()).child(column);
+            if !selecting
+                && selection.is_some_and(|(start, end)| end > start)
+                && let Some(glyph) = selection_head.and_then(|head| text.get(head))
+            {
+                const POPUP: f32 = 30.0;
+                // Sit next to the end of the selection: to the right of the
+                // cursor when there is room, otherwise to its left.
+                let right = glyph.rect[2] * display_width + 6.0;
+                let left = if right + POPUP <= display_width - 8.0 {
+                    right
+                } else {
+                    (glyph.rect[0] * display_width - POPUP - 6.0)
+                        .clamp(8.0, (display_width - POPUP - 8.0).max(8.0))
+                };
+                let above = glyph.rect[1] * display_height - POPUP - 4.0;
+                let top = if above >= 8.0 {
+                    above
+                } else {
+                    (glyph.rect[3] * display_height + 4.0)
+                        .min((display_height - POPUP - 8.0).max(8.0))
+                };
+                page_column = page_column.child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        // Keep the page's own mouse handlers from replacing the
+                        // selection under the popup.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            Button::new("copy-selection-popup")
+                                .icon(IconName::Copy)
+                                .tooltip("Copy")
+                                .small()
+                                .on_click(cx.listener(Self::on_copy_popup_click)),
+                        ),
+                );
+            }
+            div()
+                .flex()
+                .justify_center()
+                .min_w_full()
+                .child(page_column)
                 .into_any_element()
         } else {
             let label = if loading {
@@ -258,14 +338,6 @@ impl GenesisApp {
                                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                                         this.toggle_bookmark(cx);
                                     })),
-                            )
-                            .child(
-                                Button::new("copy-selection")
-                                    .ghost()
-                                    .icon(IconName::Copy)
-                                    .disabled(selection.is_none())
-                                    .tooltip("Copy selected text (⌘C)")
-                                    .on_click(cx.listener(Self::on_copy_click)),
                             ),
                     )
                     .child(
@@ -683,15 +755,73 @@ impl GenesisApp {
     }
 }
 
+/// Paint one inclusive glyph range, merging neighbours into line runs so the
+/// highlight has no seams between glyphs.
+#[allow(clippy::too_many_arguments)]
+fn paint_glyph_range(
+    window: &mut Window,
+    glyphs: &[TextGlyph],
+    (start, end): (usize, usize),
+    (tile_top, tile_bottom): (f32, f32),
+    span: f32,
+    bounds: Bounds<Pixels>,
+    color: gpui_kit::Hsla,
+) {
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let mut runs: Vec<[f32; 4]> = Vec::new();
+    for glyph in glyphs.iter().take(end + 1).skip(start) {
+        let center = (glyph.rect[1] + glyph.rect[3]) / 2.0;
+        if center < tile_top || center >= tile_bottom {
+            continue;
+        }
+        let [x0, y0, x1, y1] = glyph.rect;
+        if let Some(run) = runs.last_mut() {
+            let same_line = y0 < run[3] && y1 > run[1];
+            let gap = x0 - run[2];
+            // Bridge spaces inside a line, but not a column gutter.
+            let bridge = (run[3] - run[1]).max(y1 - y0);
+            if same_line && gap <= bridge {
+                run[0] = run[0].min(x0);
+                run[1] = run[1].min(y0);
+                run[2] = run[2].max(x1);
+                run[3] = run[3].max(y1);
+                continue;
+            }
+        }
+        runs.push([x0, y0, x1, y1]);
+    }
+    for [x0, y0, x1, y1] in runs {
+        let top = (y0 - tile_top) / span;
+        let bottom = (y1 - tile_top) / span;
+        let origin = point(
+            bounds.left() + px(x0 * width),
+            bounds.top() + px(top * height),
+        );
+        let quad_size = size(px((x1 - x0) * width), px((bottom - top) * height));
+        window.paint_quad(fill(Bounds::new(origin, quad_size), color));
+    }
+}
+
+/// Text ranges painted over a page tile: the user's selection and search hits.
+#[derive(Clone, Default)]
+struct PageMarks {
+    selection: Option<(usize, usize)>,
+    /// Inclusive glyph ranges, with whether each match is the active one.
+    matches: Vec<(usize, usize, bool)>,
+}
+
 /// A rendered page with an invisible text layer: drag to select, ⌘C to copy.
 fn selectable_page(
     image: Arc<RenderImage>,
     display_width: f32,
     display_height: f32,
     glyphs: Arc<Vec<TextGlyph>>,
-    selection: Option<(usize, usize)>,
+    marks: PageMarks,
+    (tile_top, tile_bottom): (f32, f32),
     entity: Entity<GenesisApp>,
 ) -> Canvas<Bounds<Pixels>> {
+    let span = (tile_bottom - tile_top).max(f32::EPSILON);
     canvas(
         move |bounds, _window, _cx| bounds,
         move |bounds, _prepaint, window, _cx| {
@@ -701,23 +831,38 @@ fn selectable_page(
                 tracing::error!(%error, "could not paint the PDF page");
             }
 
-            if let Some((start, end)) = selection {
-                let width = f32::from(bounds.size.width);
-                let height = f32::from(bounds.size.height);
-                for glyph in glyphs.iter().take(end + 1).skip(start) {
-                    let origin = point(
-                        bounds.left() + px(glyph.rect[0] * width),
-                        bounds.top() + px(glyph.rect[1] * height),
+            // Search hits first, the active one on top, then the selection.
+            for active in [false, true] {
+                for (start, end, is_active) in marks.matches.iter() {
+                    if *is_active != active {
+                        continue;
+                    }
+                    let color = if active {
+                        theme::accent_soft(0.45)
+                    } else {
+                        theme::accent_soft(0.16)
+                    };
+                    paint_glyph_range(
+                        window,
+                        &glyphs,
+                        (*start, *end),
+                        (tile_top, tile_bottom),
+                        span,
+                        bounds,
+                        color,
                     );
-                    let glyph_size = size(
-                        px((glyph.rect[2] - glyph.rect[0]) * width),
-                        px((glyph.rect[3] - glyph.rect[1]) * height),
-                    );
-                    window.paint_quad(fill(
-                        Bounds::new(origin, glyph_size),
-                        theme::accent_soft(0.28),
-                    ));
                 }
+            }
+            if let Some(selection) = marks.selection {
+                paint_glyph_range(
+                    window,
+                    &glyphs,
+                    selection,
+                    (tile_top, tile_bottom),
+                    span,
+                    bounds,
+                    theme::accent_soft(0.28),
+                );
             }
 
             if glyphs.is_empty() {
@@ -733,7 +878,7 @@ fn selectable_page(
                 {
                     return;
                 }
-                let index = hit_test(&down_glyphs, bounds, event.position);
+                let index = hit_test(&down_glyphs, bounds, event.position, tile_top, span);
                 down_entity.update(cx, |app, cx| app.begin_selection(index, cx));
             });
 
@@ -743,17 +888,28 @@ fn selectable_page(
                 if phase != DispatchPhase::Bubble {
                     return;
                 }
-                let selecting = move_entity.read_with(cx, |app: &GenesisApp, _| {
-                    app.reader.as_ref().is_some_and(|reader| reader.selecting)
+                // Every tile registers this handler, so only the tile that
+                // owns the selection anchor may extend it.
+                let anchor_here = move_entity.read_with(cx, |app: &GenesisApp, _| {
+                    let Some(reader) = app.reader.as_ref() else {
+                        return false;
+                    };
+                    reader.selecting
+                        && reader.selection.is_some_and(|selection| {
+                            move_glyphs.get(selection.anchor).is_none_or(|glyph| {
+                                let center = (glyph.rect[1] + glyph.rect[3]) / 2.0;
+                                center >= tile_top && center < tile_bottom
+                            })
+                        })
                 });
-                if !selecting {
+                if !anchor_here {
                     return;
                 }
                 let position = point(
                     event.position.x.clamp(bounds.left(), bounds.right()),
                     event.position.y.clamp(bounds.top(), bounds.bottom()),
                 );
-                let index = hit_test(&move_glyphs, bounds, position);
+                let index = hit_test(&move_glyphs, bounds, position, tile_top, span);
                 move_entity.update(cx, |app, cx| app.extend_selection(index, cx));
             });
 
@@ -772,14 +928,21 @@ fn selectable_page(
 
 /// Find the glyph under a point, falling back to the closest one so dragging
 /// into whitespace still extends the selection sensibly.
-fn hit_test(glyphs: &[TextGlyph], bounds: Bounds<Pixels>, position: Point<Pixels>) -> usize {
+fn hit_test(
+    glyphs: &[TextGlyph],
+    bounds: Bounds<Pixels>,
+    position: Point<Pixels>,
+    tile_top: f32,
+    span: f32,
+) -> usize {
     if glyphs.is_empty() {
         return 0;
     }
     let width = f32::from(bounds.size.width).max(1.0);
     let height = f32::from(bounds.size.height).max(1.0);
     let x = (f32::from(position.x - bounds.left()) / width).clamp(0.0, 1.0);
-    let y = (f32::from(position.y - bounds.top()) / height).clamp(0.0, 1.0);
+    let local_y = (f32::from(position.y - bounds.top()) / height).clamp(0.0, 1.0);
+    let y = tile_top + local_y * span;
 
     let mut best: Option<(usize, f32)> = None;
     for (index, glyph) in glyphs.iter().enumerate() {

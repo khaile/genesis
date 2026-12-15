@@ -161,6 +161,66 @@ impl<'a> Device<'a> for TextCollector {
 }
 
 /// The text between two glyph indices, with rough line and word breaks.
+/// Find `query` in the glyphs, case-insensitively, returning inclusive glyph
+/// ranges. Spaces that the text layer only implies (gaps between words or
+/// lines) are inserted so multi-word queries match.
+pub fn find_matches(glyphs: &[TextGlyph], query: &str) -> Vec<(usize, usize)> {
+    let query: Vec<char> = query
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .collect();
+    if query.is_empty() {
+        return Vec::new();
+    }
+
+    let mut haystack: Vec<char> = Vec::new();
+    let mut glyph_of_char: Vec<usize> = Vec::new();
+    let mut previous: Option<&TextGlyph> = None;
+    for (index, glyph) in glyphs.iter().enumerate() {
+        if let Some(previous) = previous {
+            let height = (previous.rect[3] - previous.rect[1]).max(0.001);
+            let line_changed = (glyph.rect[1] - previous.rect[1]).abs() > height * 0.6;
+            let gap = glyph.rect[0] - previous.rect[2] > height * 0.25;
+            if (line_changed || gap)
+                && haystack.last() != Some(&' ')
+                && !glyph.text.starts_with(char::is_whitespace)
+            {
+                haystack.push(' ');
+                glyph_of_char.push(index.saturating_sub(1));
+            }
+        }
+        for ch in glyph.text.chars() {
+            if ch.is_whitespace() {
+                if haystack.last() != Some(&' ') {
+                    haystack.push(' ');
+                    glyph_of_char.push(index);
+                }
+            } else {
+                for lower in ch.to_lowercase() {
+                    haystack.push(lower);
+                    glyph_of_char.push(index);
+                }
+            }
+        }
+        previous = Some(glyph);
+    }
+
+    let mut matches = Vec::new();
+    let mut index = 0;
+    while index + query.len() <= haystack.len() {
+        if haystack[index..index + query.len()] == query[..] {
+            matches.push((glyph_of_char[index], glyph_of_char[index + query.len() - 1]));
+            index += query.len();
+        } else {
+            index += 1;
+        }
+    }
+    matches
+}
+
 pub fn selection_text(glyphs: &[TextGlyph], start: usize, end: usize) -> String {
     let (start, end) = if start <= end {
         (start, end)

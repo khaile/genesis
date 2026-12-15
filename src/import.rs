@@ -98,6 +98,49 @@ pub fn title_from_file_name(file_name: &str) -> String {
     }
 }
 
+/// Turn user input into a document name that is safe to use as a display title
+/// and as a bucket object name. The `.pdf` suffix is optional in the input,
+/// punctuation is dropped, and every word is capitalized.
+pub fn normalize_document_name(input: &str) -> String {
+    let trimmed = input.trim();
+    let stem = match trimmed.rsplit_once('.') {
+        Some((stem, extension)) if extension.eq_ignore_ascii_case("pdf") => stem,
+        _ => trimmed,
+    };
+    let cleaned: String = stem
+        .chars()
+        .map(|c| {
+            // Keep contractions readable: "don't" rather than "dont".
+            if c.is_alphanumeric() || c.is_whitespace() || matches!(c, '\'' | '’') {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .map(capitalize_word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Uppercase the first letter of a word, keeping the rest as typed so acronyms
+/// like `PDF` survive.
+fn capitalize_word(word: &str) -> String {
+    let mut result = String::with_capacity(word.len());
+    let mut capitalized = false;
+    for c in word.chars() {
+        if !capitalized && c.is_alphabetic() {
+            result.extend(c.to_uppercase());
+            capitalized = true;
+        } else {
+            result.push(c);
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

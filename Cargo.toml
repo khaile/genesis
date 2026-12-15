@@ -32,6 +32,11 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 unicode-segmentation = "1.14.0"
 urlencoding = "2.1.3"
+# Must match the vello_cpu that hayro uses, so the multithreading feature applies to the PDF rasterizer.
+# Nothing imports this crate directly.
+vello_cpu = { version = "0.4.0", default-features = false, features = [
+    "multithreading",
+] }
 
 [dev-dependencies]
 tempfile = "3"
