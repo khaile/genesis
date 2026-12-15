@@ -8,7 +8,11 @@ A quiet, local-first PDF reader built with [GPUI Kit](https://gpui-kit.com) on
 [GPUI](https://gpui.rs), SQLite, and optional Hugging Face Storage Bucket sync.
 macOS and Linux, on x86_64 and arm64.
 
-![Library](assets/docs/library.png)
+![home-macos-arm64](assets/docs/home-macos-arm64.png)
+Genesis app is running on macOS arm64.
+
+![home-linux-arm64](assets/docs/home-linux-arm64.png)
+Genesis app is running on Linux arm64 - Omarchy for Apple Silicon.
 
 ## Features
 
@@ -23,10 +27,6 @@ macOS and Linux, on x86_64 and arm64.
 - **Optional bucket sync** – pull and upload PDFs through a Hugging Face
   Storage Bucket's S3-compatible API, with optional auto sync at launch and
   every five minutes.
-
-![Reader](assets/docs/reader.png)
-
-![Table of contents](assets/docs/contents.png)
 
 ## Install
 
