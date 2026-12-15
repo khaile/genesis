@@ -313,6 +313,32 @@ mod tests {
         }
     }
 
+    fn glyph(text: &str, x: f32) -> TextGlyph {
+        TextGlyph {
+            text: text.to_string(),
+            rect: [x, 0.1, x + 0.05, 0.12],
+        }
+    }
+
+    #[test]
+    fn finds_matches_across_implied_spaces() {
+        let glyphs = vec![glyph("Hello", 0.1), glyph("World", 0.2)];
+        assert_eq!(find_matches(&glyphs, "hello world"), vec![(0, 1)]);
+        assert_eq!(find_matches(&glyphs, "WORLD"), vec![(1, 1)]);
+        assert!(find_matches(&glyphs, "goodbye").is_empty());
+        assert!(find_matches(&glyphs, "   ").is_empty());
+    }
+
+    #[test]
+    fn finds_text_in_the_glyph_layer() {
+        let pdf = hayro::hayro_syntax::Pdf::new(pdf_with_text()).unwrap();
+        let glyphs = extract_text(&pdf.pages()[0]);
+        let matches = find_matches(&glyphs, "hello world");
+        assert_eq!(matches.len(), 1);
+        let (start, end) = matches[0];
+        assert_eq!(selection_text(&glyphs, start, end).trim(), "Hello world");
+    }
+
     #[test]
     fn copies_a_selection_with_spaces() {
         let glyphs = vec![

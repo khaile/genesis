@@ -119,6 +119,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("c", ToggleContentsPanel, Some("Reader")),
         KeyBinding::new("cmd-c", CopySelection, Some("Reader")),
         KeyBinding::new("ctrl-c", CopySelection, Some("Reader")),
+        KeyBinding::new("cmd-f", Find, Some("Reader")),
+        KeyBinding::new("ctrl-f", Find, Some("Reader")),
         KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
         KeyBinding::new("f11", ToggleFullscreen, None),
     ]);
@@ -1919,6 +1921,7 @@ impl Render for GenesisApp {
             .on_action(cx.listener(Self::handle_toggle_bookmarks_panel))
             .on_action(cx.listener(Self::handle_toggle_contents_panel))
             .on_action(cx.listener(Self::handle_copy_selection))
+            .on_action(cx.listener(Self::handle_find))
             .on_action(cx.listener(Self::handle_open_file))
             .on_action(cx.listener(Self::handle_open_settings))
             .on_action(cx.listener(Self::handle_about))

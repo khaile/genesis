@@ -12,6 +12,7 @@ use gpui_kit::{
     component::{
         Disableable as _, Icon, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
+        input::Input,
         scroll::ScrollableElement as _,
         spinner::Spinner,
         tab::{Tab, TabBar},
@@ -415,6 +416,7 @@ impl GenesisApp {
                             ),
                     ),
             )
+            .child(self.find_bar(cx))
             .child(
                 div()
                     .flex()
@@ -429,8 +431,76 @@ impl GenesisApp {
                     .child(page_scroll),
             )
             .child(self.status_bar(
-                "← → pages · 0 fit · c contents · b bookmark · m marks · ⌘C copy · esc library",
+                "← → pages · 0 fit · c contents · b bookmark · m marks · ⌘F find · ⌘C copy · esc library",
             ))
+    }
+
+    fn find_bar(&mut self, cx: &mut Context<Self>) -> Div {
+        let Some(find) = self.reader.as_ref().and_then(|reader| reader.find.as_ref()) else {
+            return div();
+        };
+        let input = find.input.clone();
+        let total = find.matches.len();
+        let current = find.current.map(|current| current + 1).unwrap_or(0);
+        let searching = find.searching;
+        let query = find.query.clone();
+        let label = if query.is_empty() {
+            String::new()
+        } else if total == 0 {
+            if searching {
+                "Searching…".to_string()
+            } else {
+                "No matches".to_string()
+            }
+        } else if searching {
+            format!("{current} of {total}+")
+        } else {
+            format!("{current} of {total}")
+        };
+        let has_matches = total > 0;
+        div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_1()
+            .px(px(20.))
+            .py(px(6.))
+            .child(Input::new(&input).cleanable(true).w(px(200.)))
+            .child(
+                div()
+                    .min_w(px(64.))
+                    .text_center()
+                    .text_size(theme::rem(12.))
+                    .text_color(theme::muted())
+                    .child(label),
+            )
+            .child(
+                Button::new("find-prev")
+                    .ghost()
+                    .icon(IconName::ChevronUp)
+                    .tooltip("Previous match (⇧Enter)")
+                    .disabled(!has_matches)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.step_match(-1, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("find-next")
+                    .ghost()
+                    .icon(IconName::ChevronDown)
+                    .tooltip("Next match (Enter)")
+                    .disabled(!has_matches)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.step_match(1, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("find-close")
+                    .ghost()
+                    .icon(IconName::Close)
+                    .tooltip("Close find")
+                    .on_click(cx.listener(|this, _, _, cx| this.close_find(cx))),
+            )
     }
 
     fn sidebar(
