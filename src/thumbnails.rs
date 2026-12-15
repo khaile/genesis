@@ -7,13 +7,10 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use gpui_kit::RenderImage;
-use hayro::{
-    PixmapSettings, RenderCache, RenderSettings, hayro_interpret::InterpreterSettings,
-    hayro_syntax::Pdf, vello_cpu::color::palette::css::WHITE,
-};
+use hayro::{RenderCache, RenderSettings, hayro_interpret::InterpreterSettings, hayro_syntax::Pdf};
 use tokio::sync::mpsc as async_mpsc;
 
-use crate::pdf::render_image_from_rgba;
+use crate::pdf::{render_image_from_rgba, render_page_slice};
 
 /// Rendered width of a cover. Displayed at ~46×56 logical pixels, so this
 /// leaves room for 2× displays.
@@ -92,8 +89,16 @@ fn worker(requests: mpsc::Receiver<Request>, events: async_mpsc::UnboundedSender
 
 fn load_thumbnail(document_id: &str, path: &Path, covers_dir: &Path) -> Result<Arc<RenderImage>> {
     let cache_path = covers_dir.join(format!("{document_id}.png"));
-    if cache_path.exists() {
-        return load_cached(&cache_path);
+    if cache_path.exists()
+        && let Ok(cached) = load_cached(&cache_path)
+    {
+        let size = cached.size(0);
+        let aspect = u32::from(size.height) as f32 / u32::from(size.width).max(1) as f32;
+        // Covers cached by older builds for a very tall first page are a
+        // sliver; regenerate those.
+        if aspect <= 8.0 {
+            return Ok(cached);
+        }
     }
 
     let bytes = crate::pdf::map_pdf(path).with_context(|| format!("reading {}", path.display()))?;
@@ -102,23 +107,33 @@ fn load_thumbnail(document_id: &str, path: &Path, covers_dir: &Path) -> Result<A
     let page = pages
         .first()
         .ok_or_else(|| anyhow!("the PDF has no pages"))?;
-    let (page_width, _) = page.render_dimensions();
-    if page_width <= 0.0 {
+    let (page_width, page_height) = page.render_dimensions();
+    if page_width <= 0.0 || page_height <= 0.0 {
         return Err(anyhow!("the first page has an empty size"));
     }
     let scale = THUMBNAIL_WIDTH as f32 / page_width;
+    let full_height = page_height * scale;
+    // A whole book exported as one very tall page would shrink to a sliver
+    // in the cover box; show its top instead.
+    let visible_height = if full_height / THUMBNAIL_WIDTH as f32 > 2.0 {
+        (THUMBNAIL_WIDTH as f32 * 4.0 / 3.0).min(full_height)
+    } else {
+        full_height
+    };
     let settings = InterpreterSettings::default();
     let render_settings = RenderSettings::default();
-    let pixmap = hayro::render(
+    let cache = RenderCache::new();
+    let pixmap = render_page_slice(
         page,
-        &RenderCache::new(),
+        &cache,
         &settings,
         &render_settings,
-        &PixmapSettings {
-            x_scale: scale,
-            y_scale: scale,
-            bg_color: WHITE,
-        },
+        scale,
+        (
+            THUMBNAIL_WIDTH as u16,
+            visible_height.ceil().max(1.0) as u16,
+        ),
+        0.0,
     );
     let image = render_image_from_rgba(
         pixmap.width() as u32,

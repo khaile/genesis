@@ -8,12 +8,12 @@ use std::{
 };
 
 use gpui_kit::{
-    App, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, KeyBinding,
-    RenderImage, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Subscription, Window,
-    actions,
+    App, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable as _,
+    KeyBinding, RenderImage, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Subscription,
+    Window, actions,
     component::{
         IndexPath, WindowExt as _,
-        input::InputState,
+        input::{InputEvent, InputState},
         searchable_list::SearchableVec,
         select::{SelectEvent, SelectState},
     },
@@ -28,9 +28,9 @@ use crate::{
     config::BucketConfig,
     db::{Bookmark, Db, Document, LibraryEntry},
     fonts::FontConfig,
-    import::import_pdf_file,
+    import::{import_pdf_file, normalize_document_name},
     paths::AppPaths,
-    pdf::{MAX_RENDER_WIDTH, PdfEvents, PdfRenderer, RenderOutcome},
+    pdf::{MAX_RENDER_WIDTH, PdfEvents, PdfRenderer, RenderOutcome, SearchMatch, tile_height_for},
     sync::{BucketSync, SyncEvent, SyncEvents},
     text_layer::{TextGlyph, selection_text},
     theme,
@@ -82,6 +82,7 @@ actions!(
         ToggleBookmarksPanel,
         ToggleContentsPanel,
         CopySelection,
+        Find,
         ToggleFullscreen,
         Quit
     ]
@@ -118,6 +119,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("c", ToggleContentsPanel, Some("Reader")),
         KeyBinding::new("cmd-c", CopySelection, Some("Reader")),
         KeyBinding::new("ctrl-c", CopySelection, Some("Reader")),
+        KeyBinding::new("cmd-f", Find, Some("Reader")),
+        KeyBinding::new("ctrl-f", Find, Some("Reader")),
         KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
         KeyBinding::new("f11", ToggleFullscreen, None),
     ]);
@@ -144,13 +147,32 @@ pub(crate) struct Status {
     pub kind: StatusKind,
 }
 
+/// In-document find: query, results, and which match is active.
+pub(crate) struct FindState {
+    pub input: Entity<InputState>,
+    pub query: String,
+    pub matches: Vec<SearchMatch>,
+    pub current: Option<usize>,
+    /// Bumped whenever the query changes; older worker results are ignored.
+    pub search_id: u64,
+    pub searching: bool,
+}
+
 pub(crate) struct ReaderState {
     pub document: Document,
     pub page: u32,
     pub page_count: u32,
     pub zoom: f32,
     pub generation: u64,
-    pub image: Option<Arc<RenderImage>>,
+    /// Rendered tiles, indexed by tile number; `None` is a placeholder.
+    pub tiles: Vec<Option<Arc<RenderImage>>>,
+    /// Vertical span of every tile as a fraction of the page height.
+    pub tile_spans: Vec<(f32, f32)>,
+    pub tile_count: u32,
+    pub requested_tiles: HashSet<u32>,
+    /// Height / width of every page, learned when the document loads.
+    pub aspects: Vec<f32>,
+    pub page_aspect: f32,
     pub display_width: f32,
     pub display_height: f32,
     pub requested_width: u32,
@@ -174,11 +196,11 @@ pub(crate) struct ReaderState {
     pub text: Arc<Vec<TextGlyph>>,
     pub selection: Option<Selection>,
     pub selecting: bool,
-    prefetched_around: Option<(u32, u32)>,
     pub sidebar_tab: SidebarTab,
     pub show_sidebar: bool,
     /// Width of the sidebar when shown, in logical pixels.
     pub sidebar_width: f32,
+    pub find: Option<FindState>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +245,10 @@ pub struct GenesisApp {
     pub(crate) renderer: PdfRenderer,
     pub(crate) bucket: BucketSync,
     pub(crate) library: Vec<LibraryEntry>,
+    /// The whole library, before the title search is applied.
+    pub(crate) library_all: Vec<LibraryEntry>,
+    pub(crate) library_search: Entity<InputState>,
+    pub(crate) library_query: String,
     pub(crate) library_page: usize,
     pub(crate) view: View,
     pub(crate) reader: Option<ReaderState>,
@@ -251,7 +277,20 @@ impl GenesisApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let library = db.list_library().unwrap_or_default();
+        let library_all = db.list_library().unwrap_or_default();
+        let library = library_all.clone();
+        let library_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search titles…"));
+        cx.subscribe(&library_search, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.library_query = input.read(cx).value().to_string();
+                this.apply_library_filter();
+                this.library_page = 0;
+                this.prune_thumbnails();
+                this.enqueue_thumbnails();
+                cx.notify();
+            }
+        })
+        .detach();
         let bucket_config = BucketConfig::load(&db).unwrap_or_default();
         let font = FontConfig::load(&db).unwrap_or_default();
         let font_families = available_font_families(cx, &font.family);
@@ -275,6 +314,9 @@ impl GenesisApp {
             renderer,
             bucket,
             library,
+            library_all,
+            library_search,
+            library_query: String::new(),
             library_page: 0,
             view: View::Library,
             reader: None,
@@ -403,10 +445,16 @@ impl GenesisApp {
     }
 
     pub(crate) fn reload_library(&mut self) {
-        self.library = self.db.list_library().unwrap_or_default();
+        self.library_all = self.db.list_library().unwrap_or_default();
+        self.apply_library_filter();
         self.clamp_library_page();
         self.prune_thumbnails();
         self.enqueue_thumbnails();
+    }
+
+    /// Rebuild the visible list from the full library and the current query.
+    fn apply_library_filter(&mut self) {
+        self.library = filter_library(&self.library_all, &self.library_query);
     }
 
     pub(crate) fn library_page_count(&self) -> usize {
@@ -436,6 +484,23 @@ impl GenesisApp {
 
     /// Delete a document's database row, local PDF and cached cover.
     pub(crate) fn remove_document_now(&mut self, document: &Document, cx: &mut Context<Self>) {
+        let mut warning = None;
+        // Every bucket key this document may occupy: its current key plus both
+        // ends of a rename that has not finished yet.
+        let mut keys: Vec<String> = document.remote_key.clone().into_iter().collect();
+        match self.db.pending_rename(&document.id) {
+            Ok(Some((old_key, new_key))) => {
+                keys.push(old_key);
+                keys.push(new_key);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                warning = Some(format!("could not read the pending rename: {error}"));
+            }
+        }
+        keys.sort();
+        keys.dedup();
+
         if let Err(error) = self.db.remove_document(&document.id) {
             self.set_status(
                 format!("Could not remove “{}”: {error}", document.title),
@@ -445,7 +510,19 @@ impl GenesisApp {
             return;
         }
 
-        let mut warning = None;
+        for key in keys {
+            // Mark it before the bucket request: if that fails or the app
+            // quits, the next sync retries the deletion instead of
+            // re-downloading the file.
+            if let Err(error) = self.db.mark_object_deleted(&key) {
+                warning.get_or_insert_with(|| {
+                    format!("could not remember to delete {key} from the bucket: {error}")
+                });
+            }
+            self.bucket
+                .delete(self.bucket_config.clone(), self.db.clone(), key);
+        }
+
         match std::fs::remove_file(&document.local_path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -479,6 +556,70 @@ impl GenesisApp {
                 cx,
             ),
         }
+    }
+
+    /// Rename a document locally and, when it is synced, in the bucket as well.
+    /// The bucket rename is stored first so a failed request is retried by the
+    /// next sync instead of being lost.
+    pub(crate) fn rename_document_now(
+        &mut self,
+        document: &Document,
+        input: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let name = normalize_document_name(input);
+        if name.is_empty() {
+            self.set_status("A document name cannot be empty.", StatusKind::Error, cx);
+            return;
+        }
+        // Read the current row: a queued rename or a double submit may have
+        // changed it since the caller captured the document.
+        let current = self.db.get_document(&document.id).ok().flatten();
+        let (title, file_name, remote_key) = match current {
+            Some(current) => (current.title, current.file_name, current.remote_key),
+            None => (
+                document.title.clone(),
+                document.file_name.clone(),
+                document.remote_key.clone(),
+            ),
+        };
+        if name == title && file_name == format!("{name}.pdf") {
+            return;
+        }
+        let file_name = format!("{name}.pdf");
+        if let Err(error) = self.db.rename_document(&document.id, &name, &file_name) {
+            self.set_status(
+                format!("Could not rename “{}”: {error}", document.title),
+                StatusKind::Error,
+                cx,
+            );
+            return;
+        }
+
+        if let Some(old_key) = remote_key {
+            let new_key = self.bucket_config.object_key(&file_name);
+            if let Err(error) = self
+                .db
+                .mark_pending_rename(&document.id, &old_key, &new_key)
+            {
+                self.set_status(
+                    format!("Renamed locally, but could not queue the bucket rename: {error}"),
+                    StatusKind::Error,
+                    cx,
+                );
+            } else {
+                self.bucket.rename(
+                    self.bucket_config.clone(),
+                    self.db.clone(),
+                    document.id.clone(),
+                    old_key,
+                    new_key,
+                );
+            }
+        }
+
+        self.reload_library();
+        self.set_status(format!("Renamed to “{name}”."), StatusKind::Success, cx);
     }
 
     /// Keep only the covers the current library page can show. Only one page
@@ -574,7 +715,12 @@ impl GenesisApp {
             page_count,
             zoom: reading.zoom.clamp(MIN_ZOOM, MAX_ZOOM),
             generation,
-            image: None,
+            tiles: Vec::new(),
+            tile_spans: Vec::new(),
+            tile_count: 0,
+            requested_tiles: HashSet::new(),
+            aspects: Vec::new(),
+            page_aspect: 1.32,
             display_width: 0.0,
             display_height: 0.0,
             requested_width: 0,
@@ -593,10 +739,10 @@ impl GenesisApp {
             text: Arc::new(Vec::new()),
             selection: None,
             selecting: false,
-            prefetched_around: None,
             sidebar_tab: SidebarTab::Contents,
             show_sidebar: false,
             sidebar_width: SIDEBAR_WIDTH,
+            find: None,
         });
         self.view = View::Reader;
         self.persist_progress();
@@ -624,35 +770,107 @@ impl GenesisApp {
         let render_width = (logical_width * scale)
             .round()
             .clamp(64.0, MAX_RENDER_WIDTH as f32) as u32;
-        // Lay the page out at its target width right away; the rendered bitmap
-        // may be capped below that on large windows or at high zoom.
-        let aspect = if reader.display_width > 0.0 && reader.display_height > 0.0 {
-            reader.display_height / reader.display_width
-        } else {
-            1.32
-        };
-        let logical_changed = (reader.display_width - logical_width).abs() > 0.5;
+        let aspect = reader.page_aspect.max(0.05);
         reader.requested_logical_width = logical_width;
-        if logical_changed {
-            reader.display_width = logical_width;
-            reader.display_height = logical_width * aspect;
-        }
-        if reader.requested_width == render_width && (reader.image.is_some() || reader.loading) {
-            if logical_changed {
-                cx.notify();
+        reader.display_width = logical_width;
+        reader.display_height = logical_width * aspect;
+
+        if reader.requested_width != render_width {
+            reader.requested_width = render_width;
+            reader.tiles.clear();
+            reader.requested_tiles.clear();
+            reader.tile_spans.clear();
+            let scaled_height = aspect * render_width as f32;
+            let tile_height = tile_height_for(render_width) as f32;
+            let count = (scaled_height / tile_height).ceil().max(1.0) as u32;
+            reader.tile_count = count;
+            reader.tiles.resize(count as usize, None);
+            for index in 0..count {
+                let top = index as f32 * tile_height;
+                let bottom = ((index + 1) as f32 * tile_height).min(scaled_height);
+                reader
+                    .tile_spans
+                    .push((top / scaled_height, bottom / scaled_height));
             }
-            return;
+            reader.loading = true;
+            reader.error = None;
         }
-        reader.requested_width = render_width;
-        reader.loading = true;
-        reader.error = None;
-        self.renderer.render(
-            &reader.document.id,
-            reader.generation,
-            reader.page,
-            render_width,
-        );
+        self.request_visible_tiles(window);
         cx.notify();
+    }
+
+    /// Retry the tiles that failed for the current page.
+    pub(crate) fn retry_page_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(reader) = self.reader.as_mut() {
+            reader.requested_tiles.clear();
+            reader.error = None;
+        }
+        self.request_page_render(window, cx);
+    }
+
+    /// Ask the renderer for the tiles currently on screen (plus one tile of
+    /// margin), skipping ones that are already rendered or in flight.
+    fn request_visible_tiles(&mut self, window: &mut Window) {
+        let (doc_id, generation, page, width, first, last, requests) = {
+            let Some(reader) = self.reader.as_mut() else {
+                return;
+            };
+            let width = reader.requested_width;
+            if width == 0 || reader.tile_count == 0 {
+                return;
+            }
+            let bounds = reader.scroll_handle.bounds();
+            let viewport_height = if f32::from(bounds.size.height) > 1.0 {
+                f32::from(bounds.size.height)
+            } else {
+                f32::from(window.bounds().size.height) * 0.8
+            };
+            let (first, last) = visible_tile_range(reader, viewport_height);
+            // In-flight requests outside the viewport may be skipped by the
+            // worker without a result, so forget them here.
+            reader
+                .requested_tiles
+                .retain(|index| *index >= first && *index <= last);
+            // Drop bitmaps that scrolled far away. The renderer keeps a byte
+            // budget of its own, so scrolling back stays cheap without the UI
+            // holding every tile of a very tall page forever.
+            for (index, slot) in reader.tiles.iter_mut().enumerate() {
+                if (index as u32) < first || (index as u32) > last {
+                    *slot = None;
+                }
+            }
+            let mut requests = Vec::new();
+            for index in first..=last {
+                if reader
+                    .tiles
+                    .get(index as usize)
+                    .is_some_and(|tile| tile.is_some())
+                    || reader.requested_tiles.contains(&index)
+                {
+                    continue;
+                }
+                requests.push(index);
+            }
+            if !requests.is_empty() {
+                reader.requested_tiles.extend(requests.iter().copied());
+                reader.loading = true;
+                reader.error = None;
+            }
+            (
+                reader.document.id.clone(),
+                reader.generation,
+                reader.page,
+                width,
+                first,
+                last,
+                requests,
+            )
+        };
+        self.renderer.viewport(&doc_id, page, width, first, last);
+        for index in requests {
+            self.renderer
+                .render(&doc_id, generation, page, width, index);
+        }
     }
 
     fn handle_render(
@@ -667,6 +885,7 @@ impl GenesisApp {
                 generation,
                 page_count,
                 toc,
+                aspects,
             } => {
                 let matches = self.reader.as_ref().is_some_and(|reader| {
                     reader.document.id == doc_id && reader.generation == generation
@@ -677,6 +896,12 @@ impl GenesisApp {
                         if page_count > 0 {
                             reader.page = reader.page.min(page_count - 1);
                         }
+                        reader.aspects = aspects;
+                        reader.page_aspect = reader
+                            .aspects
+                            .get(reader.page as usize)
+                            .copied()
+                            .unwrap_or(1.32);
                         reader.toc = toc;
                         reader.collapsed_toc.clear();
                         reader.active_toc = None;
@@ -694,7 +919,7 @@ impl GenesisApp {
                 generation,
                 page,
                 width,
-                image,
+                tile,
                 text,
                 elapsed_ms,
             } => {
@@ -704,39 +929,52 @@ impl GenesisApp {
                         && reader.page == page
                         && reader.requested_width == width
                 });
-                if matches {
-                    let size = image.size(0);
-                    let image_width = u32::from(size.width).max(1) as f32;
-                    let image_height = u32::from(size.height) as f32;
-                    if let Some(reader) = self.reader.as_mut() {
-                        reader.display_width = reader.requested_logical_width;
-                        reader.display_height = reader.display_width * image_height / image_width;
-                        reader.image = Some(image);
-                        reader.text = text;
-                        reader.selection = None;
-                        reader.loading = false;
-                        reader.error = None;
-                        if reader.scroll_to_bottom_pending {
-                            reader.scroll_to_bottom_pending = false;
-                            reader.scroll_handle.scroll_to_bottom();
-                        }
-                        tracing::debug!(page, width, elapsed_ms, "rendered PDF page");
+                if matches
+                    && let Some(reader) = self.reader.as_mut()
+                    && let Some(slot) = reader.tiles.get_mut(tile.index as usize)
+                {
+                    *slot = Some(tile.image);
+                    reader.text = text;
+                    reader.requested_tiles.remove(&tile.index);
+                    reader.loading = false;
+                    if reader.scroll_to_bottom_pending && tile.index == 0 {
+                        reader.scroll_to_bottom_pending = false;
+                        reader.scroll_handle.scroll_to_bottom();
                     }
-                    self.prefetch_neighbors();
+                    tracing::debug!(page, width, elapsed_ms, "rendered PDF tile");
+                }
+                self.request_visible_tiles(window);
+            }
+            RenderOutcome::Searched {
+                doc_id,
+                generation,
+                search_id,
+                query,
+                matches,
+                next_page,
+            } => {
+                if let Some(page) = self
+                    .apply_search_result(doc_id, generation, search_id, query, matches, next_page)
+                {
+                    self.jump_to_page(page, window, cx);
                 }
             }
             RenderOutcome::Failed {
                 doc_id,
                 generation,
-                page: _,
+                page,
                 message,
             } => {
                 let matches = self.reader.as_ref().is_some_and(|reader| {
-                    reader.document.id == doc_id && reader.generation == generation
+                    reader.document.id == doc_id
+                        && reader.generation == generation
+                        && page.is_none_or(|page| reader.page == page)
                 });
                 if matches && let Some(reader) = self.reader.as_mut() {
                     reader.loading = false;
                     reader.error = Some(message);
+                    // The failed tile stays marked as requested, so it is not
+                    // retried in a loop; "Try again" clears it.
                 }
             }
         }
@@ -763,6 +1001,25 @@ impl GenesisApp {
             SyncEvent::Uploaded { key, .. } => {
                 self.reload_library();
                 self.set_status(format!("Uploaded {key}"), StatusKind::Success, cx);
+            }
+            SyncEvent::Deleted { key } => {
+                self.set_status(
+                    format!("Deleted {key} from the bucket"),
+                    StatusKind::Success,
+                    cx,
+                );
+            }
+            SyncEvent::Renamed {
+                document_id: _,
+                old_key,
+                new_key,
+            } => {
+                self.reload_library();
+                self.set_status(
+                    format!("Renamed {old_key} to {new_key} in the bucket"),
+                    StatusKind::Success,
+                    cx,
+                );
             }
             SyncEvent::Finished {
                 downloaded,
@@ -815,29 +1072,6 @@ impl GenesisApp {
 
     /// Render the neighbouring pages while the reader is idle, so turning a
     /// page usually costs only a channel round-trip.
-    fn prefetch_neighbors(&mut self) {
-        let Some(reader) = self.reader.as_ref() else {
-            return;
-        };
-        let width = reader.requested_width;
-        if width == 0 || reader.loading || reader.prefetched_around == Some((reader.page, width)) {
-            return;
-        }
-        let doc_id = reader.document.id.clone();
-        let generation = reader.generation;
-        let page = reader.page;
-        let page_count = reader.page_count;
-        if let Some(previous) = page.checked_sub(1) {
-            self.renderer.prefetch(&doc_id, generation, previous, width);
-        }
-        if page + 1 < page_count {
-            self.renderer.prefetch(&doc_id, generation, page + 1, width);
-        }
-        if let Some(reader) = self.reader.as_mut() {
-            reader.prefetched_around = Some((page, width));
-        }
-    }
-
     pub(crate) fn change_page(&mut self, delta: i64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(reader) = self.reader.as_mut() else {
             return;
@@ -847,6 +1081,11 @@ impl GenesisApp {
         let next = (reader.page as i64 + delta).clamp(0, max as i64) as u32;
         if next != reader.page {
             reader.page = next;
+            reader.page_aspect = reader
+                .aspects
+                .get(next as usize)
+                .copied()
+                .unwrap_or(reader.page_aspect);
             reader.text = Arc::new(Vec::new());
             reader.selection = None;
             reader.requested_width = 0;
@@ -868,6 +1107,11 @@ impl GenesisApp {
         let next = page.min(max);
         if next != reader.page {
             reader.page = next;
+            reader.page_aspect = reader
+                .aspects
+                .get(next as usize)
+                .copied()
+                .unwrap_or(reader.page_aspect);
             reader.text = Arc::new(Vec::new());
             reader.selection = None;
             reader.requested_width = 0;
@@ -946,6 +1190,8 @@ impl GenesisApp {
         self.persist_progress();
         self.view = View::Library;
         self.reader = None;
+        // Drop any queued page rasterization for the document being closed.
+        self.renderer.viewport("", 0, 0, 1, 0);
         self.settings = None;
         self.reload_library();
         self.reader_focus(window, cx);
@@ -1221,13 +1467,167 @@ impl GenesisApp {
         self.copy_selection(cx);
     }
 
-    pub(crate) fn on_copy_click(
+    pub(crate) fn on_copy_popup_click(
         &mut self,
         _: &ClickEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.copy_selection(cx);
+        // The popup exists for this selection, so dismiss both together.
+        if let Some(reader) = self.reader.as_mut() {
+            reader.selection = None;
+            reader.selecting = false;
+        }
+        cx.notify();
+    }
+
+    fn handle_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(window, cx);
+    }
+
+    /// Show the find bar and focus its input.
+    pub(crate) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        if reader.find.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in document…"));
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _input, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => this.on_find_query_changed(cx),
+                    InputEvent::PressEnter { shift, .. } => {
+                        this.step_match(if *shift { -1 } else { 1 }, window, cx);
+                    }
+                    _ => {}
+                },
+            )
+            .detach();
+            reader.find = Some(FindState {
+                input: input.clone(),
+                query: String::new(),
+                matches: Vec::new(),
+                current: None,
+                search_id: 0,
+                searching: false,
+            });
+        }
+        if let Some(find) = reader.find.as_ref() {
+            find.input.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_find(&mut self, cx: &mut Context<Self>) {
+        if let Some(reader) = self.reader.as_mut() {
+            reader.find = None;
+        }
+        cx.notify();
+    }
+
+    fn on_find_query_changed(&mut self, cx: &mut Context<Self>) {
+        let request = {
+            let Some(reader) = self.reader.as_mut() else {
+                return;
+            };
+            let Some(find) = reader.find.as_mut() else {
+                return;
+            };
+            let query = find.input.read(cx).value().trim().to_string();
+            if query == find.query {
+                return;
+            }
+            find.query = query;
+            find.matches.clear();
+            find.current = None;
+            find.search_id += 1;
+            find.searching = !find.query.is_empty();
+            if find.searching {
+                Some((
+                    reader.document.id.clone(),
+                    reader.generation,
+                    find.search_id,
+                    find.query.clone(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((doc_id, generation, search_id, query)) = request {
+            self.renderer
+                .search(&doc_id, generation, search_id, query, 0);
+        }
+        cx.notify();
+    }
+
+    /// Move to the next (or previous) match, wrapping around.
+    pub(crate) fn step_match(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let target = {
+            let Some(reader) = self.reader.as_mut() else {
+                return;
+            };
+            let Some(find) = reader.find.as_mut() else {
+                return;
+            };
+            if find.matches.is_empty() {
+                return;
+            }
+            let count = find.matches.len() as isize;
+            let current = find.current.unwrap_or(0) as isize;
+            let next = (current + delta).rem_euclid(count) as usize;
+            find.current = Some(next);
+            find.matches[next].page
+        };
+        self.jump_to_page(target, window, cx);
+    }
+
+    /// Apply one chunk of search results. Returns a page to jump to and, while
+    /// more pages remain, the continuation request.
+    fn apply_search_result(
+        &mut self,
+        doc_id: String,
+        generation: u64,
+        search_id: u64,
+        query: String,
+        matches: Vec<SearchMatch>,
+        next_page: Option<u32>,
+    ) -> Option<u32> {
+        let (request, jump) = {
+            let reader = self.reader.as_mut()?;
+            if reader.document.id != doc_id || reader.generation != generation {
+                return None;
+            }
+            let find = reader.find.as_mut()?;
+            if find.search_id != search_id || find.query != query {
+                return None;
+            }
+            let first_result = find.matches.is_empty();
+            find.matches.extend(matches);
+            find.searching = next_page.is_some();
+            let jump = first_result
+                .then(|| find.matches.first().map(|m| m.page))
+                .flatten();
+            if jump.is_some() {
+                find.current = Some(0);
+            }
+            let request = next_page.map(|from| {
+                (
+                    reader.document.id.clone(),
+                    reader.generation,
+                    find.search_id,
+                    find.query.clone(),
+                    from,
+                )
+            });
+            (request, jump)
+        };
+        if let Some((doc_id, generation, search_id, query, from)) = request {
+            self.renderer
+                .search(&doc_id, generation, search_id, query, from);
+        }
+        jump
     }
 
     pub(crate) fn copy_selection(&mut self, cx: &mut Context<Self>) {
@@ -1329,6 +1729,7 @@ impl GenesisApp {
         if let Some(delta) = turn {
             self.change_page(delta, window, cx);
         }
+        self.request_visible_tiles(window);
     }
 
     fn handle_next_page(&mut self, _: &NextPage, window: &mut Window, cx: &mut Context<Self>) {
@@ -1610,6 +2011,7 @@ impl Render for GenesisApp {
             .on_action(cx.listener(Self::handle_toggle_bookmarks_panel))
             .on_action(cx.listener(Self::handle_toggle_contents_panel))
             .on_action(cx.listener(Self::handle_copy_selection))
+            .on_action(cx.listener(Self::handle_find))
             .on_action(cx.listener(Self::handle_open_file))
             .on_action(cx.listener(Self::handle_open_settings))
             .on_action(cx.listener(Self::handle_about))
@@ -1638,6 +2040,60 @@ fn available_font_families(cx: &App, current: &SharedString) -> Vec<SharedString
     families
 }
 
+fn visible_tile_range(reader: &ReaderState, viewport_height: f32) -> (u32, u32) {
+    tile_range_for(
+        &reader.tile_spans,
+        reader.display_height,
+        (-f32::from(reader.scroll_handle.offset().y)).max(0.0),
+        viewport_height,
+        reader.tile_count,
+    )
+}
+
+fn tile_range_for(
+    tile_spans: &[(f32, f32)],
+    display_height: f32,
+    offset: f32,
+    viewport_height: f32,
+    tile_count: u32,
+) -> (u32, u32) {
+    if tile_count == 0 {
+        return (0, 0);
+    }
+    let total = display_height.max(1.0);
+    // The page column sits inside the scroll area's 36px vertical padding.
+    let top = (offset - 36.0).max(0.0);
+    let bottom = (top + viewport_height.max(1.0)).min(total);
+    let mut first = None;
+    let mut last = 0;
+    for (index, (span_top, span_bottom)) in tile_spans.iter().enumerate() {
+        let tile_top = span_top * total;
+        let tile_bottom = span_bottom * total;
+        if tile_bottom > top && tile_top < bottom {
+            first.get_or_insert(index as u32);
+            last = index as u32;
+        }
+    }
+    let Some(first) = first else {
+        return (0, tile_count.saturating_sub(1).min(1));
+    };
+    // No extra margin: a tile is expensive to rasterize and big to keep, so
+    // only the ones actually on screen are requested and retained.
+    (first.min(tile_count - 1), last.min(tile_count - 1))
+}
+
+fn filter_library(entries: &[LibraryEntry], query: &str) -> Vec<LibraryEntry> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return entries.to_vec();
+    }
+    entries
+        .iter()
+        .filter(|entry| entry.document.title.to_lowercase().contains(&query))
+        .cloned()
+        .collect()
+}
+
 fn file_url_to_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file://")?;
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
@@ -1647,7 +2103,11 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, file_url_to_path};
+    use super::{
+        LibraryEntry, READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, file_url_to_path,
+        filter_library, tile_range_for,
+    };
+    use crate::db::{Document, ReadingState};
     use std::path::PathBuf;
 
     #[test]
@@ -1674,5 +2134,54 @@ mod tests {
             Some(PathBuf::from("/tmp/a.pdf"))
         );
         assert_eq!(file_url_to_path("https://example.com/a.pdf"), None);
+    }
+
+    fn entry(title: &str) -> LibraryEntry {
+        LibraryEntry {
+            document: Document {
+                id: title.to_lowercase().replace(' ', "-"),
+                title: title.to_string(),
+                file_name: format!("{title}.pdf"),
+                local_path: format!("/tmp/{title}.pdf"),
+                size_bytes: 1,
+                page_count: None,
+                remote_key: None,
+                created_at: 0,
+                updated_at: 0,
+                last_opened_at: None,
+            },
+            reading: ReadingState::default(),
+        }
+    }
+
+    #[test]
+    fn visible_tile_range_follows_the_scroll_offset() {
+        let spans: Vec<(f32, f32)> = (0..10)
+            .map(|index| (index as f32 / 10.0, (index + 1) as f32 / 10.0))
+            .collect();
+
+        // At the top, tiles 0 and 1 are visible.
+        assert_eq!(tile_range_for(&spans, 1000.0, 0.0, 200.0, 10), (0, 1));
+        // Halfway down, tiles 4-6 are visible.
+        assert_eq!(tile_range_for(&spans, 1000.0, 536.0, 200.0, 10), (5, 6));
+        // Beyond the end, fall back to the first tiles.
+        assert_eq!(tile_range_for(&spans, 1000.0, 5000.0, 200.0, 10), (0, 1));
+        assert_eq!(tile_range_for(&spans, 1000.0, 0.0, 200.0, 1), (0, 0));
+    }
+
+    #[test]
+    fn library_search_matches_titles_case_insensitively() {
+        let entries = vec![
+            entry("Quantum Computation"),
+            entry("Attention Is All You Need"),
+            entry("The Art of War"),
+        ];
+
+        assert_eq!(filter_library(&entries, "").len(), 3);
+        assert_eq!(filter_library(&entries, "   ").len(), 3);
+        assert_eq!(filter_library(&entries, "quantum").len(), 1);
+        assert_eq!(filter_library(&entries, "ALL").len(), 1);
+        assert_eq!(filter_library(&entries, "art").len(), 1);
+        assert!(filter_library(&entries, "nothing").is_empty());
     }
 }

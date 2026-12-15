@@ -7,7 +7,10 @@ use gpui_kit::{
     assets::{Assets as ComponentAssets, icon_assets},
 };
 
-icon_assets!(ExtraIcons, [Bookmark, BookmarkCheck, PlugZap, Trash]);
+icon_assets!(
+    ExtraIcons,
+    [Bookmark, BookmarkCheck, Pencil, PlugZap, Search, Trash]
+);
 
 /// The application icon, shown in the About dialog.
 pub(crate) const APP_ICON: &str = "logo/genesis-icon-256.png";
@@ -45,6 +48,8 @@ mod tests {
     #[test]
     fn extra_icons_resolve() {
         assert!(AppAssets.load("icons/trash.svg").unwrap().is_some());
+        assert!(AppAssets.load("icons/pencil.svg").unwrap().is_some());
+        assert!(AppAssets.load("icons/search.svg").unwrap().is_some());
         assert!(AppAssets.load(APP_ICON).unwrap().is_some());
         assert!(
             AppAssets

@@ -7,21 +7,64 @@ use std::{
 
 use gpui_kit::RenderImage;
 use hayro::{
-    PixmapSettings, RenderCache, RenderSettings, hayro_interpret::InterpreterSettings,
-    hayro_syntax::Pdf, vello_cpu::color::palette::css::WHITE,
+    RenderCache, RenderSettings,
+    hayro_interpret::{InterpreterSettings, TransformExt},
+    hayro_syntax::Pdf,
+    kurbo::Affine,
 };
+// Direct dependency only to turn on its multithreading feature for hayro;
+// importing the types here keeps the dependency honest.
 use tokio::sync::mpsc as async_mpsc;
+use vello_cpu::{
+    Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit, color::palette::css::WHITE,
+};
 
 use crate::{
-    text_layer::{TextGlyph, extract_text},
+    text_layer::{TextGlyph, extract_text, find_matches},
     toc::{TocEntry, extract_toc},
 };
 
 pub(crate) const MAX_RENDER_WIDTH: u32 = 3200;
-const MAX_RENDER_HEIGHT: u32 = 4800;
-/// Byte budget for cached page bitmaps. A full-width page is tens of
-/// megabytes, so the cache is budgeted by bytes rather than entries.
-const BITMAP_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Target maximum bytes for one rendered tile. Tall pages are split into
+/// tiles so a single page bitmap stays bounded.
+const MAX_TILE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Tile height for a given render width: fewer, taller tiles on narrow pages,
+/// where interpreting the page dominates anyway. Clamped to the `u16` height
+/// supported by the rasterizer.
+pub(crate) fn tile_height_for(width: u32) -> u32 {
+    let pixels = MAX_TILE_BYTES / 4 / width.max(1) as usize;
+    (pixels as u32).clamp(4800, u16::MAX as u32)
+}
+/// Pages searched per worker command. Small enough that a page render can
+/// interleave between chunks.
+const SEARCH_CHUNK_PAGES: u32 = 4;
+/// Stop after this many matches so a common word cannot fill memory.
+const MAX_SEARCH_MATCHES: usize = 2000;
+/// Byte budget for cached page bitmaps. A full-width tile is tens of
+/// megabytes, so the cache is budgeted by bytes rather than entries. It holds
+/// a few tiles, so scrolling back through the visible region stays instant.
+const BITMAP_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// One vertical slice of a rendered page, at full display width.
+#[derive(Clone)]
+pub struct PageTile {
+    pub index: u32,
+    pub count: u32,
+    pub image: Arc<RenderImage>,
+    /// Vertical span of this tile within the page, as fractions of its height.
+    pub top: f32,
+    pub bottom: f32,
+}
+
+/// One occurrence of a search query in a document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub page: u32,
+    /// Inclusive glyph range inside the page's text layer.
+    pub start: usize,
+    pub end: usize,
+}
 
 /// A finished (or failed) piece of PDF work.
 #[derive(Clone)]
@@ -31,15 +74,26 @@ pub enum RenderOutcome {
         generation: u64,
         page_count: u32,
         toc: Vec<TocEntry>,
+        /// Height / width of every page, in page order.
+        aspects: Vec<f32>,
     },
     Rendered {
         doc_id: String,
         generation: u64,
         page: u32,
         width: u32,
-        image: Arc<RenderImage>,
+        tile: PageTile,
         text: Arc<Vec<TextGlyph>>,
         elapsed_ms: u64,
+    },
+    Searched {
+        doc_id: String,
+        generation: u64,
+        search_id: u64,
+        query: String,
+        matches: Vec<SearchMatch>,
+        /// Page to continue from, or `None` when the document is covered.
+        next_page: Option<u32>,
     },
     Failed {
         doc_id: String,
@@ -60,6 +114,24 @@ enum Command {
         generation: u64,
         page: u32,
         width: u32,
+        tile: u32,
+    },
+    /// The tiles the UI currently wants. Queued renders outside it are
+    /// dropped instead of being rasterized for nothing.
+    Viewport {
+        doc_id: String,
+        page: u32,
+        width: u32,
+        first: u32,
+        last: u32,
+    },
+    /// Search a chunk of pages, starting at `from_page`.
+    Search {
+        doc_id: String,
+        generation: u64,
+        search_id: u64,
+        query: String,
+        from_page: u32,
     },
 }
 
@@ -96,20 +168,45 @@ impl PdfRenderer {
         });
     }
 
-    pub fn render(&self, doc_id: &str, generation: u64, page: u32, width: u32) {
+    pub fn render(&self, doc_id: &str, generation: u64, page: u32, width: u32, tile: u32) {
         let _ = self.tx.send(Command::Render {
             doc_id: doc_id.to_string(),
             generation,
             page,
             width,
+            tile,
         });
     }
 
-    /// Warm the cache for a page the reader is likely to show next. Results
-    /// are still delivered through the same event stream and are ignored by
-    /// the UI unless they match the current page.
-    pub fn prefetch(&self, doc_id: &str, generation: u64, page: u32, width: u32) {
-        self.render(doc_id, generation, page, width);
+    /// Tell the worker which tiles are on screen, so queued renders for tiles
+    /// that scrolled away are skipped.
+    pub fn viewport(&self, doc_id: &str, page: u32, width: u32, first: u32, last: u32) {
+        let _ = self.tx.send(Command::Viewport {
+            doc_id: doc_id.to_string(),
+            page,
+            width,
+            first,
+            last,
+        });
+    }
+
+    /// Search a chunk of pages. The worker answers with `Searched` and the
+    /// caller sends the next chunk while the query is still current.
+    pub fn search(
+        &self,
+        doc_id: &str,
+        generation: u64,
+        search_id: u64,
+        query: String,
+        from_page: u32,
+    ) {
+        let _ = self.tx.send(Command::Search {
+            doc_id: doc_id.to_string(),
+            generation,
+            search_id,
+            query,
+            from_page,
+        });
     }
 }
 
@@ -124,7 +221,9 @@ fn worker_loop(
     events: async_mpsc::UnboundedSender<RenderOutcome>,
 ) {
     let mut current: Option<LoadedDoc> = None;
-    let mut render_ahead = RenderAhead::default();
+    // The tiles the UI last asked for. Renders queued before a scroll or page
+    // change are dropped instead of being rasterized for nothing.
+    let mut wanted: Option<(String, u32, u32, u32, u32)> = None;
     while let Ok(command) = commands.recv() {
         match command {
             Command::Open {
@@ -132,7 +231,7 @@ fn worker_loop(
                 path,
                 generation,
             } => {
-                render_ahead = RenderAhead::default();
+                wanted = None;
                 if current.as_ref().is_some_and(|doc| doc.doc_id == doc_id) {
                     let doc = current.as_ref().unwrap();
                     let _ = events.send(RenderOutcome::Loaded {
@@ -140,6 +239,7 @@ fn worker_loop(
                         generation,
                         page_count: doc.page_count(),
                         toc: doc.toc.clone(),
+                        aspects: doc.aspects(),
                     });
                     continue;
                 }
@@ -151,6 +251,7 @@ fn worker_loop(
                             generation,
                             page_count: doc.page_count(),
                             toc: doc.toc.clone(),
+                            aspects: doc.aspects(),
                         });
                         current = Some(doc);
                     }
@@ -164,16 +265,29 @@ fn worker_loop(
                     }
                 }
             }
+            Command::Viewport {
+                doc_id,
+                page,
+                width,
+                first,
+                last,
+            } => {
+                wanted = Some((doc_id, page, width, first, last));
+            }
             Command::Render {
                 doc_id,
                 generation,
                 page,
                 width,
+                tile,
             } => {
-                // Prefetches queued behind a page the reader is waiting for
-                // are stale by the time they run: the UI only keeps one page
-                // on screen, so skip them instead of rasterizing for nothing.
-                if render_ahead.is_skippable(page) {
+                if let Some((wanted_doc, wanted_page, wanted_width, first, last)) = &wanted
+                    && (*wanted_doc != doc_id
+                        || *wanted_page != page
+                        || *wanted_width != width
+                        || tile < *first
+                        || tile > *last)
+                {
                     continue;
                 }
                 let Some(doc) = current.as_mut().filter(|doc| doc.doc_id == doc_id) else {
@@ -187,17 +301,14 @@ fn worker_loop(
                 };
                 let width = width.clamp(64, MAX_RENDER_WIDTH);
                 let started = Instant::now();
-                render_ahead.requested(page);
-                let outcome = doc.render(page, width);
-                render_ahead.finished();
-                match outcome {
-                    Ok((image, text)) => {
+                match doc.render_tile(page, width, tile) {
+                    Ok((tile, text)) => {
                         let _ = events.send(RenderOutcome::Rendered {
                             doc_id,
                             generation,
                             page,
                             width,
-                            image,
+                            tile,
                             text,
                             elapsed_ms: started.elapsed().as_millis() as u64,
                         });
@@ -212,8 +323,70 @@ fn worker_loop(
                     }
                 }
             }
+            Command::Search {
+                doc_id,
+                generation,
+                search_id,
+                query,
+                from_page,
+            } => {
+                let Some(doc) = current.as_ref().filter(|doc| doc.doc_id == doc_id) else {
+                    let _ = events.send(RenderOutcome::Failed {
+                        doc_id,
+                        generation,
+                        page: None,
+                        message: "document is not open".to_string(),
+                    });
+                    continue;
+                };
+                let (matches, next_page) = doc.search(&query, from_page);
+                let _ = events.send(RenderOutcome::Searched {
+                    doc_id,
+                    generation,
+                    search_id,
+                    query,
+                    matches,
+                    next_page,
+                });
+            }
         }
     }
+}
+
+/// Rasterize the horizontal slice `[top, top + height)` (in pixels at `scale`)
+/// of a page into a fresh pixmap `width` pixels wide.
+pub(crate) fn render_page_slice<'a>(
+    page: &'a hayro::hayro_syntax::page::Page<'a>,
+    cache: &RenderCache<'a>,
+    interpreter_settings: &InterpreterSettings,
+    render_settings: &RenderSettings,
+    scale: f32,
+    (width, height): (u16, u16),
+    top: f32,
+) -> Pixmap {
+    let mut ctx = RenderContext::new(width, height);
+    let transform = Affine::translate((0.0, -f64::from(top)))
+        * Affine::scale(f64::from(scale))
+        * page.initial_transform(true).to_kurbo();
+    hayro::render_into(
+        page,
+        cache,
+        interpreter_settings,
+        render_settings,
+        &mut ctx,
+        transform,
+    );
+    ctx.flush();
+    let mut pixmap = Pixmap::new(ctx.width(), ctx.height());
+    ctx.render_with(
+        &mut pixmap,
+        &mut Resources::default(),
+        RasterizerSettings {
+            target_init: TargetInit::Clear(WHITE),
+            ..Default::default()
+        },
+    );
+    pixmap
 }
 
 /// Convert vello's premultiplied RGBA pixels into the BGRA `RenderImage` GPUI
@@ -245,45 +418,23 @@ pub(crate) fn map_pdf(path: &Path) -> std::io::Result<memmap2::Mmap> {
     unsafe { memmap2::Mmap::map(&file) }
 }
 
-/// Decides whether a queued render is worth doing.
-///
-/// Requests arrive in order and the UI shows at most one page, so once a
-/// render is pending for a page, a queued prefetch of a different page would
-/// only be shown if the reader navigated there before the main render ran.
-#[derive(Default)]
-struct RenderAhead {
-    pending: Option<u32>,
-}
-
-impl RenderAhead {
-    fn requested(&mut self, page: u32) {
-        self.pending = Some(page);
-    }
-
-    fn finished(&mut self) {
-        self.pending = None;
-    }
-
-    fn is_skippable(&self, page: u32) -> bool {
-        self.pending.is_some_and(|pending| pending != page)
-    }
-}
-
 struct LoadedDoc {
     doc_id: String,
     pdf: Pdf,
     toc: Vec<TocEntry>,
     interpreter_settings: InterpreterSettings,
     render_settings: RenderSettings,
-    cache_order: VecDeque<(u32, u32)>,
-    bitmaps: HashMap<(u32, u32), CachedPage>,
+    cache_order: VecDeque<(u32, u32, u32)>,
+    bitmaps: HashMap<(u32, u32, u32), CachedTile>,
     bitmap_bytes: usize,
     bitmap_budget: usize,
+    /// Text layers by page. Extracting text is far slower than a tile render,
+    /// so it is done once per page and shared by every width.
+    texts: HashMap<u32, Arc<Vec<TextGlyph>>>,
 }
 
-struct CachedPage {
+struct CachedTile {
     image: Arc<RenderImage>,
-    text: Arc<Vec<TextGlyph>>,
     bytes: usize,
 }
 
@@ -303,6 +454,7 @@ impl LoadedDoc {
             bitmaps: HashMap::new(),
             bitmap_bytes: 0,
             bitmap_budget: BITMAP_CACHE_BYTES,
+            texts: HashMap::new(),
         })
     }
 
@@ -310,26 +462,49 @@ impl LoadedDoc {
         self.pdf.pages().len() as u32
     }
 
-    fn render(
+    /// Height / width of every page, so the UI can lay a page out before any
+    /// tile has been rendered.
+    fn aspects(&self) -> Vec<f32> {
+        let pages = self.pdf.pages();
+        (0..pages.len())
+            .map(|index| {
+                pages
+                    .get(index)
+                    .map(|page| {
+                        let (width, height) = page.render_dimensions();
+                        if width > 0.0 { height / width } else { 1.32 }
+                    })
+                    .unwrap_or(1.32)
+            })
+            .collect()
+    }
+
+    /// Render one tile of a page at `width` device pixels.
+    fn render_tile(
         &mut self,
         page_index: u32,
         width: u32,
-    ) -> Result<(Arc<RenderImage>, Arc<Vec<TextGlyph>>), String> {
-        let key = (page_index, width);
+        tile_index: u32,
+    ) -> Result<(PageTile, Arc<Vec<TextGlyph>>), String> {
+        let key = (page_index, width, tile_index);
         if let Some(cached) = self.bitmaps.get(&key) {
             let image = cached.image.clone();
-            let text = cached.text.clone();
+            let text = self.texts.get(&page_index).cloned().unwrap_or_default();
             self.touch_bitmap(key);
-            return Ok((image, text));
+            let (top, bottom, count) = tile_span(&self.pdf, page_index, width, tile_index)?;
+            return Ok((
+                PageTile {
+                    index: tile_index,
+                    count,
+                    image,
+                    top,
+                    bottom,
+                },
+                text,
+            ));
         }
 
-        // Text is width-independent: reuse it from another cached width of
-        // the same page when possible.
-        let cached_text = self
-            .bitmaps
-            .iter()
-            .find(|((page, _), _)| *page == page_index)
-            .map(|(_, cached)| cached.text.clone());
+        let text = self.text_for(page_index);
 
         let Self {
             pdf,
@@ -341,41 +516,33 @@ impl LoadedDoc {
         let page = pages
             .get(page_index as usize)
             .ok_or_else(|| format!("page {} does not exist", page_index + 1))?;
-
         let (page_width, page_height) = page.render_dimensions();
         if page_width <= 0.0 || page_height <= 0.0 {
             return Err("page has an empty size".to_string());
         }
-        let mut scale = width as f32 / page_width;
-        if page_height * scale > MAX_RENDER_HEIGHT as f32 {
-            scale = MAX_RENDER_HEIGHT as f32 / page_height;
+        let scale = width as f32 / page_width;
+        let scaled_height = page_height * scale;
+        let tile_height = tile_height_for(width) as f32;
+        let count = (scaled_height / tile_height).ceil().max(1.0) as u32;
+        if tile_index >= count {
+            return Err(format!(
+                "tile {tile_index} does not exist on page {}",
+                page_index + 1
+            ));
         }
-        let pixmap_settings = PixmapSettings {
-            x_scale: scale,
-            y_scale: scale,
-            bg_color: WHITE,
-        };
-
-        let extracted_text = if cached_text.is_some() {
-            None
-        } else {
-            Some(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract_text(page)))
-                    .unwrap_or_default(),
-            )
-        };
+        let top = tile_index as f32 * tile_height;
+        let bottom = ((tile_index + 1) as f32 * tile_height).min(scaled_height);
+        let height = (bottom - top).ceil().max(1.0) as u16;
 
         let pixmap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // `RenderCache` borrows with the page's lifetime, so it cannot be
-            // stored alongside the `Pdf`. A fresh cache per render is cheap
-            // relative to rasterization itself.
-            let cache = RenderCache::new();
-            hayro::render(
+            render_page_slice(
                 page,
-                &cache,
+                &RenderCache::new(),
                 interpreter_settings,
                 render_settings,
-                &pixmap_settings,
+                scale,
+                (width as u16, height),
+                top,
             )
         }))
         .map_err(|_| "the PDF renderer panicked on this page".to_string())?;
@@ -384,28 +551,72 @@ impl LoadedDoc {
         let pixmap_height = u32::from(pixmap.height());
         let image = render_image_from_rgba(pixmap_width, pixmap_height, pixmap.data_as_u8_slice())
             .ok_or_else(|| "renderer produced an invalid pixel buffer".to_string())?;
-        let text = match extracted_text {
-            Some(glyphs) => Arc::new(glyphs),
-            None => cached_text.unwrap_or_default(),
-        };
-
         let bytes = pixmap_width as usize * pixmap_height as usize * 4;
         self.remember_bitmap(
             key,
-            CachedPage {
+            CachedTile {
                 image: image.clone(),
-                text: text.clone(),
                 bytes,
             },
         );
-        Ok((image, text))
+        Ok((
+            PageTile {
+                index: tile_index,
+                count,
+                image,
+                top: top / scaled_height,
+                bottom: bottom / scaled_height,
+            },
+            text,
+        ))
     }
 
-    /// Insert a rendered page, evicting least recently used pages while the
+    /// Search a chunk of pages. Text is extracted without caching it: a
+    /// full-document scan must not keep every page's glyphs in memory.
+    fn search(&self, query: &str, from_page: u32) -> (Vec<SearchMatch>, Option<u32>) {
+        let count = self.pdf.pages().len() as u32;
+        let end = (from_page + SEARCH_CHUNK_PAGES).min(count);
+        let mut matches = Vec::new();
+        for page in from_page..end {
+            let glyphs = page_text(&self.pdf, page);
+            for (start, glyph_end) in find_matches(&glyphs, query) {
+                matches.push(SearchMatch {
+                    page,
+                    start,
+                    end: glyph_end,
+                });
+                if matches.len() >= MAX_SEARCH_MATCHES {
+                    return (matches, None);
+                }
+            }
+        }
+        (matches, (end < count).then_some(end))
+    }
+
+    /// The page's text layer, extracted on first use.
+    fn text_for(&mut self, page_index: u32) -> Arc<Vec<TextGlyph>> {
+        if let Some(text) = self.texts.get(&page_index) {
+            return text.clone();
+        }
+        let pages = self.pdf.pages();
+        let text = pages
+            .get(page_index as usize)
+            .map(|page| {
+                Arc::new(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract_text(page)))
+                        .unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default();
+        self.texts.insert(page_index, text.clone());
+        text
+    }
+
+    /// Insert a rendered tile, evicting least recently used tiles while the
     /// cache is over budget.
-    fn remember_bitmap(&mut self, key: (u32, u32), page: CachedPage) {
-        self.bitmap_bytes += page.bytes;
-        if let Some(previous) = self.bitmaps.insert(key, page) {
+    fn remember_bitmap(&mut self, key: (u32, u32, u32), tile: CachedTile) {
+        self.bitmap_bytes += tile.bytes;
+        if let Some(previous) = self.bitmaps.insert(key, tile) {
             self.bitmap_bytes -= previous.bytes;
         }
         self.touch_bitmap(key);
@@ -413,18 +624,62 @@ impl LoadedDoc {
             let Some(oldest) = self.cache_order.pop_front() else {
                 break;
             };
-            if let Some(page) = self.bitmaps.remove(&oldest) {
-                self.bitmap_bytes -= page.bytes;
+            if let Some(tile) = self.bitmaps.remove(&oldest) {
+                self.bitmap_bytes -= tile.bytes;
             }
         }
     }
 
-    fn touch_bitmap(&mut self, key: (u32, u32)) {
+    fn touch_bitmap(&mut self, key: (u32, u32, u32)) {
         if let Some(index) = self.cache_order.iter().position(|cached| *cached == key) {
             self.cache_order.remove(index);
         }
         self.cache_order.push_back(key);
     }
+}
+
+/// Extract a page's text layer without keeping it.
+fn page_text(pdf: &Pdf, page_index: u32) -> Arc<Vec<TextGlyph>> {
+    let pages = pdf.pages();
+    pages
+        .get(page_index as usize)
+        .map(|page| {
+            Arc::new(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract_text(page)))
+                    .unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// Vertical span of a tile as fractions of the page height, plus the page's
+/// tile count.
+fn tile_span(
+    pdf: &Pdf,
+    page_index: u32,
+    width: u32,
+    tile_index: u32,
+) -> Result<(f32, f32, u32), String> {
+    let pages = pdf.pages();
+    let page = pages
+        .get(page_index as usize)
+        .ok_or_else(|| format!("page {} does not exist", page_index + 1))?;
+    let (page_width, page_height) = page.render_dimensions();
+    if page_width <= 0.0 || page_height <= 0.0 {
+        return Err("page has an empty size".to_string());
+    }
+    let scaled_height = page_height * (width as f32 / page_width);
+    let tile_height = tile_height_for(width) as f32;
+    let count = (scaled_height / tile_height).ceil().max(1.0) as u32;
+    if tile_index >= count {
+        return Err(format!(
+            "tile {tile_index} does not exist on page {}",
+            page_index + 1
+        ));
+    }
+    let top = tile_index as f32 * tile_height;
+    let bottom = ((tile_index + 1) as f32 * tile_height).min(scaled_height);
+    Ok((top / scaled_height, bottom / scaled_height, count))
 }
 
 #[cfg(test)]
@@ -433,10 +688,14 @@ mod tests {
 
     /// Build a one-page PDF with a valid cross-reference table.
     fn tiny_pdf() -> Vec<u8> {
+        pdf_with_size(200.0, 300.0)
+    }
+
+    fn pdf_with_size(width: f32, height: f32) -> Vec<u8> {
         let objects = [
-            "<< /Type /Catalog /Pages 2 0 R >>",
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>",
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] >>"),
         ];
         let mut out = b"%PDF-1.4\n".to_vec();
         let mut offsets = Vec::new();
@@ -472,51 +731,69 @@ mod tests {
     fn renders_a_page_at_the_requested_width() {
         let (mut doc, _dir) = loaded_doc();
         assert_eq!(doc.page_count(), 1);
-        let (image, text) = doc.render(0, 100).unwrap();
+        let (tile, text) = doc.render_tile(0, 100, 0).unwrap();
         assert!(text.is_empty(), "the synthetic page has no text");
-        let size = image.size(0);
+        assert_eq!(tile.count, 1);
+        let size = tile.image.size(0);
         assert_eq!(size.width.0, 100);
         assert_eq!(size.height.0, 150);
+        assert_eq!((tile.top, tile.bottom), (0.0, 1.0));
     }
 
     #[test]
-    fn caches_rendered_pages() {
+    fn tall_pages_are_split_by_tile_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tall.pdf");
+        std::fs::write(&path, pdf_with_size(200.0, 30000.0)).unwrap();
+        let doc = LoadedDoc::load("tall", &path).unwrap();
+
+        let width = 964;
+        let scaled = 30000.0 * (width as f32 / 200.0);
+        let tile_height = tile_height_for(width) as f32;
+        let count = (scaled / tile_height).ceil() as u32;
+
+        let (top, bottom, reported) = tile_span(&doc.pdf, 0, width, 0).unwrap();
+        assert_eq!(reported, count);
+        assert_eq!(top, 0.0);
+        assert!((bottom - tile_height / scaled).abs() < 1e-6);
+
+        let (last_top, last_bottom, _) = tile_span(&doc.pdf, 0, width, count - 1).unwrap();
+        assert!(last_top < 1.0);
+        assert_eq!(last_bottom, 1.0);
+        assert!(tile_span(&doc.pdf, 0, width, count).is_err());
+
+        // A normal page stays a single tile.
+        let (_, _, tiny_count) = tile_span(&doc.pdf, 0, 100, 0).unwrap();
+        assert_eq!(tiny_count, 1);
+    }
+
+    #[test]
+    fn caches_rendered_tiles() {
         let (mut doc, _dir) = loaded_doc();
-        let (first, _) = doc.render(0, 100).unwrap();
-        let (second, _) = doc.render(0, 100).unwrap();
+        let first = doc.render_tile(0, 100, 0).unwrap().0.image;
+        let second = doc.render_tile(0, 100, 0).unwrap().0.image;
         assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]
     fn reports_out_of_range_pages() {
         let (mut doc, _dir) = loaded_doc();
-        assert!(doc.render(5, 100).is_err());
+        assert!(doc.render_tile(5, 100, 0).is_err());
     }
 
     #[test]
-    fn evicts_pages_past_the_byte_budget() {
+    fn evicts_tiles_past_the_byte_budget() {
         let (mut doc, _dir) = loaded_doc();
         doc.bitmap_budget = 1;
-        doc.render(0, 100).unwrap();
+        doc.render_tile(0, 100, 0).unwrap();
         assert_eq!(doc.bitmaps.len(), 1);
-        doc.render(0, 101).unwrap();
+        doc.render_tile(0, 101, 0).unwrap();
         assert_eq!(doc.bitmaps.len(), 1);
-        assert!(doc.bitmaps.contains_key(&(0, 101)));
-        let size = doc.bitmaps[&(0, 101)].image.size(0);
+        assert!(doc.bitmaps.contains_key(&(0, 101, 0)));
+        let size = doc.bitmaps[&(0, 101, 0)].image.size(0);
         assert_eq!(
             doc.bitmap_bytes,
             u32::from(size.width) as usize * u32::from(size.height) as usize * 4
         );
-    }
-
-    #[test]
-    fn skips_prefetches_queued_behind_another_page() {
-        let mut ahead = RenderAhead::default();
-        assert!(!ahead.is_skippable(3));
-        ahead.requested(3);
-        assert!(!ahead.is_skippable(3));
-        assert!(ahead.is_skippable(4));
-        ahead.finished();
-        assert!(!ahead.is_skippable(4));
     }
 }

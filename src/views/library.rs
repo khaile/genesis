@@ -1,11 +1,15 @@
 //! The library: every PDF this reader knows about.
 
+use std::cell::Cell;
+
 use gpui_kit::{
-    ClickEvent, Context, Div, ImageSource, ObjectFit, Stateful, Window,
+    ClickEvent, Context, Div, Focusable as _, ImageSource, ObjectFit, Stateful, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
+        dialog::DialogFooter,
+        input::{Input, InputEvent, InputState},
         scroll::ScrollableElement as _,
     },
     div, img,
@@ -30,6 +34,10 @@ impl GenesisApp {
             .flex_1()
             .min_h_0()
             .child(self.library_header(syncing, has_bucket, cx));
+
+        if !self.library_all.is_empty() || !self.library_query.is_empty() {
+            page = page.child(self.library_search_bar());
+        }
 
         if self.library.is_empty() {
             page = page.child(self.empty_library(cx));
@@ -130,10 +138,17 @@ impl GenesisApp {
                     .gap_1()
                     .child(
                         div()
-                            .font_family(theme::SERIF)
-                            .text_size(theme::rem(42.))
-                            .line_height(theme::rem(44.))
-                            .child("Genesis"),
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(img(crate::assets::APP_ICON).w(px(40.)).h(px(40.)))
+                            .child(
+                                div()
+                                    .font_family(theme::SERIF)
+                                    .text_size(theme::rem(42.))
+                                    .line_height(theme::rem(44.))
+                                    .child("Genesis"),
+                            ),
                     )
                     .child(eyebrow("A quiet place to read PDFs")),
             )
@@ -157,6 +172,7 @@ impl GenesisApp {
                             )
                             .child(
                                 Button::new("library-sync")
+                                    .ghost()
                                     .icon(IconName::RefreshCw)
                                     .label(if syncing { "Syncing…" } else { "Sync bucket" })
                                     .loading(syncing)
@@ -170,14 +186,17 @@ impl GenesisApp {
                                     .label("Settings")
                                     .on_click(cx.listener(Self::on_settings_click)),
                             )
-                            .child(
-                                Button::new("library-about")
-                                    .ghost()
-                                    .icon(IconName::Info)
-                                    .tooltip("About Genesis")
-                                    .accessibility_label("About Genesis")
-                                    .on_click(cx.listener(Self::on_about_click)),
-                            ),
+                            // The menu bar is macOS-only, so Linux keeps a button.
+                            .when(!cfg!(target_os = "macos"), |this| {
+                                this.child(
+                                    Button::new("library-about")
+                                        .ghost()
+                                        .icon(IconName::Info)
+                                        .tooltip("About Genesis")
+                                        .accessibility_label("About Genesis")
+                                        .on_click(cx.listener(Self::on_about_click)),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -198,6 +217,7 @@ impl GenesisApp {
         let reading = entry.reading;
         let page_count = document.page_count.unwrap_or(0);
         let document_id = document.id.clone();
+        let rename_id = document.id.clone();
         let opened = reading.updated_at > 0;
         let progress = if page_count > 0 && opened {
             ((reading.page as f32 + 1.0) / page_count as f32).clamp(0.0, 1.0)
@@ -299,9 +319,23 @@ impl GenesisApp {
                             ),
                     )
                     .child(
+                        Button::new(format!("rename-{rename_id}"))
+                            .ghost()
+                            .small()
+                            .cursor_pointer()
+                            .icon(IconName::Pencil)
+                            .tooltip("Rename File")
+                            .accessibility_label("Rename File")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.confirm_rename_document(rename_id.clone(), window, cx);
+                            })),
+                    )
+                    .child(
                         Button::new(format!("remove-{document_id}"))
                             .ghost()
                             .small()
+                            .cursor_pointer()
                             .icon(IconName::Trash)
                             .tooltip("Remove from library")
                             .accessibility_label("Remove from library")
@@ -318,7 +352,45 @@ impl GenesisApp {
             )
     }
 
+    /// Title search shown above the document list.
+    fn library_search_bar(&mut self) -> Div {
+        div().px(px(48.)).pb(px(14.)).child(
+            Input::new(&self.library_search)
+                .cleanable(true)
+                .prefix(
+                    Icon::new(IconName::Search)
+                        .small()
+                        .text_color(theme::faint()),
+                )
+                .w(px(360.)),
+        )
+    }
+
     fn empty_library(&mut self, cx: &mut Context<Self>) -> Div {
+        if !self.library_query.trim().is_empty() {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .px(px(48.))
+                .child(
+                    div()
+                        .font_family(theme::SERIF)
+                        .text_size(theme::rem(30.))
+                        .line_height(theme::rem(34.))
+                        .text_color(theme::ink())
+                        .child(format!("No titles match “{}”.", self.library_query.trim())),
+                )
+                .child(
+                    div()
+                        .text_size(theme::rem(13.5))
+                        .text_color(theme::muted())
+                        .child("Try a shorter search or clear the field."),
+                );
+        }
         div()
             .flex()
             .flex_col()
@@ -417,6 +489,78 @@ impl GenesisApp {
     }
 
     /// Ask before deleting a document's local copy.
+    pub(crate) fn confirm_rename_document(
+        &mut self,
+        document_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self
+            .library
+            .iter()
+            .find(|entry| entry.document.id == document_id)
+        else {
+            return;
+        };
+        let document = entry.document.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(document.title.clone()));
+        let initial_focus = Cell::new(true);
+        let app = cx.entity();
+
+        let enter_document = document.clone();
+        cx.subscribe_in(
+            &input,
+            window,
+            move |this, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let value = input.read(cx).value().to_string();
+                    this.rename_document_now(&enter_document, &value, cx);
+                    window.close_dialog(cx);
+                }
+            },
+        )
+        .detach();
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                input.focus_handle(cx).focus(window, cx);
+                input.update(cx, |input, cx| input.select_all(window, cx));
+            }
+            let ok_input = input.clone();
+            let ok_document = document.clone();
+            let ok_app = app.clone();
+            let save_input = input.clone();
+            let save_document = document.clone();
+            let save_app = app.clone();
+            dialog
+                .title("Rename File")
+                .close_button(false)
+                .child(Input::new(&input))
+                .footer(
+                    DialogFooter::new().child(
+                        Button::new("rename-save")
+                            .label("Save")
+                            .icon(IconName::Check)
+                            .primary()
+                            .on_click(move |_, window, cx| {
+                                let value = save_input.read(cx).value().to_string();
+                                save_app.update(cx, |this, cx| {
+                                    this.rename_document_now(&save_document, &value, cx)
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    ),
+                )
+                .on_ok(move |_, _, cx| {
+                    let value = ok_input.read(cx).value().to_string();
+                    ok_app.update(cx, |this, cx| {
+                        this.rename_document_now(&ok_document, &value, cx)
+                    });
+                    true
+                })
+        });
+    }
+
     pub(crate) fn confirm_remove_document(
         &mut self,
         document_id: String,
@@ -440,10 +584,7 @@ impl GenesisApp {
             let document = document.clone();
             let title = title.clone();
             let description = if synced {
-                format!(
-                    "“{title}” will be deleted from this device. It is also in your bucket, so \
-                     it will come back on the next sync."
-                )
+                format!("“{title}” will be deleted from this device and from your bucket.")
             } else {
                 format!("“{title}” will be permanently deleted from this device.")
             };
