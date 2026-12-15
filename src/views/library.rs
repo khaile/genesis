@@ -138,10 +138,17 @@ impl GenesisApp {
                     .gap_1()
                     .child(
                         div()
-                            .font_family(theme::SERIF)
-                            .text_size(theme::rem(42.))
-                            .line_height(theme::rem(44.))
-                            .child("Genesis"),
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(img(crate::assets::APP_ICON).w(px(40.)).h(px(40.)))
+                            .child(
+                                div()
+                                    .font_family(theme::SERIF)
+                                    .text_size(theme::rem(42.))
+                                    .line_height(theme::rem(44.))
+                                    .child("Genesis"),
+                            ),
                     )
                     .child(eyebrow("A quiet place to read PDFs")),
             )
@@ -165,6 +172,7 @@ impl GenesisApp {
                             )
                             .child(
                                 Button::new("library-sync")
+                                    .ghost()
                                     .icon(IconName::RefreshCw)
                                     .label(if syncing { "Syncing…" } else { "Sync bucket" })
                                     .loading(syncing)
@@ -178,14 +186,17 @@ impl GenesisApp {
                                     .label("Settings")
                                     .on_click(cx.listener(Self::on_settings_click)),
                             )
-                            .child(
-                                Button::new("library-about")
-                                    .ghost()
-                                    .icon(IconName::Info)
-                                    .tooltip("About Genesis")
-                                    .accessibility_label("About Genesis")
-                                    .on_click(cx.listener(Self::on_about_click)),
-                            ),
+                            // The menu bar is macOS-only, so Linux keeps a button.
+                            .when(!cfg!(target_os = "macos"), |this| {
+                                this.child(
+                                    Button::new("library-about")
+                                        .ghost()
+                                        .icon(IconName::Info)
+                                        .tooltip("About Genesis")
+                                        .accessibility_label("About Genesis")
+                                        .on_click(cx.listener(Self::on_about_click)),
+                                )
+                            }),
                     )
                     .child(
                         div()
