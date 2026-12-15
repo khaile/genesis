@@ -1,4 +1,4 @@
-//! Bucket connection settings.
+//! Appearance and bucket connection settings.
 
 use gpui_kit::{
     ClickEvent, Context, Div, Window,
@@ -10,6 +10,7 @@ use gpui_kit::{
         form::{Field, Form},
         input::Input,
         scroll::ScrollableElement as _,
+        select::Select,
         switch::Switch,
     },
     div,
@@ -17,11 +18,15 @@ use gpui_kit::{
     px,
 };
 
-use crate::{app::GenesisApp, theme};
+use crate::{
+    app::GenesisApp,
+    fonts::{MAX_SIZE, MIN_SIZE, SIZE_STEP},
+    theme,
+};
 
 impl GenesisApp {
     pub(crate) fn render_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let (namespace, bucket, prefix, access_key, secret_key, auto_sync) =
+        let (namespace, bucket, prefix, access_key, secret_key, auto_sync, font_family) =
             match self.settings.as_ref() {
                 Some(settings) => (
                     settings.namespace.clone(),
@@ -30,9 +35,11 @@ impl GenesisApp {
                     settings.access_key.clone(),
                     settings.secret_key.clone(),
                     settings.auto_sync,
+                    settings.font_family.clone(),
                 ),
                 None => return div(),
             };
+        let font_size = self.font.size;
         let syncing = self.sync_running;
 
         div()
@@ -61,7 +68,7 @@ impl GenesisApp {
                     .child(
                         div()
                             .font_family(theme::SERIF)
-                            .text_size(px(21.))
+                            .text_size(theme::rem(21.))
                             .child("Settings"),
                     ),
             )
@@ -80,30 +87,80 @@ impl GenesisApp {
                             .mx_auto()
                             .px(px(32.))
                             .py(px(36.))
+                            .child(section_intro(
+                                "Make it yours",
+                                "Choose the interface font and text size. Headings keep the \
+                                 display serif.",
+                            ))
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
+                                Form::new()
+                                    .columns(2)
                                     .child(
-                                        div()
-                                            .font_family(theme::SERIF)
-                                            .text_size(px(30.))
-                                            .line_height(px(32.))
-                                            .child("Bring your library along"),
+                                        Field::new()
+                                            .label("Font family")
+                                            .description(
+                                                "Any family installed on this machine.",
+                                            )
+                                            .child(Select::new(&font_family).w_full()),
                                     )
                                     .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .line_height(px(19.))
-                                            .text_color(theme::muted())
+                                        Field::new()
+                                            .label("Font size")
+                                            .description(format!(
+                                                "{MIN_SIZE:.0}–{MAX_SIZE:.0} px. Scales text and \
+                                                 controls across the app."
+                                            ))
                                             .child(
-                                                "Genesis talks to your Storage Bucket over the S3 \
-                                                 API. PDFs and reading progress stay on this \
-                                                 machine; the bucket holds the files.",
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        Button::new("font-size-decrease")
+                                                            .ghost()
+                                                            .icon(IconName::Minus)
+                                                            .tooltip("Smaller text")
+                                                            .disabled(font_size <= MIN_SIZE)
+                                                            .on_click(cx.listener(
+                                                                |this, _: &ClickEvent, _window, cx| {
+                                                                    this.change_font_size(
+                                                                        -SIZE_STEP, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w(px(56.))
+                                                            .text_center()
+                                                            .text_size(theme::rem(12.5))
+                                                            .text_color(theme::muted())
+                                                            .child(format!("{font_size:.0} px")),
+                                                    )
+                                                    .child(
+                                                        Button::new("font-size-increase")
+                                                            .ghost()
+                                                            .icon(IconName::Plus)
+                                                            .tooltip("Larger text")
+                                                            .disabled(font_size >= MAX_SIZE)
+                                                            .on_click(cx.listener(
+                                                                |this, _: &ClickEvent, _window, cx| {
+                                                                    this.change_font_size(
+                                                                        SIZE_STEP, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
                                             ),
                                     ),
                             )
+                            .child(div().h(px(1.)).w_full().bg(theme::border()))
+                            .child(section_intro(
+                                "Bring your library along",
+                                "Genesis talks to your Storage Bucket over the S3 API. PDFs \
+                                 and reading progress stay on this machine; the bucket holds \
+                                 the files.",
+                            ))
                             .child(
                                 Form::new()
                                     .columns(2)
@@ -163,13 +220,13 @@ impl GenesisApp {
                                             .gap_1()
                                             .child(
                                                 div()
-                                                    .text_size(px(13.))
+                                                    .text_size(theme::rem(13.))
                                                     .child("Sync automatically"),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.5))
-                                                    .line_height(px(18.))
+                                                    .text_size(theme::rem(11.5))
+                                                    .line_height(theme::rem(18.))
                                                     .text_color(theme::muted())
                                                     .child(
                                                         "Pull and upload changes when Genesis \
@@ -213,9 +270,9 @@ impl GenesisApp {
                     .bg(theme::paper())
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(theme::rem(11.5))
                             .text_color(theme::faint())
-                            .child("Credentials are stored in the local database."),
+                            .child("Settings are stored in the local database."),
                     )
                     .child(
                         div()
@@ -259,4 +316,26 @@ impl GenesisApp {
             )
             .child(self.status_bar("esc back · ⌘S sync · ⌘O open a PDF"))
     }
+}
+
+/// A serif section title with a short explanation underneath.
+fn section_intro(title: &'static str, description: impl Into<gpui_kit::SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .font_family(theme::SERIF)
+                .text_size(theme::rem(30.))
+                .line_height(theme::rem(32.))
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(theme::rem(12.5))
+                .line_height(theme::rem(19.))
+                .text_color(theme::muted())
+                .child(description.into()),
+        )
 }

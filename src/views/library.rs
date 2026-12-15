@@ -72,7 +72,7 @@ impl GenesisApp {
             .border_color(theme::border())
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(theme::rem(11.5))
                     .text_color(theme::faint())
                     .child(format!(
                         "Showing {}–{} of {}",
@@ -98,7 +98,7 @@ impl GenesisApp {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(theme::rem(11.5))
                             .text_color(theme::muted())
                             .child(format!("Page {} of {pages}", page + 1)),
                     )
@@ -131,8 +131,8 @@ impl GenesisApp {
                     .child(
                         div()
                             .font_family(theme::SERIF)
-                            .text_size(px(42.))
-                            .line_height(px(44.))
+                            .text_size(theme::rem(42.))
+                            .line_height(theme::rem(44.))
                             .child("Genesis"),
                     )
                     .child(eyebrow("A quiet place to read PDFs")),
@@ -179,13 +179,16 @@ impl GenesisApp {
                                     .on_click(cx.listener(Self::on_about_click)),
                             ),
                     )
-                    .child(div().text_size(px(11.)).text_color(theme::faint()).child(
-                        if has_bucket {
-                            self.bucket_config.bucket_id()
-                        } else {
-                            "No bucket connected".to_string()
-                        },
-                    )),
+                    .child(
+                        div()
+                            .text_size(theme::rem(11.))
+                            .text_color(theme::faint())
+                            .child(if has_bucket {
+                                self.bucket_config.bucket_id()
+                            } else {
+                                "No bucket connected".to_string()
+                            }),
+                    ),
             )
     }
 
@@ -262,8 +265,8 @@ impl GenesisApp {
                     .child(
                         div()
                             .font_family(theme::SERIF)
-                            .text_size(px(23.))
-                            .line_height(px(26.))
+                            .text_size(theme::rem(23.))
+                            .line_height(theme::rem(26.))
                             .child(document.title.clone()),
                     )
                     .child(
@@ -271,7 +274,7 @@ impl GenesisApp {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .text_size(px(12.))
+                            .text_size(theme::rem(12.))
                             .text_color(theme::muted())
                             .child(meta),
                     ),
@@ -327,8 +330,8 @@ impl GenesisApp {
             .child(
                 div()
                     .font_family(theme::SERIF)
-                    .text_size(px(34.))
-                    .line_height(px(38.))
+                    .text_size(theme::rem(34.))
+                    .line_height(theme::rem(38.))
                     .text_color(theme::ink())
                     .child("Your reading room is empty."),
             )
@@ -336,8 +339,8 @@ impl GenesisApp {
                 div()
                     .max_w(px(420.))
                     .text_center()
-                    .text_size(px(13.5))
-                    .line_height(px(21.))
+                    .text_size(theme::rem(13.5))
+                    .line_height(theme::rem(21.))
                     .text_color(theme::muted())
                     .child(
                         "Open a PDF from your computer, or connect a Hugging Face bucket to \

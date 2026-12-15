@@ -1,9 +1,20 @@
 //! Visual language for Genesis: warm paper, ink, and a single rust accent.
 
-use gpui_kit::{App, FontWeight, Hsla, Rgba, component::Theme, hsla, px, rgb};
+use gpui_kit::{
+    App, FontWeight, Hsla, Rems, Rgba, SharedString, component::Theme, hsla, px, rems, rgb,
+};
 
 pub const MONO: &str = "IBM Plex Mono";
 pub const SERIF: &str = "Instrument Serif";
+
+/// The rem size every design length below was drawn against.
+pub const BASE_REM: f32 = 16.0;
+
+/// A design size in pixels, expressed in rems so it follows the interface
+/// font size chosen in Settings.
+pub fn rem(design_px: f32) -> Rems {
+    rems(design_px / BASE_REM)
+}
 
 pub const WEIGHT_REGULAR: FontWeight = FontWeight::NORMAL;
 pub const WEIGHT_MEDIUM: FontWeight = FontWeight::MEDIUM;
@@ -70,6 +81,16 @@ pub fn danger() -> Rgba {
 /// Subtle elevation for white cards.
 pub fn card_shadow() -> Hsla {
     hsla(42.0 / 360.0, 0.12, 0.12, 0.12)
+}
+
+/// Point the GPUI Kit theme at the interface font and size from Settings.
+pub fn set_font(family: SharedString, size: f32, cx: &mut App) {
+    Theme::update(cx, |theme| {
+        theme.font_family = family.clone();
+        theme.mono_font_family = family;
+        theme.font_size = px(size);
+        theme.mono_font_size = px(size * 13.0 / BASE_REM);
+    });
 }
 
 /// Project Genesis' palette and typography onto the GPUI Kit theme, so kit
