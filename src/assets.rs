@@ -9,10 +9,17 @@ use gpui_kit::{
 
 icon_assets!(ExtraIcons, [Bookmark, BookmarkCheck, PlugZap, Trash]);
 
+/// The application icon, shown in the About dialog.
+pub(crate) const APP_ICON: &str = "logo/genesis-icon-256.png";
+const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/logo/genesis-icon-256.png");
+
 pub struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == APP_ICON {
+            return Ok(Some(Cow::Borrowed(APP_ICON_BYTES)));
+        }
         if let Some(bytes) = ExtraIcons.load(path)? {
             return Ok(Some(bytes));
         }
@@ -22,6 +29,9 @@ impl AssetSource for AppAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut paths = ComponentAssets.list(path)?;
         paths.extend(ExtraIcons.list(path)?);
+        if path.is_empty() || APP_ICON.starts_with(path) {
+            paths.push(APP_ICON.into());
+        }
         paths.sort();
         paths.dedup();
         Ok(paths)
@@ -35,6 +45,7 @@ mod tests {
     #[test]
     fn extra_icons_resolve() {
         assert!(AppAssets.load("icons/trash.svg").unwrap().is_some());
+        assert!(AppAssets.load(APP_ICON).unwrap().is_some());
         assert!(
             AppAssets
                 .list("icons/")

@@ -73,6 +73,9 @@ choose **Generate S3 credentials** from the token's menu. In Genesis, open
 **Settings**, fill in the namespace, bucket, folder prefix (default `pdfs`),
 access key and secret, then **Test connection** and **Sync now** (`⌘S`).
 
+The same Settings page also changes the interface font family and text size;
+both are stored locally with the rest of your settings.
+
 The same values can come from the environment:
 
 ```sh

@@ -1,0 +1,121 @@
+//! User-adjustable interface typography.
+
+use anyhow::Result;
+use gpui_kit::SharedString;
+
+use crate::{db::Db, theme};
+
+const KEY_FAMILY: &str = "ui.font_family";
+const KEY_SIZE: &str = "ui.font_size";
+
+/// Smallest and largest interface font size, in design pixels at a 16px rem.
+pub const MIN_SIZE: f32 = 12.0;
+pub const MAX_SIZE: f32 = 20.0;
+/// The size a fresh install uses, and the size every design length assumes.
+pub const DEFAULT_SIZE: f32 = 16.0;
+/// How much one click on the size stepper changes the font size.
+pub const SIZE_STEP: f32 = 1.0;
+
+/// The interface font chosen in Settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontConfig {
+    pub family: SharedString,
+    /// Base font size in pixels; also the window's rem size.
+    pub size: f32,
+}
+
+impl Default for FontConfig {
+    fn default() -> Self {
+        Self {
+            family: theme::MONO.into(),
+            size: DEFAULT_SIZE,
+        }
+    }
+}
+
+impl FontConfig {
+    /// Read the stored font settings, falling back to the defaults for
+    /// missing or unreadable values.
+    pub fn load(db: &Db) -> Result<Self> {
+        let family = db
+            .setting(KEY_FAMILY)?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(SharedString::from)
+            .unwrap_or_else(|| Self::default().family);
+        let size = db
+            .setting(KEY_SIZE)?
+            .and_then(|value| value.trim().parse::<f32>().ok())
+            .map(|value| value.clamp(MIN_SIZE, MAX_SIZE))
+            .unwrap_or(DEFAULT_SIZE);
+        Ok(Self { family, size })
+    }
+
+    pub fn save(&self, db: &Db) -> Result<()> {
+        db.set_setting(KEY_FAMILY, self.family.as_ref())?;
+        db.set_setting(KEY_SIZE, &self.size.to_string())?;
+        Ok(())
+    }
+
+    /// The size moved by `delta`, kept inside the supported range.
+    pub fn with_size_offset(&self, delta: f32) -> Self {
+        Self {
+            family: self.family.clone(),
+            size: (self.size + delta).clamp(MIN_SIZE, MAX_SIZE),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_use_the_bundled_mono_font() {
+        let config = FontConfig::default();
+        assert_eq!(config.family.as_ref(), theme::MONO);
+        assert_eq!(config.size, DEFAULT_SIZE);
+    }
+
+    #[test]
+    fn font_settings_round_trip_through_the_database() {
+        let db = Db::open_in_memory().unwrap();
+        let config = FontConfig {
+            family: "Instrument Serif".into(),
+            size: 14.0,
+        };
+        config.save(&db).unwrap();
+        assert_eq!(FontConfig::load(&db).unwrap(), config);
+    }
+
+    #[test]
+    fn missing_or_out_of_range_values_fall_back() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(FontConfig::load(&db).unwrap(), FontConfig::default());
+
+        db.set_setting(KEY_SIZE, "200").unwrap();
+        assert_eq!(FontConfig::load(&db).unwrap().size, MAX_SIZE);
+
+        db.set_setting(KEY_SIZE, "not a number").unwrap();
+        assert_eq!(FontConfig::load(&db).unwrap().size, DEFAULT_SIZE);
+    }
+
+    #[test]
+    fn size_stepping_stays_within_bounds() {
+        let config = FontConfig {
+            size: MIN_SIZE,
+            ..Default::default()
+        };
+        assert_eq!(config.with_size_offset(-SIZE_STEP).size, MIN_SIZE);
+        assert_eq!(
+            config.with_size_offset(SIZE_STEP).size,
+            MIN_SIZE + SIZE_STEP
+        );
+
+        let config = FontConfig {
+            size: MAX_SIZE,
+            ..Default::default()
+        };
+        assert_eq!(config.with_size_offset(SIZE_STEP).size, MAX_SIZE);
+    }
+}

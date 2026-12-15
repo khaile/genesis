@@ -49,6 +49,8 @@ fn main() {
         load_fonts(cx);
         gpui_kit::init(cx);
         genesis::theme::init(cx);
+        let font = genesis::fonts::FontConfig::load(&db).unwrap_or_default();
+        genesis::theme::set_font(font.family, font.size, cx);
         cx.bind_keys(key_bindings());
         cx.set_menus([
             Menu::new("Genesis").items([

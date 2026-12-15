@@ -9,14 +9,15 @@ use std::{
 
 use gpui_kit::{
     App, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, KeyBinding,
-    RenderImage, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Window, actions,
+    RenderImage, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Subscription, Window,
+    actions,
     component::{
-        WindowExt as _,
-        button::{Button, ButtonVariants as _},
-        dialog::{DialogClose, DialogFooter},
+        IndexPath, WindowExt as _,
         input::InputState,
+        searchable_list::SearchableVec,
+        select::{SelectEvent, SelectState},
     },
-    div,
+    div, img,
     prelude::*,
     px,
 };
@@ -24,9 +25,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::{
     build_info,
-    components::eyebrow,
     config::BucketConfig,
     db::{Bookmark, Db, Document, LibraryEntry},
+    fonts::FontConfig,
     import::import_pdf_file,
     paths::AppPaths,
     pdf::{MAX_RENDER_WIDTH, PdfEvents, PdfRenderer, RenderOutcome},
@@ -211,6 +212,9 @@ pub(crate) struct SettingsState {
     pub access_key: Entity<InputState>,
     pub secret_key: Entity<InputState>,
     pub auto_sync: bool,
+    pub font_family: Entity<SelectState<SearchableVec<SharedString>>>,
+    /// Keeps the font-family select wired to the app while Settings is open.
+    pub _font_family_subscription: Subscription,
 }
 
 pub struct GenesisApp {
@@ -225,6 +229,10 @@ pub struct GenesisApp {
     pub(crate) settings: Option<SettingsState>,
     pub(crate) status: Option<Status>,
     pub(crate) bucket_config: BucketConfig,
+    /// The interface font currently applied (possibly a Settings preview).
+    pub(crate) font: FontConfig,
+    /// Every installed family, plus the configured one, for the font picker.
+    pub(crate) font_families: Vec<SharedString>,
     pub(crate) sync_running: bool,
     pub(crate) thumbnails: HashMap<String, Arc<RenderImage>>,
     thumbnail_service: ThumbnailService,
@@ -245,6 +253,8 @@ impl GenesisApp {
     ) -> Self {
         let library = db.list_library().unwrap_or_default();
         let bucket_config = BucketConfig::load(&db).unwrap_or_default();
+        let font = FontConfig::load(&db).unwrap_or_default();
+        let font_families = available_font_families(cx, &font.family);
         let (renderer, render_events) = PdfRenderer::start();
         let (bucket, sync_events) = BucketSync::start();
         let (thumbnail_service, thumbnail_events) = ThumbnailService::start();
@@ -271,6 +281,8 @@ impl GenesisApp {
             settings: None,
             status: None,
             bucket_config,
+            font,
+            font_families,
             sync_running: false,
             thumbnails: HashMap::new(),
             thumbnail_service,
@@ -923,6 +935,14 @@ impl GenesisApp {
     }
 
     pub(crate) fn back_to_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Leaving Settings without saving drops any font preview.
+        if self.settings.is_some() {
+            let saved = FontConfig::load(&self.db).unwrap_or_default();
+            if saved != self.font {
+                self.font = saved;
+                self.apply_font(cx);
+            }
+        }
         self.persist_progress();
         self.view = View::Library;
         self.reader = None;
@@ -932,9 +952,51 @@ impl GenesisApp {
         cx.notify();
     }
 
+    /// Push the current interface font into the GPUI Kit theme. The root view
+    /// and the window's rem size are set from `self.font` while rendering.
+    pub(crate) fn apply_font(&mut self, cx: &mut Context<Self>) {
+        theme::set_font(self.font.family.clone(), self.font.size, cx);
+        cx.notify();
+    }
+
+    /// Increase or decrease the interface font size, previewing immediately.
+    pub(crate) fn change_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let font = self.font.with_size_offset(delta);
+        if font.size != self.font.size {
+            self.font = font;
+            self.apply_font(cx);
+        }
+    }
+
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.bucket_config = BucketConfig::load(&self.db).unwrap_or_default();
+        self.font = FontConfig::load(&self.db).unwrap_or_default();
+        self.apply_font(cx);
         let config = self.bucket_config.clone();
+
+        let families = self.font_families.clone();
+        let selected = families
+            .iter()
+            .position(|family| *family == self.font.family);
+        let font_family = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(families),
+                selected.map(|index| IndexPath::default().row(index)),
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        let _font_family_subscription = cx.subscribe(
+            &font_family,
+            |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                if let SelectEvent::Confirm(Some(family)) = event {
+                    this.font.family = family.clone();
+                    this.apply_font(cx);
+                }
+            },
+        );
+
         self.settings = Some(SettingsState {
             namespace: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -963,6 +1025,8 @@ impl GenesisApp {
                     .masked(true)
             }),
             auto_sync: config.auto_sync,
+            font_family,
+            _font_family_subscription,
         });
         self.view = View::Settings;
         cx.notify();
@@ -984,10 +1048,14 @@ impl GenesisApp {
 
     pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
         let config = self.collect_bucket_config(cx);
-        match config.save(&self.db) {
+        let result = config
+            .save(&self.db)
+            .and_then(|()| self.font.save(&self.db));
+        match result {
             Ok(()) => {
                 self.bucket_config = BucketConfig::from_db(&self.db).unwrap_or(config);
-                self.set_status("Bucket settings saved.", StatusKind::Success, cx);
+                self.font = FontConfig::load(&self.db).unwrap_or_default();
+                self.set_status("Settings saved.", StatusKind::Success, cx);
                 self.view = View::Library;
                 self.settings = None;
             }
@@ -1441,47 +1509,42 @@ impl GenesisApp {
 
     pub(crate) fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.open_dialog(cx, |dialog, _, _| {
-            dialog
-                .title("About Genesis")
-                .w(px(420.))
-                .content(|content, _, _| {
-                    content.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .font_family(theme::SERIF)
-                                    .text_size(px(32.))
-                                    .line_height(px(34.))
-                                    .child("Genesis"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .line_height(px(19.))
-                                    .text_color(theme::muted())
-                                    .child("A quiet, local-first PDF reader."),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .p_4()
-                                    .rounded(px(8.))
-                                    .border_1()
-                                    .border_color(theme::border())
-                                    .bg(theme::surface())
-                                    .child(build_info_row("Version", build_info::VERSION))
-                                    .child(build_info_row("Commit", build_info::COMMIT)),
-                            ),
-                    )
-                })
-                .footer(DialogFooter::new().child(
-                    DialogClose::new().child(Button::new("about-close").primary().label("Close")),
-                ))
+            dialog.w(px(340.)).content(|content, _, _| {
+                content.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_4()
+                        .py_3()
+                        .child(img(crate::assets::APP_ICON).w(px(96.)).h(px(96.)))
+                        .child(
+                            div()
+                                .font_family(theme::SERIF)
+                                .text_size(theme::rem(30.))
+                                .line_height(theme::rem(32.))
+                                .child("Genesis"),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme::rem(12.5))
+                                .line_height(theme::rem(19.))
+                                .text_color(theme::muted())
+                                .child(format!(
+                                    "Version {} ({})",
+                                    build_info::VERSION,
+                                    build_info::COMMIT
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme::rem(12.5))
+                                .line_height(theme::rem(19.))
+                                .text_color(theme::faint())
+                                .child("A quiet, local-first PDF reader."),
+                        ),
+                )
+            })
         });
     }
 
@@ -1509,6 +1572,10 @@ impl GenesisApp {
 
 impl Render for GenesisApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Every design length is in rems, so the chosen font size scales the
+        // whole interface, GPUI Kit components included.
+        window.set_rem_size(px(self.font.size));
+
         let content = match self.view {
             View::Library => self.render_library(window, cx).into_any_element(),
             View::Reader => self.render_reader(window, cx).into_any_element(),
@@ -1527,7 +1594,7 @@ impl Render for GenesisApp {
             .flex_col()
             .overflow_hidden()
             .bg(theme::paper())
-            .font_family(theme::MONO)
+            .font_family(self.font.family.clone())
             .text_color(theme::ink())
             .key_context(key_context)
             .track_focus(&self.focus_handle)
@@ -1554,20 +1621,21 @@ impl Render for GenesisApp {
     }
 }
 
-/// A label-and-value row in the About dialog.
-fn build_info_row(label: &'static str, value: &'static str) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_4()
-        .child(eyebrow(label))
-        .child(
-            div()
-                .text_size(px(12.5))
-                .font_family(theme::MONO)
-                .child(value),
-        )
+/// Installed font families, sorted, with the configured family kept even if
+/// it is no longer installed so the picker can still show it.
+fn available_font_families(cx: &App, current: &SharedString) -> Vec<SharedString> {
+    let mut families: Vec<SharedString> = cx
+        .text_system()
+        .all_font_names()
+        .into_iter()
+        .map(SharedString::from)
+        .collect();
+    if !families.iter().any(|family| family == current) {
+        families.push(current.clone());
+    }
+    families.sort();
+    families.dedup();
+    families
 }
 
 fn file_url_to_path(url: &str) -> Option<PathBuf> {

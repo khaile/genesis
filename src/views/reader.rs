@@ -98,7 +98,7 @@ impl GenesisApp {
                 .child(
                     div()
                         .font_family(theme::SERIF)
-                        .text_size(px(24.))
+                        .text_size(theme::rem(24.))
                         .text_color(theme::ink())
                         .child("This page could not be rendered."),
                 )
@@ -106,8 +106,8 @@ impl GenesisApp {
                     div()
                         .max_w(px(560.))
                         .text_center()
-                        .text_size(px(12.5))
-                        .line_height(px(19.))
+                        .text_size(theme::rem(12.5))
+                        .line_height(theme::rem(19.))
                         .text_color(theme::muted())
                         .child(error),
                 )
@@ -140,7 +140,7 @@ impl GenesisApp {
                         .bg(theme::surface())
                         .border_1()
                         .border_color(theme::border())
-                        .text_size(px(12.5))
+                        .text_size(theme::rem(12.5))
                         .text_color(theme::faint())
                         .child(
                             div()
@@ -225,8 +225,8 @@ impl GenesisApp {
                                     .child(
                                         div()
                                             .font_family(theme::SERIF)
-                                            .text_size(px(21.))
-                                            .line_height(px(23.))
+                                            .text_size(theme::rem(21.))
+                                            .line_height(theme::rem(23.))
                                             .truncate()
                                             .child(title),
                                     )
@@ -286,7 +286,7 @@ impl GenesisApp {
                                 div()
                                     .w(px(52.))
                                     .text_center()
-                                    .text_size(px(12.))
+                                    .text_size(theme::rem(12.))
                                     .text_color(theme::muted())
                                     .child(format!("{}%", (zoom * 100.0).round() as i32)),
                             )
@@ -323,7 +323,7 @@ impl GenesisApp {
                                 div()
                                     .min_w(px(72.))
                                     .text_center()
-                                    .text_size(px(12.))
+                                    .text_size(theme::rem(12.))
                                     .text_color(theme::muted())
                                     .child(if page_count > 0 {
                                         format!("{} / {page_count}", page + 1)
@@ -420,7 +420,7 @@ impl GenesisApp {
                     .child(tabs)
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::rem(10.5))
                             .text_color(theme::faint())
                             .child(format!("{count}")),
                     ),
@@ -464,14 +464,14 @@ impl GenesisApp {
                 .text_center()
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(theme::rem(12.))
                         .text_color(theme::muted())
                         .child("This PDF has no table of contents."),
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .line_height(px(17.))
+                        .text_size(theme::rem(11.))
+                        .line_height(theme::rem(17.))
                         .text_color(theme::faint())
                         .child("You can still bookmark pages with b."),
                 );
@@ -563,7 +563,7 @@ impl GenesisApp {
                                 .flex_1()
                                 .min_w_0()
                                 .line_clamp(2)
-                                .text_size(px(11.5))
+                                .text_size(theme::rem(11.5))
                                 .font_weight(if entry.depth == 0 {
                                     theme::WEIGHT_MEDIUM
                                 } else {
@@ -580,7 +580,7 @@ impl GenesisApp {
                         )
                         .children(page.map(|page| {
                             div()
-                                .text_size(px(10.))
+                                .text_size(theme::rem(10.))
                                 .text_color(if current {
                                     theme::accent().into()
                                 } else {
@@ -614,14 +614,14 @@ impl GenesisApp {
                 .text_center()
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(theme::rem(12.))
                         .text_color(theme::muted())
                         .child("No bookmarks yet."),
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .line_height(px(17.))
+                        .text_size(theme::rem(11.))
+                        .line_height(theme::rem(17.))
                         .text_color(theme::faint())
                         .child("Press b or use the Bookmark button to mark a page."),
                 );
@@ -660,7 +660,7 @@ impl GenesisApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(theme::rem(12.))
                                     .text_color(theme::ink())
                                     .child(format!("Page {}", page + 1)),
                             ),
@@ -670,7 +670,7 @@ impl GenesisApp {
                             .id(format!("bookmark-remove-{index}"))
                             .px(px(4.))
                             .rounded(px(3.))
-                            .text_size(px(14.))
+                            .text_size(theme::rem(14.))
                             .text_color(theme::faint())
                             .hover(|style| style.text_color(theme::danger()))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {

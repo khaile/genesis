@@ -13,6 +13,7 @@ pub mod build_info;
 pub mod components;
 pub mod config;
 pub mod db;
+pub mod fonts;
 pub mod import;
 pub mod paths;
 pub mod pdf;
