@@ -245,6 +245,10 @@ pub struct GenesisApp {
     pub(crate) renderer: PdfRenderer,
     pub(crate) bucket: BucketSync,
     pub(crate) library: Vec<LibraryEntry>,
+    /// The whole library, before the title search is applied.
+    pub(crate) library_all: Vec<LibraryEntry>,
+    pub(crate) library_search: Entity<InputState>,
+    pub(crate) library_query: String,
     pub(crate) library_page: usize,
     pub(crate) view: View,
     pub(crate) reader: Option<ReaderState>,
@@ -273,7 +277,20 @@ impl GenesisApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let library = db.list_library().unwrap_or_default();
+        let library_all = db.list_library().unwrap_or_default();
+        let library = library_all.clone();
+        let library_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search titles…"));
+        cx.subscribe(&library_search, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.library_query = input.read(cx).value().to_string();
+                this.apply_library_filter();
+                this.library_page = 0;
+                this.prune_thumbnails();
+                this.enqueue_thumbnails();
+                cx.notify();
+            }
+        })
+        .detach();
         let bucket_config = BucketConfig::load(&db).unwrap_or_default();
         let font = FontConfig::load(&db).unwrap_or_default();
         let font_families = available_font_families(cx, &font.family);
@@ -297,6 +314,9 @@ impl GenesisApp {
             renderer,
             bucket,
             library,
+            library_all,
+            library_search,
+            library_query: String::new(),
             library_page: 0,
             view: View::Library,
             reader: None,
@@ -425,10 +445,16 @@ impl GenesisApp {
     }
 
     pub(crate) fn reload_library(&mut self) {
-        self.library = self.db.list_library().unwrap_or_default();
+        self.library_all = self.db.list_library().unwrap_or_default();
+        self.apply_library_filter();
         self.clamp_library_page();
         self.prune_thumbnails();
         self.enqueue_thumbnails();
+    }
+
+    /// Rebuild the visible list from the full library and the current query.
+    fn apply_library_filter(&mut self) {
+        self.library = filter_library(&self.library_all, &self.library_query);
     }
 
     pub(crate) fn library_page_count(&self) -> usize {
@@ -2077,7 +2103,11 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, file_url_to_path};
+    use super::{
+        LibraryEntry, READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, file_url_to_path,
+        filter_library, tile_range_for,
+    };
+    use crate::db::{Document, ReadingState};
     use std::path::PathBuf;
 
     #[test]
@@ -2104,5 +2134,54 @@ mod tests {
             Some(PathBuf::from("/tmp/a.pdf"))
         );
         assert_eq!(file_url_to_path("https://example.com/a.pdf"), None);
+    }
+
+    fn entry(title: &str) -> LibraryEntry {
+        LibraryEntry {
+            document: Document {
+                id: title.to_lowercase().replace(' ', "-"),
+                title: title.to_string(),
+                file_name: format!("{title}.pdf"),
+                local_path: format!("/tmp/{title}.pdf"),
+                size_bytes: 1,
+                page_count: None,
+                remote_key: None,
+                created_at: 0,
+                updated_at: 0,
+                last_opened_at: None,
+            },
+            reading: ReadingState::default(),
+        }
+    }
+
+    #[test]
+    fn visible_tile_range_follows_the_scroll_offset() {
+        let spans: Vec<(f32, f32)> = (0..10)
+            .map(|index| (index as f32 / 10.0, (index + 1) as f32 / 10.0))
+            .collect();
+
+        // At the top, tiles 0 and 1 are visible.
+        assert_eq!(tile_range_for(&spans, 1000.0, 0.0, 200.0, 10), (0, 1));
+        // Halfway down, tiles 4-6 are visible.
+        assert_eq!(tile_range_for(&spans, 1000.0, 536.0, 200.0, 10), (5, 6));
+        // Beyond the end, fall back to the first tiles.
+        assert_eq!(tile_range_for(&spans, 1000.0, 5000.0, 200.0, 10), (0, 1));
+        assert_eq!(tile_range_for(&spans, 1000.0, 0.0, 200.0, 1), (0, 0));
+    }
+
+    #[test]
+    fn library_search_matches_titles_case_insensitively() {
+        let entries = vec![
+            entry("Quantum Computation"),
+            entry("Attention Is All You Need"),
+            entry("The Art of War"),
+        ];
+
+        assert_eq!(filter_library(&entries, "").len(), 3);
+        assert_eq!(filter_library(&entries, "   ").len(), 3);
+        assert_eq!(filter_library(&entries, "quantum").len(), 1);
+        assert_eq!(filter_library(&entries, "ALL").len(), 1);
+        assert_eq!(filter_library(&entries, "art").len(), 1);
+        assert!(filter_library(&entries, "nothing").is_empty());
     }
 }

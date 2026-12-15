@@ -35,6 +35,10 @@ impl GenesisApp {
             .min_h_0()
             .child(self.library_header(syncing, has_bucket, cx));
 
+        if !self.library_all.is_empty() || !self.library_query.is_empty() {
+            page = page.child(self.library_search_bar());
+        }
+
         if self.library.is_empty() {
             page = page.child(self.empty_library(cx));
         } else {
@@ -337,7 +341,45 @@ impl GenesisApp {
             )
     }
 
+    /// Title search shown above the document list.
+    fn library_search_bar(&mut self) -> Div {
+        div().px(px(48.)).pb(px(14.)).child(
+            Input::new(&self.library_search)
+                .cleanable(true)
+                .prefix(
+                    Icon::new(IconName::Search)
+                        .small()
+                        .text_color(theme::faint()),
+                )
+                .w(px(360.)),
+        )
+    }
+
     fn empty_library(&mut self, cx: &mut Context<Self>) -> Div {
+        if !self.library_query.trim().is_empty() {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .px(px(48.))
+                .child(
+                    div()
+                        .font_family(theme::SERIF)
+                        .text_size(theme::rem(30.))
+                        .line_height(theme::rem(34.))
+                        .text_color(theme::ink())
+                        .child(format!("No titles match “{}”.", self.library_query.trim())),
+                )
+                .child(
+                    div()
+                        .text_size(theme::rem(13.5))
+                        .text_color(theme::muted())
+                        .child("Try a shorter search or clear the field."),
+                );
+        }
         div()
             .flex()
             .flex_col()
