@@ -1,0 +1,18 @@
+[package]
+name = "genesis-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Documents, library state, and preferences for Genesis"
+
+[dependencies]
+anyhow.workspace = true
+directories.workspace = true
+hayro.workspace = true
+rusqlite.workspace = true
+rust-s3.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

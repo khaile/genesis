@@ -1,7 +1,7 @@
 //! Measure PDF rasterization time with and without a shared render cache.
 //!
 //! ```sh
-//! cargo run --release --example render_bench -- path/to/file.pdf
+//! cargo run -p genesis-pdf --release --example render_bench -- path/to/file.pdf
 //! ```
 
 use std::time::Instant;

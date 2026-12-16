@@ -26,7 +26,7 @@ enum Request {
     Load {
         document_id: String,
         path: PathBuf,
-        covers_dir: PathBuf,
+        cache_path: PathBuf,
     },
 }
 
@@ -52,11 +52,11 @@ impl ThumbnailService {
         (Self { tx: request_tx }, ThumbnailEvents { rx: event_rx })
     }
 
-    pub fn request(&self, document_id: &str, path: PathBuf, covers_dir: PathBuf) {
+    pub fn request(&self, document_id: &str, path: PathBuf, cache_path: PathBuf) {
         let _ = self.tx.send(Request::Load {
             document_id: document_id.to_string(),
             path,
-            covers_dir,
+            cache_path,
         });
     }
 }
@@ -71,11 +71,11 @@ fn worker(requests: mpsc::Receiver<Request>, events: async_mpsc::UnboundedSender
     while let Ok(Request::Load {
         document_id,
         path,
-        covers_dir,
+        cache_path,
     }) = requests.recv()
     {
         tracing::debug!(%document_id, path = %path.display(), "rendering cover thumbnail");
-        match load_thumbnail(&document_id, &path, &covers_dir) {
+        match load_thumbnail(&path, &cache_path) {
             Ok(image) => {
                 tracing::debug!(%document_id, "cover thumbnail ready");
                 let _ = events.send(Thumbnail { document_id, image });
@@ -87,10 +87,9 @@ fn worker(requests: mpsc::Receiver<Request>, events: async_mpsc::UnboundedSender
     }
 }
 
-fn load_thumbnail(document_id: &str, path: &Path, covers_dir: &Path) -> Result<Arc<RenderImage>> {
-    let cache_path = covers_dir.join(format!("{document_id}.png"));
+fn load_thumbnail(path: &Path, cache_path: &Path) -> Result<Arc<RenderImage>> {
     if cache_path.exists()
-        && let Ok(cached) = load_cached(&cache_path)
+        && let Ok(cached) = load_cached(cache_path)
     {
         let size = cached.size(0);
         let aspect = u32::from(size.height) as f32 / u32::from(size.width).max(1) as f32;
@@ -148,7 +147,7 @@ fn load_thumbnail(document_id: &str, path: &Path, covers_dir: &Path) -> Result<A
         pixmap.width() as u32,
         pixmap.height() as u32,
         pixmap.data_as_u8_slice().to_vec(),
-    ) && let Err(error) = buffer.save_with_format(&cache_path, image::ImageFormat::Png)
+    ) && let Err(error) = buffer.save_with_format(cache_path, image::ImageFormat::Png)
     {
         tracing::warn!(%error, "could not cache the cover thumbnail");
     }

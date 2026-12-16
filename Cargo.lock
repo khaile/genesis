@@ -2071,22 +2071,55 @@ dependencies = [
 name = "genesis"
 version = "0.1.5"
 dependencies = [
+ "genesis-core",
+ "genesis-ui",
+ "gpui-kit",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "genesis-core"
+version = "0.1.5"
+dependencies = [
  "anyhow",
  "directories",
- "gpui-kit",
  "hayro",
- "image",
- "memmap2",
- "rfd",
  "rusqlite",
  "rust-s3",
  "sha2 0.11.3",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "genesis-pdf"
+version = "0.1.5"
+dependencies = [
+ "anyhow",
+ "gpui-kit",
+ "hayro",
+ "image",
+ "memmap2",
+ "tempfile",
+ "tokio",
  "tracing",
- "tracing-subscriber",
- "urlencoding",
  "vello_cpu",
+]
+
+[[package]]
+name = "genesis-ui"
+version = "0.1.5"
+dependencies = [
+ "anyhow",
+ "genesis-core",
+ "genesis-pdf",
+ "gpui-kit",
+ "rfd",
+ "tokio",
+ "tracing",
+ "urlencoding",
 ]
 
 [[package]]

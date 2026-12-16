@@ -1,0 +1,19 @@
+# Glossary
+
+Domain language for Genesis. Use these terms in code, reviews, and design notes.
+
+- **Document**: A PDF known to the library, identified by the SHA-256 of its bytes. A document has a title, file name, local path, page count, and optional bucket key.
+- **Library**: The collection of documents together with their local files, covers, reading state, bookmarks, and sync journal. The library module is the single owner of document lifecycle, including the sync worker and the object-store adapter.
+- **Preferences**: Durable application configuration (bucket connection, interface font), owned by a small handle over the settings table.
+- **Reading state**: The last page and zoom for a document.
+- **Bookmark**: A saved page in a document.
+- **Contents**: The PDF outline (table of contents).
+- **Cover**: The cached first-page thumbnail for a document.
+- **Bucket**: A Hugging Face Storage Bucket that stores PDFs, accessed through the S3 protocol.
+- **Object store**: The bucket operations the library needs (list, head, get, put, copy, delete). It sits behind a seam with the Hugging Face S3 adapter and an in-memory adapter for tests.
+- **Bucket sync journal**: Durable local records of pending renames, pending deletions, and synced object metadata. It lets sync retry safely after failure or quit.
+- **Sync worker**: The background worker that retries the sync journal and moves PDFs between the bucket and the library, reporting progress as events.
+- **Page tile**: A vertical slice of a rendered page, bounded so one bitmap stays within the memory budget.
+- **Page layout**: The computed geometry of a page in the reader: available width from the viewport, sidebar, padding and zoom; display size; tile count and spans; visible tile range.
+- **Text flow**: The normalized reading-order stream of a page's glyphs, with the source glyph of every character and the kind of every break. It owns the line and word break rules, so find and copy always agree.
+- **Library view**: The library screen's query, current page, visible slice, and cover cache. Rows open documents by id, never by position in a filtered list.

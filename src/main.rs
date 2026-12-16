@@ -5,14 +5,20 @@ use gpui_kit::{
     prelude::*, px, size,
 };
 
-use genesis::{
-    app::{
-        About, BackToLibrary, GenesisApp, OpenFile, OpenSettings, Quit, SyncNow, ToggleFullscreen,
-        key_bindings,
-    },
+use genesis_core::{
+    config::BucketConfig,
     db::Db,
+    library::{Library, LibraryPaths},
     paths::AppPaths,
+    preferences::Preferences,
 };
+
+use genesis_ui::app::{
+    About, AppServices, BackToLibrary, BuildInfo, GenesisApp, OpenFile, OpenSettings, Quit,
+    SyncNow, ToggleFullscreen, key_bindings,
+};
+
+mod build_info;
 
 fn load_fonts(cx: &mut App) {
     let fonts: Vec<Cow<'static, [u8]>> = vec![
@@ -38,20 +44,29 @@ fn main() {
     let (open_tx, open_rx) = tokio::sync::mpsc::unbounded_channel();
     let paths = AppPaths::discover().expect("could not set up application directories");
     let db = Db::open(&paths.db_path).expect("could not open the library database");
+    let prefs = Preferences::new(db.clone());
+    let config = BucketConfig::load(&prefs).unwrap_or_default();
+    let library_paths = LibraryPaths::new(paths.library_dir.clone(), paths.covers_dir.clone());
+    let (library, library_events) =
+        Library::open(db, library_paths, config).expect("could not open the library");
 
-    let platform = gpui_kit::application().with_assets(genesis::assets::AppAssets);
+    let platform = gpui_kit::application().with_assets(genesis_ui::assets::AppAssets);
     platform.on_open_urls(move |urls| {
         for url in urls {
             let _ = open_tx.send(url);
         }
     });
+
     platform.run(move |cx: &mut App| {
         load_fonts(cx);
         gpui_kit::init(cx);
-        genesis::theme::init(cx);
-        let font = genesis::fonts::FontConfig::load(&db).unwrap_or_default();
-        genesis::theme::set_font(font.family, font.size, cx);
+        genesis_ui::theme::init(cx);
+
+        let font = genesis_ui::fonts::FontConfig::load(&prefs).unwrap_or_default();
+        genesis_ui::theme::set_font(font.family, font.size, cx);
+
         cx.bind_keys(key_bindings());
+
         cx.set_menus([
             Menu::new("Genesis").items([
                 MenuItem::action("About Genesis", About),
@@ -72,6 +87,7 @@ fn main() {
                 MenuItem::action("Toggle Full Screen", ToggleFullscreen),
             ]),
         ]);
+
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -94,8 +110,15 @@ fn main() {
             move |window, cx| {
                 cx.new(|cx| {
                     GenesisApp::new(
-                        paths.clone(),
-                        db.clone(),
+                        AppServices {
+                            library,
+                            prefs,
+                            library_events,
+                            build: BuildInfo {
+                                version: build_info::VERSION,
+                                commit: build_info::COMMIT,
+                            },
+                        },
                         initial_pdf.clone(),
                         open_rx,
                         window,
@@ -105,6 +128,7 @@ fn main() {
             },
         )
         .detach_and_log_err(cx);
+
         cx.activate(true);
     });
 }

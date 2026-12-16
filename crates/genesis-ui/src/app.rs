@@ -1,7 +1,7 @@
 //! The root view and shared application state.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -23,18 +23,19 @@ use gpui_kit::{
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::{
-    build_info,
+use crate::{fonts::FontConfig, library_view::LibraryView, theme};
+use genesis_core::{
     config::BucketConfig,
-    db::{Bookmark, Db, Document, LibraryEntry},
-    fonts::FontConfig,
-    import::{import_pdf_file, normalize_document_name},
-    paths::AppPaths,
-    pdf::{MAX_RENDER_WIDTH, PdfEvents, PdfRenderer, RenderOutcome, SearchMatch, tile_height_for},
-    sync::{BucketSync, SyncEvent, SyncEvents},
-    text_layer::{TextGlyph, selection_text},
-    theme,
-    thumbnails::{ThumbnailEvents, ThumbnailService},
+    db::{Bookmark, Document},
+    library::{Library, LibraryEvent, LibraryEvents},
+    preferences::Preferences,
+};
+use genesis_pdf::{
+    page_layout::{DEFAULT_ASPECT, PageLayout},
+    pdf::{MAX_RENDER_WIDTH, PdfEvents, PdfRenderer, RenderOutcome, SearchMatch},
+    text_flow::TextFlow,
+    text_layer::TextGlyph,
+    thumbnails::ThumbnailEvents,
     toc::TocEntry,
 };
 
@@ -52,9 +53,6 @@ fn clamp_sidebar_width(x: f32, viewport: f32) -> f32 {
     let max = (viewport - READER_PADDING - READER_MIN_WIDTH).max(SIDEBAR_MIN_WIDTH);
     x.clamp(SIDEBAR_MIN_WIDTH, max)
 }
-
-/// Number of library entries shown per page.
-pub(crate) const LIBRARY_PAGE_SIZE: usize = 10;
 
 /// Horizontal padding of the reader's page area (32px on each side).
 pub(crate) const READER_PADDING: f32 = 64.0;
@@ -166,9 +164,8 @@ pub(crate) struct ReaderState {
     pub generation: u64,
     /// Rendered tiles, indexed by tile number; `None` is a placeholder.
     pub tiles: Vec<Option<Arc<RenderImage>>>,
-    /// Vertical span of every tile as a fraction of the page height.
-    pub tile_spans: Vec<(f32, f32)>,
-    pub tile_count: u32,
+    /// Geometry of the current page at the requested render width.
+    pub layout: PageLayout,
     pub requested_tiles: HashSet<u32>,
     /// Height / width of every page, learned when the document loads.
     pub aspects: Vec<f32>,
@@ -240,16 +237,14 @@ pub(crate) struct SettingsState {
 }
 
 pub struct GenesisApp {
-    pub(crate) db: Db,
-    pub(crate) paths: AppPaths,
+    pub(crate) library: Library,
+    prefs: Preferences,
+    /// Version and revision shown in About.
+    build: BuildInfo,
     pub(crate) renderer: PdfRenderer,
-    pub(crate) bucket: BucketSync,
-    pub(crate) library: Vec<LibraryEntry>,
-    /// The whole library, before the title search is applied.
-    pub(crate) library_all: Vec<LibraryEntry>,
+    /// Search, paging, and covers for the library screen.
+    pub(crate) library_view: LibraryView,
     pub(crate) library_search: Entity<InputState>,
-    pub(crate) library_query: String,
-    pub(crate) library_page: usize,
     pub(crate) view: View,
     pub(crate) reader: Option<ReaderState>,
     pub(crate) settings: Option<SettingsState>,
@@ -260,46 +255,56 @@ pub struct GenesisApp {
     /// Every installed family, plus the configured one, for the font picker.
     pub(crate) font_families: Vec<SharedString>,
     pub(crate) sync_running: bool,
-    pub(crate) thumbnails: HashMap<String, Arc<RenderImage>>,
-    thumbnail_service: ThumbnailService,
-    requested_thumbnails: HashSet<String>,
     focus_handle: FocusHandle,
     generation: u64,
     status_sequence: u64,
 }
 
+/// Version and revision of the running build, supplied by the binary.
+#[derive(Clone, Debug)]
+pub struct BuildInfo {
+    pub version: &'static str,
+    pub commit: &'static str,
+}
+
+/// Everything the composition root hands to a new app window.
+pub struct AppServices {
+    pub library: Library,
+    pub prefs: Preferences,
+    pub library_events: LibraryEvents,
+    pub build: BuildInfo,
+}
+
 impl GenesisApp {
     pub fn new(
-        paths: AppPaths,
-        db: Db,
+        services: AppServices,
         initial_pdf: Option<PathBuf>,
         open_urls: UnboundedReceiver<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let library_all = db.list_library().unwrap_or_default();
-        let library = library_all.clone();
+        let AppServices {
+            library,
+            prefs,
+            library_events,
+            build,
+        } = services;
+        let (library_view, thumbnail_events) = LibraryView::start(library.clone());
         let library_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search titles…"));
         cx.subscribe(&library_search, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.library_query = input.read(cx).value().to_string();
-                this.apply_library_filter();
-                this.library_page = 0;
-                this.prune_thumbnails();
-                this.enqueue_thumbnails();
+                this.library_view.set_query(input.read(cx).value().as_ref());
                 cx.notify();
             }
         })
         .detach();
-        let bucket_config = BucketConfig::load(&db).unwrap_or_default();
-        let font = FontConfig::load(&db).unwrap_or_default();
+        let bucket_config = BucketConfig::load(&prefs).unwrap_or_default();
+        let font = FontConfig::load(&prefs).unwrap_or_default();
         let font_families = available_font_families(cx, &font.family);
         let (renderer, render_events) = PdfRenderer::start();
-        let (bucket, sync_events) = BucketSync::start();
-        let (thumbnail_service, thumbnail_events) = ThumbnailService::start();
 
         Self::spawn_render_pump(render_events, window, cx);
-        Self::spawn_sync_pump(sync_events, window, cx);
+        Self::spawn_library_pump(library_events, window, cx);
         Self::spawn_thumbnail_pump(thumbnail_events, window, cx);
         Self::spawn_open_url_pump(open_urls, window, cx);
 
@@ -309,15 +314,12 @@ impl GenesisApp {
         .detach();
 
         let mut app = Self {
-            db,
-            paths,
-            renderer,
-            bucket,
             library,
-            library_all,
+            prefs,
+            build,
+            renderer,
+            library_view,
             library_search,
-            library_query: String::new(),
-            library_page: 0,
             view: View::Library,
             reader: None,
             settings: None,
@@ -326,9 +328,6 @@ impl GenesisApp {
             font,
             font_families,
             sync_running: false,
-            thumbnails: HashMap::new(),
-            thumbnail_service,
-            requested_thumbnails: HashSet::new(),
             focus_handle: cx.focus_handle(),
             generation: 0,
             status_sequence: 0,
@@ -336,7 +335,6 @@ impl GenesisApp {
         if let Some(path) = initial_pdf {
             app.import_paths(vec![path], window, cx);
         }
-        app.enqueue_thumbnails();
         if app.bucket_config.auto_sync && app.bucket_config.validate().is_ok() {
             app.start_sync(window, cx);
         }
@@ -380,10 +378,11 @@ impl GenesisApp {
         .detach();
     }
 
-    fn spawn_sync_pump(mut events: SyncEvents, window: &mut Window, cx: &mut Context<Self>) {
+    fn spawn_library_pump(mut events: LibraryEvents, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = events.next().await {
-                let updated = this.update_in(cx, |app, _window, cx| app.handle_sync(event, cx));
+                let updated =
+                    this.update_in(cx, |app, _window, cx| app.handle_library_event(event, cx));
                 if updated.is_err() {
                     break;
                 }
@@ -425,16 +424,9 @@ impl GenesisApp {
                 let updated = this.update_in(cx, |app, _window, cx| {
                     // A thumbnail can finish after its document was removed or
                     // after the library moved to another page.
-                    let (start, end) = app.library_page_bounds();
-                    if !app.library[start..end]
-                        .iter()
-                        .any(|entry| entry.document.id == thumbnail.document_id)
-                    {
-                        return;
+                    if app.library_view.accept_cover(thumbnail) {
+                        cx.notify();
                     }
-                    app.thumbnails
-                        .insert(thumbnail.document_id, thumbnail.image);
-                    cx.notify();
                 });
                 if updated.is_err() {
                     break;
@@ -445,211 +437,69 @@ impl GenesisApp {
     }
 
     pub(crate) fn reload_library(&mut self) {
-        self.library_all = self.db.list_library().unwrap_or_default();
-        self.apply_library_filter();
-        self.clamp_library_page();
-        self.prune_thumbnails();
-        self.enqueue_thumbnails();
-    }
-
-    /// Rebuild the visible list from the full library and the current query.
-    fn apply_library_filter(&mut self) {
-        self.library = filter_library(&self.library_all, &self.library_query);
-    }
-
-    pub(crate) fn library_page_count(&self) -> usize {
-        self.library.len().div_ceil(LIBRARY_PAGE_SIZE).max(1)
-    }
-
-    pub(crate) fn library_page_bounds(&self) -> (usize, usize) {
-        let start = (self.library_page * LIBRARY_PAGE_SIZE).min(self.library.len());
-        let end = (start + LIBRARY_PAGE_SIZE).min(self.library.len());
-        (start, end)
-    }
-
-    pub(crate) fn clamp_library_page(&mut self) {
-        self.library_page = self.library_page.min(self.library_page_count() - 1);
+        self.library_view.reload();
     }
 
     pub(crate) fn change_library_page(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let last = self.library_page_count() as isize - 1;
-        let next = (self.library_page as isize + delta).clamp(0, last) as usize;
-        if next != self.library_page {
-            self.library_page = next;
-            self.prune_thumbnails();
-            self.enqueue_thumbnails();
+        if self.library_view.change_page(delta) {
             cx.notify();
         }
     }
 
-    /// Delete a document's database row, local PDF and cached cover.
+    /// Remove a document's database row, local PDF and cached cover.
     pub(crate) fn remove_document_now(&mut self, document: &Document, cx: &mut Context<Self>) {
-        let mut warning = None;
-        // Every bucket key this document may occupy: its current key plus both
-        // ends of a rename that has not finished yet.
-        let mut keys: Vec<String> = document.remote_key.clone().into_iter().collect();
-        match self.db.pending_rename(&document.id) {
-            Ok(Some((old_key, new_key))) => {
-                keys.push(old_key);
-                keys.push(new_key);
+        match self.library.remove(&document.id) {
+            Ok(summary) => {
+                self.reload_library();
+                if summary.warnings.is_empty() {
+                    self.set_status(
+                        format!("Removed “{}” from the library.", summary.title),
+                        StatusKind::Success,
+                        cx,
+                    );
+                } else {
+                    self.set_status(
+                        format!(
+                            "Removed “{}” from the library, but {}.",
+                            summary.title,
+                            summary.warnings.join("; ")
+                        ),
+                        StatusKind::Error,
+                        cx,
+                    );
+                }
             }
-            Ok(None) => {}
-            Err(error) => {
-                warning = Some(format!("could not read the pending rename: {error}"));
-            }
-        }
-        keys.sort();
-        keys.dedup();
-
-        if let Err(error) = self.db.remove_document(&document.id) {
-            self.set_status(
+            Err(error) => self.set_status(
                 format!("Could not remove “{}”: {error}", document.title),
                 StatusKind::Error,
-                cx,
-            );
-            return;
-        }
-
-        for key in keys {
-            // Mark it before the bucket request: if that fails or the app
-            // quits, the next sync retries the deletion instead of
-            // re-downloading the file.
-            if let Err(error) = self.db.mark_object_deleted(&key) {
-                warning.get_or_insert_with(|| {
-                    format!("could not remember to delete {key} from the bucket: {error}")
-                });
-            }
-            self.bucket
-                .delete(self.bucket_config.clone(), self.db.clone(), key);
-        }
-
-        match std::fs::remove_file(&document.local_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                warning = Some(format!("could not delete {}: {error}", document.local_path));
-            }
-        }
-        let cover = self.paths.covers_dir.join(format!("{}.png", document.id));
-        if let Err(error) = std::fs::remove_file(&cover)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            warning.get_or_insert_with(|| format!("could not delete {}: {error}", cover.display()));
-        }
-
-        self.thumbnails.remove(&document.id);
-        self.requested_thumbnails.remove(&document.id);
-        self.reload_library();
-
-        match warning {
-            Some(warning) => self.set_status(
-                format!(
-                    "Removed “{}” from the library, but {warning}.",
-                    document.title
-                ),
-                StatusKind::Error,
-                cx,
-            ),
-            None => self.set_status(
-                format!("Removed “{}” from the library.", document.title),
-                StatusKind::Success,
                 cx,
             ),
         }
     }
 
     /// Rename a document locally and, when it is synced, in the bucket as well.
-    /// The bucket rename is stored first so a failed request is retried by the
-    /// next sync instead of being lost.
+    /// The library commits the local rename and the bucket move together, so a
+    /// failed request is retried by the next sync instead of being lost.
     pub(crate) fn rename_document_now(
         &mut self,
         document: &Document,
         input: &str,
         cx: &mut Context<Self>,
     ) {
-        let name = normalize_document_name(input);
-        if name.is_empty() {
-            self.set_status("A document name cannot be empty.", StatusKind::Error, cx);
-            return;
-        }
-        // Read the current row: a queued rename or a double submit may have
-        // changed it since the caller captured the document.
-        let current = self.db.get_document(&document.id).ok().flatten();
-        let (title, file_name, remote_key) = match current {
-            Some(current) => (current.title, current.file_name, current.remote_key),
-            None => (
-                document.title.clone(),
-                document.file_name.clone(),
-                document.remote_key.clone(),
-            ),
-        };
-        if name == title && file_name == format!("{name}.pdf") {
-            return;
-        }
-        let file_name = format!("{name}.pdf");
-        if let Err(error) = self.db.rename_document(&document.id, &name, &file_name) {
-            self.set_status(
+        match self.library.rename(&document.id, input) {
+            Ok(renamed) => {
+                self.reload_library();
+                self.set_status(
+                    format!("Renamed to “{}”.", renamed.title),
+                    StatusKind::Success,
+                    cx,
+                );
+            }
+            Err(error) => self.set_status(
                 format!("Could not rename “{}”: {error}", document.title),
                 StatusKind::Error,
                 cx,
-            );
-            return;
-        }
-
-        if let Some(old_key) = remote_key {
-            let new_key = self.bucket_config.object_key(&file_name);
-            if let Err(error) = self
-                .db
-                .mark_pending_rename(&document.id, &old_key, &new_key)
-            {
-                self.set_status(
-                    format!("Renamed locally, but could not queue the bucket rename: {error}"),
-                    StatusKind::Error,
-                    cx,
-                );
-            } else {
-                self.bucket.rename(
-                    self.bucket_config.clone(),
-                    self.db.clone(),
-                    document.id.clone(),
-                    old_key,
-                    new_key,
-                );
-            }
-        }
-
-        self.reload_library();
-        self.set_status(format!("Renamed to “{name}”."), StatusKind::Success, cx);
-    }
-
-    /// Keep only the covers the current library page can show. Only one page
-    /// is visible at a time, so caching every cover in the library would grow
-    /// with the library for no benefit.
-    fn prune_thumbnails(&mut self) {
-        let (start, end) = self.library_page_bounds();
-        let visible: HashSet<String> = self.library[start..end]
-            .iter()
-            .map(|entry| entry.document.id.clone())
-            .collect();
-        self.thumbnails.retain(|id, _| visible.contains(id));
-        self.requested_thumbnails.retain(|id| visible.contains(id));
-    }
-
-    fn enqueue_thumbnails(&mut self) {
-        let (start, end) = self.library_page_bounds();
-        for entry in &self.library[start..end] {
-            let document_id = entry.document.id.clone();
-            if self.thumbnails.contains_key(&document_id)
-                || !self.requested_thumbnails.insert(document_id.clone())
-            {
-                continue;
-            }
-            tracing::debug!(%document_id, "queueing cover thumbnail");
-            self.thumbnail_service.request(
-                &document_id,
-                PathBuf::from(&entry.document.local_path),
-                self.paths.covers_dir.clone(),
-            );
+            ),
         }
     }
 
@@ -697,15 +547,15 @@ impl GenesisApp {
             );
             return;
         }
-        let reading = self.db.reading_state(&document.id).unwrap_or_default();
+        let reading = self.library.reading_state(&document.id).unwrap_or_default();
         let page_count = document.page_count.unwrap_or(0);
         let page = if page_count > 0 {
             reading.page.min(page_count.saturating_sub(1))
         } else {
             reading.page
         };
-        let _ = self.db.touch_opened(&document.id);
-        let bookmarks = self.db.bookmarks(&document.id).unwrap_or_default();
+        let _ = self.library.touch_opened(&document.id);
+        let bookmarks = self.library.bookmarks(&document.id).unwrap_or_default();
         self.generation += 1;
         let generation = self.generation;
         self.renderer.open(&document.id, path, generation);
@@ -716,11 +566,10 @@ impl GenesisApp {
             zoom: reading.zoom.clamp(MIN_ZOOM, MAX_ZOOM),
             generation,
             tiles: Vec::new(),
-            tile_spans: Vec::new(),
-            tile_count: 0,
+            layout: PageLayout::default(),
             requested_tiles: HashSet::new(),
             aspects: Vec::new(),
-            page_aspect: 1.32,
+            page_aspect: DEFAULT_ASPECT,
             display_width: 0.0,
             display_height: 0.0,
             requested_width: 0,
@@ -770,28 +619,17 @@ impl GenesisApp {
         let render_width = (logical_width * scale)
             .round()
             .clamp(64.0, MAX_RENDER_WIDTH as f32) as u32;
-        let aspect = reader.page_aspect.max(0.05);
+        let layout = PageLayout::new(render_width, reader.page_aspect);
         reader.requested_logical_width = logical_width;
         reader.display_width = logical_width;
-        reader.display_height = logical_width * aspect;
+        reader.display_height = logical_width * layout.aspect();
 
         if reader.requested_width != render_width {
             reader.requested_width = render_width;
+            reader.layout = layout;
             reader.tiles.clear();
             reader.requested_tiles.clear();
-            reader.tile_spans.clear();
-            let scaled_height = aspect * render_width as f32;
-            let tile_height = tile_height_for(render_width) as f32;
-            let count = (scaled_height / tile_height).ceil().max(1.0) as u32;
-            reader.tile_count = count;
-            reader.tiles.resize(count as usize, None);
-            for index in 0..count {
-                let top = index as f32 * tile_height;
-                let bottom = ((index + 1) as f32 * tile_height).min(scaled_height);
-                reader
-                    .tile_spans
-                    .push((top / scaled_height, bottom / scaled_height));
-            }
+            reader.tiles.resize(layout.tile_count() as usize, None);
             reader.loading = true;
             reader.error = None;
         }
@@ -816,7 +654,7 @@ impl GenesisApp {
                 return;
             };
             let width = reader.requested_width;
-            if width == 0 || reader.tile_count == 0 {
+            if width == 0 || reader.layout.tile_count() == 0 {
                 return;
             }
             let bounds = reader.scroll_handle.bounds();
@@ -901,7 +739,7 @@ impl GenesisApp {
                             .aspects
                             .get(reader.page as usize)
                             .copied()
-                            .unwrap_or(1.32);
+                            .unwrap_or(DEFAULT_ASPECT);
                         reader.toc = toc;
                         reader.collapsed_toc.clear();
                         reader.active_toc = None;
@@ -981,12 +819,15 @@ impl GenesisApp {
         cx.notify();
     }
 
-    fn handle_sync(&mut self, event: SyncEvent, cx: &mut Context<Self>) {
+    fn handle_library_event(&mut self, event: LibraryEvent, cx: &mut Context<Self>) {
         match event {
-            SyncEvent::Status(message) => {
+            LibraryEvent::Status(message) => {
                 self.set_status(message, StatusKind::Info, cx);
             }
-            SyncEvent::Progress { done, total, label } => {
+            LibraryEvent::Problem(message) => {
+                self.set_status(message, StatusKind::Error, cx);
+            }
+            LibraryEvent::Progress { done, total, label } => {
                 self.status_sequence += 1;
                 self.status = Some(Status {
                     text: format!("{label} · {done}/{total}").into(),
@@ -994,48 +835,21 @@ impl GenesisApp {
                 });
                 cx.notify();
             }
-            SyncEvent::Downloaded { title, .. } => {
+            LibraryEvent::Changed => {
                 self.reload_library();
-                self.set_status(format!("Downloaded {title}"), StatusKind::Success, cx);
+                cx.notify();
             }
-            SyncEvent::Uploaded { key, .. } => {
-                self.reload_library();
-                self.set_status(format!("Uploaded {key}"), StatusKind::Success, cx);
-            }
-            SyncEvent::Deleted { key } => {
-                self.set_status(
-                    format!("Deleted {key} from the bucket"),
-                    StatusKind::Success,
-                    cx,
-                );
-            }
-            SyncEvent::Renamed {
-                document_id: _,
-                old_key,
-                new_key,
-            } => {
-                self.reload_library();
-                self.set_status(
-                    format!("Renamed {old_key} to {new_key} in the bucket"),
-                    StatusKind::Success,
-                    cx,
-                );
-            }
-            SyncEvent::Finished {
-                downloaded,
-                uploaded,
-                skipped,
-                failed,
-            } => {
+            LibraryEvent::Finished(summary) => {
                 self.sync_running = false;
                 self.reload_library();
                 let message = format!(
-                    "Sync finished · {downloaded} downloaded · {uploaded} uploaded · \
-                     {skipped} up to date · {failed} failed"
+                    "Sync finished · {} downloaded · {} uploaded · \
+                     {} up to date · {} failed",
+                    summary.downloaded, summary.uploaded, summary.skipped, summary.failed
                 );
                 self.set_status(
                     message,
-                    if failed > 0 {
+                    if summary.failed > 0 {
                         StatusKind::Error
                     } else {
                         StatusKind::Success
@@ -1043,7 +857,8 @@ impl GenesisApp {
                     cx,
                 );
             }
-            SyncEvent::Failed(message) => {
+            LibraryEvent::Failed(message) => {
+                self.sync_running = false;
                 self.set_status(message, StatusKind::Error, cx);
             }
         }
@@ -1173,7 +988,7 @@ impl GenesisApp {
     pub(crate) fn persist_progress(&mut self) {
         if let Some(reader) = &self.reader {
             let _ = self
-                .db
+                .library
                 .save_reading_state(&reader.document.id, reader.page, reader.zoom);
         }
     }
@@ -1181,7 +996,7 @@ impl GenesisApp {
     pub(crate) fn back_to_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Leaving Settings without saving drops any font preview.
         if self.settings.is_some() {
-            let saved = FontConfig::load(&self.db).unwrap_or_default();
+            let saved = FontConfig::load(&self.prefs).unwrap_or_default();
             if saved != self.font {
                 self.font = saved;
                 self.apply_font(cx);
@@ -1215,8 +1030,8 @@ impl GenesisApp {
     }
 
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.bucket_config = BucketConfig::load(&self.db).unwrap_or_default();
-        self.font = FontConfig::load(&self.db).unwrap_or_default();
+        self.bucket_config = BucketConfig::load(&self.prefs).unwrap_or_default();
+        self.font = FontConfig::load(&self.prefs).unwrap_or_default();
         self.apply_font(cx);
         let config = self.bucket_config.clone();
 
@@ -1295,12 +1110,13 @@ impl GenesisApp {
     pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
         let config = self.collect_bucket_config(cx);
         let result = config
-            .save(&self.db)
-            .and_then(|()| self.font.save(&self.db));
+            .save(&self.prefs)
+            .and_then(|()| self.font.save(&self.prefs));
         match result {
             Ok(()) => {
-                self.bucket_config = BucketConfig::from_db(&self.db).unwrap_or(config);
-                self.font = FontConfig::load(&self.db).unwrap_or_default();
+                self.bucket_config = BucketConfig::from_preferences(&self.prefs).unwrap_or(config);
+                self.font = FontConfig::load(&self.prefs).unwrap_or_default();
+                self.library.configure(self.bucket_config.clone());
                 self.set_status("Settings saved.", StatusKind::Success, cx);
                 self.view = View::Library;
                 self.settings = None;
@@ -1332,11 +1148,11 @@ impl GenesisApp {
             return;
         }
         self.bucket_config = config.clone();
-        let _ = config.save(&self.db);
+        let _ = config.save(&self.prefs);
+        self.library.configure(config);
         self.sync_running = true;
         self.set_status("Contacting the bucket…", StatusKind::Info, cx);
-        self.bucket
-            .sync(config, self.db.clone(), self.paths.library_dir.clone());
+        self.library.sync();
     }
 
     pub(crate) fn test_connection(&mut self, cx: &mut Context<Self>) {
@@ -1345,8 +1161,9 @@ impl GenesisApp {
             self.set_status(message, StatusKind::Error, cx);
             return;
         }
+        self.library.configure(config);
         self.set_status("Testing the bucket connection…", StatusKind::Info, cx);
-        self.bucket.test_connection(config);
+        self.library.test_connection();
     }
 
     pub(crate) fn pick_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1398,8 +1215,7 @@ impl GenesisApp {
             return;
         }
         for path in pdfs {
-            let library_dir = self.paths.library_dir.clone();
-            let db = self.db.clone();
+            let library = self.library.clone();
             let display_name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
@@ -1407,7 +1223,7 @@ impl GenesisApp {
             cx.spawn_in(window, async move |this, cx| {
                 let result = cx
                     .background_executor()
-                    .spawn(async move { import_pdf_file(&path, &library_dir, &db) })
+                    .spawn(async move { library.import_file(&path) })
                     .await;
                 let _ = this.update_in(cx, |app, window, cx| match result {
                     Ok(document) => {
@@ -1639,7 +1455,7 @@ impl GenesisApp {
                 return;
             };
             let (start, end) = selection.range();
-            selection_text(&reader.text, start, end)
+            TextFlow::new(&reader.text).text(start, end)
         };
         if copied.is_empty() {
             return;
@@ -1848,7 +1664,7 @@ impl GenesisApp {
         };
         let document_id = reader.document.id.clone();
         let page = reader.page;
-        match self.db.toggle_bookmark(&document_id, page) {
+        match self.library.toggle_bookmark(&document_id, page) {
             Ok(true) => self.set_status(
                 format!("Bookmarked page {}", page + 1),
                 StatusKind::Success,
@@ -1873,7 +1689,7 @@ impl GenesisApp {
             return;
         };
         let document_id = reader.document.id.clone();
-        if let Err(error) = self.db.remove_bookmark(&document_id, page) {
+        if let Err(error) = self.library.remove_bookmark(&document_id, page) {
             self.set_status(
                 format!("Could not remove bookmark: {error}"),
                 StatusKind::Error,
@@ -1888,7 +1704,10 @@ impl GenesisApp {
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
-        reader.bookmarks = self.db.bookmarks(&reader.document.id).unwrap_or_default();
+        reader.bookmarks = self
+            .library
+            .bookmarks(&reader.document.id)
+            .unwrap_or_default();
     }
 
     fn handle_open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -1909,8 +1728,9 @@ impl GenesisApp {
     }
 
     pub(crate) fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.open_dialog(cx, |dialog, _, _| {
-            dialog.w(px(340.)).content(|content, _, _| {
+        let BuildInfo { version, commit } = self.build.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.w(px(340.)).content(move |content, _, _| {
                 content.child(
                     div()
                         .flex()
@@ -1931,11 +1751,7 @@ impl GenesisApp {
                                 .text_size(theme::rem(12.5))
                                 .line_height(theme::rem(19.))
                                 .text_color(theme::muted())
-                                .child(format!(
-                                    "Version {} ({})",
-                                    build_info::VERSION,
-                                    build_info::COMMIT
-                                )),
+                                .child(format!("Version {version} ({commit})")),
                         )
                         .child(
                             div()
@@ -2042,21 +1858,20 @@ fn available_font_families(cx: &App, current: &SharedString) -> Vec<SharedString
 
 fn visible_tile_range(reader: &ReaderState, viewport_height: f32) -> (u32, u32) {
     tile_range_for(
-        &reader.tile_spans,
+        &reader.layout,
         reader.display_height,
         (-f32::from(reader.scroll_handle.offset().y)).max(0.0),
         viewport_height,
-        reader.tile_count,
     )
 }
 
 fn tile_range_for(
-    tile_spans: &[(f32, f32)],
+    layout: &PageLayout,
     display_height: f32,
     offset: f32,
     viewport_height: f32,
-    tile_count: u32,
 ) -> (u32, u32) {
+    let tile_count = layout.tile_count();
     if tile_count == 0 {
         return (0, 0);
     }
@@ -2066,12 +1881,15 @@ fn tile_range_for(
     let bottom = (top + viewport_height.max(1.0)).min(total);
     let mut first = None;
     let mut last = 0;
-    for (index, (span_top, span_bottom)) in tile_spans.iter().enumerate() {
-        let tile_top = span_top * total;
-        let tile_bottom = span_bottom * total;
+    for index in 0..tile_count {
+        let Some(span) = layout.tile(index) else {
+            continue;
+        };
+        let tile_top = span.top * total;
+        let tile_bottom = span.bottom * total;
         if tile_bottom > top && tile_top < bottom {
-            first.get_or_insert(index as u32);
-            last = index as u32;
+            first.get_or_insert(index);
+            last = index;
         }
     }
     let Some(first) = first else {
@@ -2080,18 +1898,6 @@ fn tile_range_for(
     // No extra margin: a tile is expensive to rasterize and big to keep, so
     // only the ones actually on screen are requested and retained.
     (first.min(tile_count - 1), last.min(tile_count - 1))
-}
-
-fn filter_library(entries: &[LibraryEntry], query: &str) -> Vec<LibraryEntry> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return entries.to_vec();
-    }
-    entries
-        .iter()
-        .filter(|entry| entry.document.title.to_lowercase().contains(&query))
-        .cloned()
-        .collect()
 }
 
 fn file_url_to_path(url: &str) -> Option<PathBuf> {
@@ -2104,10 +1910,9 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LibraryEntry, READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, file_url_to_path,
-        filter_library, tile_range_for,
+        READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, file_url_to_path, tile_range_for,
     };
-    use crate::db::{Document, ReadingState};
+    use genesis_pdf::page_layout::PageLayout;
     use std::path::PathBuf;
 
     #[test]
@@ -2136,52 +1941,21 @@ mod tests {
         assert_eq!(file_url_to_path("https://example.com/a.pdf"), None);
     }
 
-    fn entry(title: &str) -> LibraryEntry {
-        LibraryEntry {
-            document: Document {
-                id: title.to_lowercase().replace(' ', "-"),
-                title: title.to_string(),
-                file_name: format!("{title}.pdf"),
-                local_path: format!("/tmp/{title}.pdf"),
-                size_bytes: 1,
-                page_count: None,
-                remote_key: None,
-                created_at: 0,
-                updated_at: 0,
-                last_opened_at: None,
-            },
-            reading: ReadingState::default(),
-        }
-    }
-
     #[test]
     fn visible_tile_range_follows_the_scroll_offset() {
-        let spans: Vec<(f32, f32)> = (0..10)
-            .map(|index| (index as f32 / 10.0, (index + 1) as f32 / 10.0))
-            .collect();
+        // Ten equal tiles: a 3200px-wide page fifteen times taller than wide.
+        let layout = PageLayout::new(3200, 15.0);
+        assert_eq!(layout.tile_count(), 10);
 
         // At the top, tiles 0 and 1 are visible.
-        assert_eq!(tile_range_for(&spans, 1000.0, 0.0, 200.0, 10), (0, 1));
-        // Halfway down, tiles 4-6 are visible.
-        assert_eq!(tile_range_for(&spans, 1000.0, 536.0, 200.0, 10), (5, 6));
+        assert_eq!(tile_range_for(&layout, 1000.0, 0.0, 200.0), (0, 1));
+        // Halfway down, tiles 5 and 6 are visible.
+        assert_eq!(tile_range_for(&layout, 1000.0, 536.0, 200.0), (5, 6));
         // Beyond the end, fall back to the first tiles.
-        assert_eq!(tile_range_for(&spans, 1000.0, 5000.0, 200.0, 10), (0, 1));
-        assert_eq!(tile_range_for(&spans, 1000.0, 0.0, 200.0, 1), (0, 0));
-    }
-
-    #[test]
-    fn library_search_matches_titles_case_insensitively() {
-        let entries = vec![
-            entry("Quantum Computation"),
-            entry("Attention Is All You Need"),
-            entry("The Art of War"),
-        ];
-
-        assert_eq!(filter_library(&entries, "").len(), 3);
-        assert_eq!(filter_library(&entries, "   ").len(), 3);
-        assert_eq!(filter_library(&entries, "quantum").len(), 1);
-        assert_eq!(filter_library(&entries, "ALL").len(), 1);
-        assert_eq!(filter_library(&entries, "art").len(), 1);
-        assert!(filter_library(&entries, "nothing").is_empty());
+        assert_eq!(tile_range_for(&layout, 1000.0, 5000.0, 200.0), (0, 1));
+        assert_eq!(
+            tile_range_for(&PageLayout::new(3200, 1.32), 1000.0, 0.0, 200.0),
+            (0, 0)
+        );
     }
 }

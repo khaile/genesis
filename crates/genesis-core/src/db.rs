@@ -68,6 +68,14 @@ pub struct Bookmark {
     pub created_at: i64,
 }
 
+/// A document that was removed from the database, together with every bucket
+/// key that must be deleted for it.
+#[derive(Clone, Debug)]
+pub(crate) struct RemovedDocument {
+    pub document: Document,
+    pub keys: Vec<String>,
+}
+
 /// SQLite-backed application state.
 ///
 /// The connection is guarded by a mutex so background workers (imports, bucket
@@ -82,6 +90,22 @@ pub fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or_default()
+}
+
+/// Column order shared by every query that builds a [`Document`].
+fn document_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
+    Ok(Document {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        file_name: row.get(2)?,
+        local_path: row.get(3)?,
+        size_bytes: row.get::<_, i64>(4)? as u64,
+        page_count: row.get::<_, Option<i64>>(5)?.map(|n| n.max(0) as u32),
+        remote_key: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+        last_opened_at: row.get(9)?,
+    })
 }
 
 impl Db {
@@ -100,7 +124,7 @@ impl Db {
         Self::from_connection(conn)
     }
 
-    #[cfg(test)]
+    /// Open a private in-memory database, for tests and short-lived tools.
     pub fn open_in_memory() -> Result<Self> {
         Self::from_connection(Connection::open_in_memory()?)
     }
@@ -133,18 +157,7 @@ impl Db {
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(LibraryEntry {
-                document: Document {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    file_name: row.get(2)?,
-                    local_path: row.get(3)?,
-                    size_bytes: row.get::<_, i64>(4)? as u64,
-                    page_count: row.get::<_, Option<i64>>(5)?.map(|n| n.max(0) as u32),
-                    remote_key: row.get(6)?,
-                    created_at: row.get(7)?,
-                    updated_at: row.get(8)?,
-                    last_opened_at: row.get(9)?,
-                },
+                document: document_from_row(row)?,
                 reading: ReadingState {
                     page: row.get::<_, i64>(10)?.max(0) as u32,
                     zoom: row.get(11)?,
@@ -162,22 +175,7 @@ impl Db {
                     created_at, updated_at, last_opened_at
              FROM documents WHERE id = ?1",
         )?;
-        Ok(stmt
-            .query_row([id], |row| {
-                Ok(Document {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    file_name: row.get(2)?,
-                    local_path: row.get(3)?,
-                    size_bytes: row.get::<_, i64>(4)? as u64,
-                    page_count: row.get::<_, Option<i64>>(5)?.map(|n| n.max(0) as u32),
-                    remote_key: row.get(6)?,
-                    created_at: row.get(7)?,
-                    updated_at: row.get(8)?,
-                    last_opened_at: row.get(9)?,
-                })
-            })
-            .optional()?)
+        Ok(stmt.query_row([id], document_from_row).optional()?)
     }
 
     pub fn find_document_by_remote_key(&self, key: &str) -> Result<Option<Document>> {
@@ -187,22 +185,7 @@ impl Db {
                     created_at, updated_at, last_opened_at
              FROM documents WHERE remote_key = ?1",
         )?;
-        Ok(stmt
-            .query_row([key], |row| {
-                Ok(Document {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    file_name: row.get(2)?,
-                    local_path: row.get(3)?,
-                    size_bytes: row.get::<_, i64>(4)? as u64,
-                    page_count: row.get::<_, Option<i64>>(5)?.map(|n| n.max(0) as u32),
-                    remote_key: row.get(6)?,
-                    created_at: row.get(7)?,
-                    updated_at: row.get(8)?,
-                    last_opened_at: row.get(9)?,
-                })
-            })
-            .optional()?)
+        Ok(stmt.query_row([key], document_from_row).optional()?)
     }
 
     /// Insert a document, or refresh the metadata of an existing one while
@@ -262,19 +245,221 @@ impl Db {
         Ok(())
     }
 
-    pub fn remove_document(&self, id: &str) -> Result<()> {
-        self.lock()
-            .execute("DELETE FROM documents WHERE id = ?1", [id])?;
-        Ok(())
-    }
+    /// Rename a document and, when it is synced, record the bucket move in the
+    /// same transaction. A crash either leaves both changes or neither.
+    ///
+    /// The move's source comes from the document row at commit time, so a
+    /// bucket rename that finished concurrently cannot leave a stale source.
+    /// Asking for the key the document already has while a move is in flight
+    /// records the move back, so the newest name always wins.
+    pub(crate) fn rename_document_and_queue(
+        &self,
+        id: &str,
+        title: &str,
+        file_name: &str,
+        desired_key: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let remote_key: Option<String> = tx.query_row(
+            "SELECT remote_key FROM documents WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        let in_flight: Option<(String, String)> = tx
+            .query_row(
+                "SELECT old_key, new_key FROM pending_renames WHERE document_id = ?1",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let pending = match (remote_key.as_deref(), desired_key) {
+            (Some(current), Some(desired)) if current != desired => {
+                Some((current.to_string(), desired.to_string()))
+            }
+            (Some(current), Some(desired)) => in_flight
+                .filter(|(old_key, new_key)| old_key == current && new_key != desired)
+                .map(|(_, new_key)| (new_key, desired.to_string())),
+            _ => None,
+        };
 
-    /// Rename a document in the library. The file on disk keeps its content-hash
-    /// name; `file_name` is what the bucket object is called.
-    pub fn rename_document(&self, id: &str, title: &str, file_name: &str) -> Result<()> {
-        self.lock().execute(
+        tx.execute(
             "UPDATE documents SET title = ?2, file_name = ?3, updated_at = ?4 WHERE id = ?1",
             params![id, title, file_name, now_unix()],
         )?;
+        tx.execute("DELETE FROM pending_renames WHERE document_id = ?1", [id])?;
+        if let Some((old_key, new_key)) = pending {
+            tx.execute(
+                "INSERT INTO pending_renames (document_id, old_key, new_key)
+                 VALUES (?1, ?2, ?3)",
+                params![id, old_key, new_key],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove a document and mark every bucket key it may occupy as deleted in
+    /// the same transaction. The caller deletes local files and requests the
+    /// remote deletions after the commit; a crash leaves retryable markers.
+    pub(crate) fn remove_document_and_mark_deleted(
+        &self,
+        id: &str,
+    ) -> Result<Option<RemovedDocument>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let document = tx
+            .query_row(
+                "SELECT id, title, file_name, local_path, size_bytes, page_count, remote_key,
+                        created_at, updated_at, last_opened_at
+                 FROM documents WHERE id = ?1",
+                [id],
+                document_from_row,
+            )
+            .optional()?;
+        let Some(document) = document else {
+            return Ok(None);
+        };
+
+        let mut keys: Vec<String> = document.remote_key.clone().into_iter().collect();
+        let pending = tx
+            .query_row(
+                "SELECT old_key, new_key FROM pending_renames WHERE document_id = ?1",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        if let Some((old_key, new_key)) = pending {
+            keys.push(old_key);
+            keys.push(new_key);
+        }
+        keys.sort();
+        keys.dedup();
+
+        let now = now_unix();
+        for key in &keys {
+            tx.execute(
+                "INSERT INTO deleted_objects (object_key, deleted_at) VALUES (?1, ?2)
+                 ON CONFLICT(object_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+                params![key, now],
+            )?;
+        }
+        tx.execute("DELETE FROM documents WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(Some(RemovedDocument { document, keys }))
+    }
+
+    /// Finish a bucket rename atomically: point the document at its new key,
+    /// move the sync record, and settle the pending rename together.
+    ///
+    /// If the user asked for a different name while the bucket move was in
+    /// flight, keep that newer target and make `new_key` its source so the next
+    /// attempt moves from the object that now exists.
+    pub(crate) fn finish_rename(
+        &self,
+        id: &str,
+        old_key: &str,
+        new_key: &str,
+        etag: &str,
+        size_bytes: u64,
+    ) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let local_path: String = tx.query_row(
+            "SELECT local_path FROM documents WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        let pending = tx
+            .query_row(
+                "SELECT old_key, new_key FROM pending_renames WHERE document_id = ?1",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let now = now_unix();
+        tx.execute(
+            "UPDATE documents SET remote_key = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, new_key, now],
+        )?;
+        tx.execute("DELETE FROM sync_state WHERE object_key = ?1", [old_key])?;
+        tx.execute(
+            "INSERT INTO sync_state (object_key, etag, size_bytes, local_path, synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(object_key) DO UPDATE SET
+                etag = excluded.etag,
+                size_bytes = excluded.size_bytes,
+                local_path = excluded.local_path,
+                synced_at = excluded.synced_at",
+            params![new_key, etag, size_bytes as i64, local_path, now],
+        )?;
+        match pending {
+            Some((pending_old, pending_new)) if pending_old == old_key => {
+                if pending_new == new_key {
+                    tx.execute("DELETE FROM pending_renames WHERE document_id = ?1", [id])?;
+                } else {
+                    tx.execute(
+                        "UPDATE pending_renames SET old_key = ?2 WHERE document_id = ?1",
+                        params![id, new_key],
+                    )?;
+                }
+            }
+            Some(_) => {
+                // The journal changed to an unrelated source. Leave it for the
+                // next sync rather than guessing which move is authoritative.
+            }
+            None => {}
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Point a document at an uploaded object and record its sync metadata in
+    /// one transaction.
+    pub(crate) fn record_upload(
+        &self,
+        id: &str,
+        object_key: &str,
+        etag: &str,
+        size_bytes: u64,
+    ) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let local_path: String = tx.query_row(
+            "SELECT local_path FROM documents WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        let now = now_unix();
+        tx.execute(
+            "UPDATE documents SET remote_key = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, object_key, now],
+        )?;
+        tx.execute(
+            "INSERT INTO sync_state (object_key, etag, size_bytes, local_path, synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(object_key) DO UPDATE SET
+                etag = excluded.etag,
+                size_bytes = excluded.size_bytes,
+                local_path = excluded.local_path,
+                synced_at = excluded.synced_at",
+            params![object_key, etag, size_bytes as i64, local_path, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Finish a bucket deletion atomically: drop the retry marker and the sync
+    /// record only after the remote object is gone.
+    pub(crate) fn complete_object_deletion(&self, object_key: &str) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM deleted_objects WHERE object_key = ?1",
+            [object_key],
+        )?;
+        tx.execute("DELETE FROM sync_state WHERE object_key = ?1", [object_key])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -427,32 +612,6 @@ impl Db {
         Ok(())
     }
 
-    /// Forget the sync bookkeeping for an object that no longer exists.
-    pub fn remove_sync_record(&self, object_key: &str) -> Result<()> {
-        self.lock()
-            .execute("DELETE FROM sync_state WHERE object_key = ?1", [object_key])?;
-        Ok(())
-    }
-
-    /// Remember that an object was deleted locally and must be deleted from the bucket.
-    pub fn mark_object_deleted(&self, object_key: &str) -> Result<()> {
-        self.lock().execute(
-            "INSERT INTO deleted_objects (object_key, deleted_at) VALUES (?1, ?2)
-             ON CONFLICT(object_key) DO UPDATE SET deleted_at = excluded.deleted_at",
-            params![object_key, now_unix()],
-        )?;
-        Ok(())
-    }
-
-    /// Drop a deletion marker once the object is gone from the bucket.
-    pub fn clear_object_deleted(&self, object_key: &str) -> Result<()> {
-        self.lock().execute(
-            "DELETE FROM deleted_objects WHERE object_key = ?1",
-            [object_key],
-        )?;
-        Ok(())
-    }
-
     /// Objects deleted locally whose bucket deletion has not completed yet.
     pub fn deleted_objects(&self) -> Result<Vec<String>> {
         let conn = self.lock();
@@ -462,24 +621,6 @@ impl Db {
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(keys)
-    }
-
-    /// Remember a bucket rename that still has to happen.
-    pub fn mark_pending_rename(
-        &self,
-        document_id: &str,
-        old_key: &str,
-        new_key: &str,
-    ) -> Result<()> {
-        self.lock().execute(
-            "INSERT INTO pending_renames (document_id, old_key, new_key)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(document_id) DO UPDATE SET
-                old_key = excluded.old_key,
-                new_key = excluded.new_key",
-            params![document_id, old_key, new_key],
-        )?;
-        Ok(())
     }
 
     pub fn clear_pending_rename(&self, document_id: &str) -> Result<()> {
@@ -659,33 +800,37 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         assert!(db.deleted_objects().unwrap().is_empty());
 
-        db.mark_object_deleted("books/a.pdf").unwrap();
-        db.mark_object_deleted("books/b.pdf").unwrap();
+        let mut document = sample_document("abc");
+        document.remote_key = Some("books/a.pdf".to_string());
+        db.upsert_document(&document).unwrap();
+        let removed = db.remove_document_and_mark_deleted("abc").unwrap().unwrap();
+        assert_eq!(removed.keys, vec!["books/a.pdf".to_string()]);
         assert_eq!(
             db.deleted_objects().unwrap(),
-            vec!["books/a.pdf".to_string(), "books/b.pdf".to_string()]
+            vec!["books/a.pdf".to_string()]
         );
 
-        db.clear_object_deleted("books/a.pdf").unwrap();
-        assert_eq!(
-            db.deleted_objects().unwrap(),
-            vec!["books/b.pdf".to_string()]
-        );
+        db.complete_object_deletion("books/a.pdf").unwrap();
+        assert!(db.deleted_objects().unwrap().is_empty());
     }
 
     #[test]
     fn renaming_updates_the_document_and_tracks_the_bucket_move() {
         let db = Db::open_in_memory().unwrap();
-        db.upsert_document(&sample_document("abc")).unwrap();
+        let mut document = sample_document("abc");
+        document.remote_key = Some("pdfs/old.pdf".to_string());
+        db.upsert_document(&document).unwrap();
 
-        db.rename_document("abc", "New title", "New title.pdf")
-            .unwrap();
+        db.rename_document_and_queue(
+            "abc",
+            "New title",
+            "New title.pdf",
+            Some("pdfs/New title.pdf"),
+        )
+        .unwrap();
         let document = db.get_document("abc").unwrap().unwrap();
         assert_eq!(document.title, "New title");
         assert_eq!(document.file_name, "New title.pdf");
-
-        db.mark_pending_rename("abc", "pdfs/old.pdf", "pdfs/New title.pdf")
-            .unwrap();
         assert_eq!(
             db.pending_rename("abc").unwrap(),
             Some(("pdfs/old.pdf".to_string(), "pdfs/New title.pdf".to_string()))
@@ -695,10 +840,56 @@ mod tests {
         db.clear_pending_rename("abc").unwrap();
         assert!(db.pending_rename("abc").unwrap().is_none());
 
-        db.mark_pending_rename("abc", "pdfs/old.pdf", "pdfs/new.pdf")
+        db.rename_document_and_queue("abc", "New title", "New title.pdf", Some("pdfs/new.pdf"))
             .unwrap();
-        db.remove_document("abc").unwrap();
+        db.remove_document_and_mark_deleted("abc").unwrap();
         assert!(db.pending_renames().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_newer_rename_target_survives_an_in_flight_bucket_move() {
+        let db = Db::open_in_memory().unwrap();
+        let mut document = sample_document("abc");
+        document.remote_key = Some("pdfs/a.pdf".to_string());
+        db.upsert_document(&document).unwrap();
+
+        db.rename_document_and_queue("abc", "B", "B.pdf", Some("pdfs/B.pdf"))
+            .unwrap();
+        // The user asks for another name while the first move is in flight.
+        db.rename_document_and_queue("abc", "C", "C.pdf", Some("pdfs/C.pdf"))
+            .unwrap();
+
+        db.finish_rename("abc", "pdfs/a.pdf", "pdfs/B.pdf", "etag", 99)
+            .unwrap();
+
+        let document = db.get_document("abc").unwrap().unwrap();
+        assert_eq!(document.remote_key.as_deref(), Some("pdfs/B.pdf"));
+        assert_eq!(
+            db.pending_rename("abc").unwrap(),
+            Some(("pdfs/B.pdf".to_string(), "pdfs/C.pdf".to_string())),
+            "the newer target continues from the object that now exists"
+        );
+    }
+
+    #[test]
+    fn renaming_back_records_the_return_trip() {
+        let db = Db::open_in_memory().unwrap();
+        let mut document = sample_document("abc");
+        document.title = "A".to_string();
+        document.file_name = "A.pdf".to_string();
+        document.remote_key = Some("pdfs/A.pdf".to_string());
+        db.upsert_document(&document).unwrap();
+
+        db.rename_document_and_queue("abc", "B", "B.pdf", Some("pdfs/B.pdf"))
+            .unwrap();
+        db.rename_document_and_queue("abc", "A", "A.pdf", Some("pdfs/A.pdf"))
+            .unwrap();
+
+        assert_eq!(
+            db.pending_rename("abc").unwrap(),
+            Some(("pdfs/B.pdf".to_string(), "pdfs/A.pdf".to_string())),
+            "the move back starts from the key the in-flight move will produce"
+        );
     }
 
     #[test]
@@ -714,7 +905,7 @@ mod tests {
 
         assert!(db.toggle_bookmark("abc", 7).unwrap());
         assert_eq!(db.bookmarks("abc").unwrap().len(), 1);
-        db.remove_document("abc").unwrap();
+        db.remove_document_and_mark_deleted("abc").unwrap();
         assert!(db.bookmarks("abc").unwrap().is_empty());
     }
 
@@ -723,7 +914,7 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         db.upsert_document(&sample_document("abc")).unwrap();
         db.save_reading_state("abc", 2, 1.0).unwrap();
-        db.remove_document("abc").unwrap();
+        db.remove_document_and_mark_deleted("abc").unwrap();
         assert_eq!(db.reading_state("abc").unwrap().page, 0);
     }
 }

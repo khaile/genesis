@@ -1,0 +1,19 @@
+[package]
+name = "genesis-pdf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PDF rendering, text layers, and covers for Genesis"
+
+[dependencies]
+anyhow.workspace = true
+gpui-kit.workspace = true
+hayro.workspace = true
+image.workspace = true
+memmap2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+vello_cpu.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
