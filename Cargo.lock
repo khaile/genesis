@@ -2071,15 +2071,12 @@ dependencies = [
 name = "genesis"
 version = "0.1.5"
 dependencies = [
- "anyhow",
  "genesis-core",
- "genesis-pdf",
+ "genesis-ui",
  "gpui-kit",
- "rfd",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "urlencoding",
 ]
 
 [[package]]
@@ -2109,6 +2106,20 @@ dependencies = [
  "tokio",
  "tracing",
  "vello_cpu",
+]
+
+[[package]]
+name = "genesis-ui"
+version = "0.1.5"
+dependencies = [
+ "anyhow",
+ "genesis-core",
+ "genesis-pdf",
+ "gpui-kit",
+ "rfd",
+ "tokio",
+ "tracing",
+ "urlencoding",
 ]
 
 [[package]]

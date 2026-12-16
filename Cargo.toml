@@ -5,7 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [workspace]
-members = ["crates/genesis-core", "crates/genesis-pdf"]
+members = ["crates/genesis-core", "crates/genesis-pdf", "crates/genesis-ui"]
 resolver = "3"
 
 [workspace.package]
@@ -44,12 +44,9 @@ vello_cpu = { version = "0.4.0", default-features = false, features = [
 ] }
 
 [dependencies]
-anyhow.workspace = true
 genesis-core = { path = "crates/genesis-core" }
-genesis-pdf = { path = "crates/genesis-pdf" }
+genesis-ui = { path = "crates/genesis-ui" }
 gpui-kit.workspace = true
-rfd.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-urlencoding.workspace = true

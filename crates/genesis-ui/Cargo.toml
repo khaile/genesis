@@ -1,0 +1,17 @@
+[package]
+name = "genesis-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The GPUI application layer for Genesis"
+build = "build.rs"
+
+[dependencies]
+anyhow.workspace = true
+genesis-core = { path = "../genesis-core" }
+genesis-pdf = { path = "../genesis-pdf" }
+gpui-kit.workspace = true
+rfd.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+urlencoding.workspace = true

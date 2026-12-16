@@ -5,16 +5,17 @@ use gpui_kit::{
     prelude::*, px, size,
 };
 
-use genesis::app::{
-    About, AppServices, BackToLibrary, GenesisApp, OpenFile, OpenSettings, Quit, SyncNow,
-    ToggleFullscreen, key_bindings,
-};
 use genesis_core::{
     config::BucketConfig,
     db::Db,
     library::{Library, LibraryPaths},
     paths::AppPaths,
     preferences::Preferences,
+};
+
+use genesis_ui::app::{
+    About, AppServices, BackToLibrary, GenesisApp, OpenFile, OpenSettings, Quit, SyncNow,
+    ToggleFullscreen, key_bindings,
 };
 
 fn load_fonts(cx: &mut App) {
@@ -47,19 +48,23 @@ fn main() {
     let (library, library_events) =
         Library::open(db, library_paths, config).expect("could not open the library");
 
-    let platform = gpui_kit::application().with_assets(genesis::assets::AppAssets);
+    let platform = gpui_kit::application().with_assets(genesis_ui::assets::AppAssets);
     platform.on_open_urls(move |urls| {
         for url in urls {
             let _ = open_tx.send(url);
         }
     });
+
     platform.run(move |cx: &mut App| {
         load_fonts(cx);
         gpui_kit::init(cx);
-        genesis::theme::init(cx);
-        let font = genesis::fonts::FontConfig::load(&prefs).unwrap_or_default();
-        genesis::theme::set_font(font.family, font.size, cx);
+        genesis_ui::theme::init(cx);
+
+        let font = genesis_ui::fonts::FontConfig::load(&prefs).unwrap_or_default();
+        genesis_ui::theme::set_font(font.family, font.size, cx);
+
         cx.bind_keys(key_bindings());
+
         cx.set_menus([
             Menu::new("Genesis").items([
                 MenuItem::action("About Genesis", About),
@@ -80,6 +85,7 @@ fn main() {
                 MenuItem::action("Toggle Full Screen", ToggleFullscreen),
             ]),
         ]);
+
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -116,6 +122,7 @@ fn main() {
             },
         )
         .detach_and_log_err(cx);
+
         cx.activate(true);
     });
 }

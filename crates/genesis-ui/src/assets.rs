@@ -14,7 +14,10 @@ icon_assets!(
 
 /// The application icon, shown in the About dialog.
 pub(crate) const APP_ICON: &str = "logo/genesis-icon-256.png";
-const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/logo/genesis-icon-256.png");
+const APP_ICON_BYTES: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../assets/logo/genesis-icon-256.png"
+));
 
 pub struct AppAssets;
 
