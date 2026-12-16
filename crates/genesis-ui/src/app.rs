@@ -1,29 +1,17 @@
-//! The root view and shared application state.
+//! The root state and shared application logic.
 
 use std::{
+    cell::RefCell,
     collections::HashSet,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use gpui_kit::{
-    App, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable as _,
-    KeyBinding, RenderImage, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Subscription,
-    Window, actions,
-    component::{
-        IndexPath, WindowExt as _,
-        input::{InputEvent, InputState},
-        searchable_list::SearchableVec,
-        select::{SelectEvent, SelectState},
-    },
-    div,
-    prelude::*,
-    px,
-};
-use tokio::sync::mpsc::UnboundedReceiver;
+use rune::{AppHandle, FileDialogOptions, Key, KeyEvent, Pixels, PositionedText, TextEdit, Tx};
 
-use crate::{fonts::FontConfig, library_view::LibraryView, theme, update::UpdateController};
+use crate::{fonts::FontConfig, library_view::LibraryView, update::UpdateController};
 use genesis_core::{
     config::BucketConfig,
     db::{Bookmark, Document},
@@ -33,7 +21,7 @@ use genesis_core::{
 use genesis_pdf::{
     page_layout::{DEFAULT_ASPECT, PageLayout},
     pdf::{MAX_RENDER_WIDTH, PdfEvents, PdfRenderer, RenderOutcome, SearchMatch},
-    text_flow::TextFlow,
+    text_flow::inferred_break,
     text_layer::TextGlyph,
     thumbnails::ThumbnailEvents,
     toc::TocEntry,
@@ -48,12 +36,6 @@ pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 180.0;
 /// Keep the reading area at least this wide when the sidebar is dragged out.
 const READER_MIN_WIDTH: f32 = 320.0;
 
-/// Clamp a dragged sidebar edge at window x-coordinate `x` to sensible bounds.
-fn clamp_sidebar_width(x: f32, viewport: f32) -> f32 {
-    let max = (viewport - READER_PADDING - READER_MIN_WIDTH).max(SIDEBAR_MIN_WIDTH);
-    x.clamp(SIDEBAR_MIN_WIDTH, max)
-}
-
 /// Horizontal padding of the reader's page area (32px on each side).
 pub(crate) const READER_PADDING: f32 = 64.0;
 
@@ -61,74 +43,10 @@ pub(crate) const READER_PADDING: f32 = 64.0;
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 4.0;
 
-actions!(
-    genesis,
-    [
-        NextPage,
-        PrevPage,
-        FirstPage,
-        LastPage,
-        ZoomIn,
-        ZoomOut,
-        ZoomReset,
-        BackToLibrary,
-        OpenSettings,
-        About,
-        CheckForUpdates,
-        OpenFile,
-        SyncNow,
-        ToggleBookmark,
-        ToggleBookmarksPanel,
-        ToggleContentsPanel,
-        CopySelection,
-        Find,
-        ToggleFullscreen,
-        Quit
-    ]
-);
-
-/// Key context for the reader's single-key shortcuts. `Input` is excluded so
-/// typing in the find bar (for example "c" or space) edits the query instead
-/// of triggering reader actions.
-pub(crate) const READER_CONTEXT: &str = "Reader && !Input";
-
-/// Key bindings for the whole app. The text inputs register their own.
-pub fn key_bindings() -> Vec<KeyBinding> {
-    let mut bindings = Vec::new();
-    bindings.extend([
-        KeyBinding::new("cmd-o", OpenFile, None),
-        KeyBinding::new("ctrl-o", OpenFile, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("ctrl-,", OpenSettings, None),
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("ctrl-q", Quit, None),
-        KeyBinding::new("cmd-s", SyncNow, None),
-        KeyBinding::new("ctrl-s", SyncNow, None),
-        KeyBinding::new("escape", BackToLibrary, Some("Reader")),
-        KeyBinding::new("escape", BackToLibrary, Some("Settings")),
-        KeyBinding::new("left", PrevPage, Some(READER_CONTEXT)),
-        KeyBinding::new("right", NextPage, Some(READER_CONTEXT)),
-        KeyBinding::new("k", PrevPage, Some(READER_CONTEXT)),
-        KeyBinding::new("j", NextPage, Some(READER_CONTEXT)),
-        KeyBinding::new("space", NextPage, Some(READER_CONTEXT)),
-        KeyBinding::new("shift-space", PrevPage, Some(READER_CONTEXT)),
-        KeyBinding::new("home", FirstPage, Some(READER_CONTEXT)),
-        KeyBinding::new("end", LastPage, Some(READER_CONTEXT)),
-        KeyBinding::new("+", ZoomIn, Some(READER_CONTEXT)),
-        KeyBinding::new("=", ZoomIn, Some(READER_CONTEXT)),
-        KeyBinding::new("-", ZoomOut, Some(READER_CONTEXT)),
-        KeyBinding::new("0", ZoomReset, Some(READER_CONTEXT)),
-        KeyBinding::new("b", ToggleBookmark, Some(READER_CONTEXT)),
-        KeyBinding::new("m", ToggleBookmarksPanel, Some(READER_CONTEXT)),
-        KeyBinding::new("c", ToggleContentsPanel, Some(READER_CONTEXT)),
-        KeyBinding::new("cmd-c", CopySelection, Some(READER_CONTEXT)),
-        KeyBinding::new("ctrl-c", CopySelection, Some(READER_CONTEXT)),
-        KeyBinding::new("cmd-f", Find, Some(READER_CONTEXT)),
-        KeyBinding::new("ctrl-f", Find, Some(READER_CONTEXT)),
-        KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
-        KeyBinding::new("f11", ToggleFullscreen, None),
-    ]);
-    bindings
+/// Clamp a dragged sidebar edge at window x-coordinate `x` to sensible bounds.
+fn clamp_sidebar_width(x: f32, viewport: f32) -> f32 {
+    let max = (viewport - READER_PADDING - READER_MIN_WIDTH).max(SIDEBAR_MIN_WIDTH);
+    x.clamp(SIDEBAR_MIN_WIDTH, max)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,19 +65,108 @@ pub(crate) enum StatusKind {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Status {
-    pub text: SharedString,
+    pub text: String,
     pub kind: StatusKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SidebarTab {
+    Contents,
+    Bookmarks,
+}
+
+/// Version and revision of the running build, supplied by the binary.
+#[derive(Clone, Debug)]
+pub struct BuildInfo {
+    pub version: &'static str,
+    pub commit: &'static str,
+}
+
+/// Everything the composition root hands to a new app window.
+pub struct AppServices {
+    pub library: Library,
+    pub prefs: Preferences,
+    pub library_events: LibraryEvents,
+    pub build: BuildInfo,
 }
 
 /// In-document find: query, results, and which match is active.
 pub(crate) struct FindState {
-    pub input: Entity<InputState>,
+    pub input: TextEdit,
     pub query: String,
     pub matches: Vec<SearchMatch>,
     pub current: Option<usize>,
     /// Bumped whenever the query changes; older worker results are ignored.
     pub search_id: u64,
     pub searching: bool,
+}
+
+/// A selectable text layer built from a page's glyphs.
+pub(crate) struct PageTextLayer {
+    pub positioned: PositionedText,
+    /// UTF-8 byte offset where each glyph's text starts and ends.
+    glyph_bytes: Vec<u32>,
+    glyph_ends: Vec<u32>,
+}
+
+impl PageTextLayer {
+    /// Build the layer from the page's glyphs, inserting the word and line
+    /// breaks the PDF itself only implies through geometry.
+    fn new(glyphs: &[TextGlyph]) -> Self {
+        let mut content = String::new();
+        let mut rects: Vec<[f32; 4]> = Vec::new();
+        let mut glyph_bytes = Vec::with_capacity(glyphs.len());
+        let mut glyph_ends = Vec::with_capacity(glyphs.len());
+        let mut previous: Option<&TextGlyph> = None;
+        for glyph in glyphs {
+            if let Some(prev) = previous
+                && let Some(break_char) = inferred_break(prev, glyph)
+            {
+                content.push(break_char);
+                rects.push([0.0; 4]);
+            }
+            glyph_bytes.push(content.len() as u32);
+            for ch in glyph.text.chars() {
+                content.push(ch);
+                rects.push(glyph.rect);
+            }
+            glyph_ends.push(content.len() as u32);
+            previous = Some(glyph);
+        }
+        let positioned = PositionedText::new(content, rects).view_box(1.0, 1.0);
+        Self {
+            positioned,
+            glyph_bytes,
+            glyph_ends,
+        }
+    }
+
+    /// The UTF-8 byte range covering glyphs `start..=end`.
+    pub(crate) fn byte_range(&self, start: usize, end: usize) -> Option<std::ops::Range<usize>> {
+        let start = *self.glyph_bytes.get(start)? as usize;
+        let end = *self.glyph_ends.get(end)? as usize;
+        Some(start..end)
+    }
+}
+
+/// Feedback from the reader's scroll viewport, shared with its live observer.
+#[derive(Default)]
+pub(crate) struct ScrollSignal {
+    pub offset: f32,
+    pub max: f32,
+    pub last_offset: f32,
+    pub last_event: Option<Instant>,
+    pub last_turn: Option<Instant>,
+    pub last_turn_direction: i64,
+    /// Each edge arms once the reader has moved away from it, so a page never
+    /// turns by itself just from being opened.
+    pub armed_top: bool,
+    pub armed_bottom: bool,
+    /// A page turn decided by the scroll observer, drained by `poll`.
+    pub pending_turn: Option<i64>,
+    /// Visible tile range observed while scrolling, drained by `poll`.
+    pub visible: Option<(u32, u32)>,
+    pub dirty: bool,
 }
 
 pub(crate) struct ReaderState {
@@ -169,7 +176,7 @@ pub(crate) struct ReaderState {
     pub zoom: f32,
     pub generation: u64,
     /// Rendered tiles, indexed by tile number; `None` is a placeholder.
-    pub tiles: Vec<Option<Arc<RenderImage>>>,
+    pub tiles: Vec<Option<Pixels>>,
     /// Geometry of the current page at the requested render width.
     pub layout: PageLayout,
     pub requested_tiles: HashSet<u32>,
@@ -189,105 +196,88 @@ pub(crate) struct ReaderState {
     /// Contents entry the reader arrived through, highlighted until the page
     /// changes by another route.
     pub active_toc: Option<usize>,
-    pub scroll_handle: ScrollHandle,
-    pub last_scroll_turn: Option<Instant>,
-    pub last_scroll_event: Option<Instant>,
-    /// Going back a page should land at the bottom of it.
-    scroll_to_bottom_pending: bool,
-    /// Direction of the last page turn: 1 forward, -1 backward, 0 none.
-    last_turn_direction: i64,
     pub text: Arc<Vec<TextGlyph>>,
-    pub selection: Option<Selection>,
-    pub selecting: bool,
+    /// Selectable text layer over the rendered page.
+    pub layer: Option<PageTextLayer>,
     pub sidebar_tab: SidebarTab,
     pub show_sidebar: bool,
     /// Width of the sidebar when shown, in logical pixels.
     pub sidebar_width: f32,
     pub find: Option<FindState>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SidebarTab {
-    Contents,
-    Bookmarks,
-}
-
-/// A text selection, stored as glyph indices into the page's text layer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Selection {
-    pub anchor: usize,
-    pub head: usize,
-}
-
-impl Selection {
-    /// Inclusive glyph range, independent of drag direction.
-    pub fn range(&self) -> (usize, usize) {
-        if self.anchor <= self.head {
-            (self.anchor, self.head)
-        } else {
-            (self.head, self.anchor)
-        }
-    }
+    /// Scroll position feedback shared with the page viewport.
+    pub scroll: Rc<RefCell<ScrollSignal>>,
+    /// The tile range last acted on, so scroll bookkeeping only rebuilds on change.
+    pub last_visible_range: Option<(u32, u32)>,
+    /// Size of the page viewport, learned from its layout report.
+    pub viewport: [f32; 2],
+    /// Going back a page should land at the bottom of it.
+    pub scroll_to_bottom_pending: bool,
 }
 
 pub(crate) struct SettingsState {
-    pub namespace: Entity<InputState>,
-    pub bucket: Entity<InputState>,
-    pub prefix: Entity<InputState>,
-    pub access_key: Entity<InputState>,
-    pub secret_key: Entity<InputState>,
+    pub namespace: TextEdit,
+    pub bucket: TextEdit,
+    pub prefix: TextEdit,
+    pub access_key: TextEdit,
+    pub secret_key: TextEdit,
+    pub secret_revealed: bool,
     pub auto_sync: bool,
-    pub font_family: Entity<SelectState<SearchableVec<SharedString>>>,
-    /// Keeps the font-family select wired to the app while Settings is open.
-    pub _font_family_subscription: Subscription,
+    pub font_family: String,
+    pub font_filter: TextEdit,
+    pub font_picker_open: bool,
+}
+
+/// A modal card drawn over the current view.
+pub(crate) enum Dialog {
+    Rename {
+        document: Document,
+        input: Box<TextEdit>,
+    },
+    Remove {
+        document: Document,
+    },
+    About,
 }
 
 pub struct GenesisApp {
     pub(crate) library: Library,
-    prefs: Preferences,
-    /// Version display and in-place update flow shown in About.
-    pub(crate) update: Entity<UpdateController>,
-    pub(crate) renderer: PdfRenderer,
+    pub(crate) prefs: Preferences,
     /// Search, paging, and covers for the library screen.
     pub(crate) library_view: LibraryView,
-    pub(crate) library_search: Entity<InputState>,
+    /// Handle used by background workers to come back to the UI thread.
+    pub(crate) handle: AppHandle<Self>,
+    pub(crate) renderer: PdfRenderer,
+    pub(crate) library_search: TextEdit,
     pub(crate) view: View,
     pub(crate) reader: Option<ReaderState>,
     pub(crate) settings: Option<SettingsState>,
     pub(crate) status: Option<Status>,
     pub(crate) bucket_config: BucketConfig,
-    /// The interface font currently applied (possibly a Settings preview).
     pub(crate) font: FontConfig,
     /// Every installed family, plus the configured one, for the font picker.
-    pub(crate) font_families: Vec<SharedString>,
+    pub(crate) font_families: Vec<String>,
     pub(crate) sync_running: bool,
-    focus_handle: FocusHandle,
+    pub(crate) dialog: Option<Dialog>,
+    /// The application icon, decoded once for the About card.
+    pub(crate) app_icon: Option<Pixels>,
+    /// Window width in points, from the root layout report.
+    pub(crate) window_width: f32,
+    /// Version display and the in-app update flow shown in About.
+    pub(crate) update: UpdateController,
+    /// A document named on the command line, imported on the first frame.
+    initial_pdf: Option<PathBuf>,
+    /// Counts document opens; stale worker results carry an older number.
     generation: u64,
+    /// Set by updates that change what the view draws; `poll` drains it.
+    dirty: bool,
     status_sequence: u64,
-}
-
-/// Version and revision of the running build, supplied by the binary.
-#[derive(Clone, Debug)]
-pub struct BuildInfo {
-    pub version: &'static str,
-    pub commit: &'static str,
-}
-
-/// Everything the composition root hands to a new app window.
-pub struct AppServices {
-    pub library: Library,
-    pub prefs: Preferences,
-    pub library_events: LibraryEvents,
-    pub build: BuildInfo,
 }
 
 impl GenesisApp {
     pub fn new(
         services: AppServices,
+        handle: AppHandle<Self>,
         initial_pdf: Option<PathBuf>,
-        open_urls: UnboundedReceiver<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
     ) -> Self {
         let AppServices {
             library,
@@ -296,37 +286,23 @@ impl GenesisApp {
             build,
         } = services;
         let (library_view, thumbnail_events) = LibraryView::start(library.clone());
-        let library_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search titles…"));
-        cx.subscribe(&library_search, |this, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.library_view.set_query(input.read(cx).value().as_ref());
-                cx.notify();
-            }
-        })
-        .detach();
+        let (renderer, render_events) = PdfRenderer::start();
+        Self::spawn_render_pump(handle.clone(), render_events);
+        Self::spawn_library_pump(handle.clone(), library_events);
+        Self::spawn_thumbnail_pump(handle.clone(), thumbnail_events);
+
         let bucket_config = BucketConfig::load(&prefs).unwrap_or_default();
         let font = FontConfig::load(&prefs).unwrap_or_default();
-        let font_families = available_font_families(cx, &font.family);
-        let update = cx.new(|_| UpdateController::new(build));
-        let (renderer, render_events) = PdfRenderer::start();
+        let font_families = available_font_families(&font.family);
+        let update = UpdateController::new(build);
 
-        Self::spawn_render_pump(render_events, window, cx);
-        Self::spawn_library_pump(library_events, window, cx);
-        Self::spawn_thumbnail_pump(thumbnail_events, window, cx);
-        Self::spawn_open_url_pump(open_urls, window, cx);
-
-        cx.observe_window_bounds(window, |this, window, cx| {
-            this.handle_resize(window, cx);
-        })
-        .detach();
-
-        let mut app = Self {
+        let app = Self {
             library,
             prefs,
-            update,
-            renderer,
             library_view,
-            library_search,
+            handle,
+            renderer,
+            library_search: TextEdit::default(),
             view: View::Library,
             reader: None,
             settings: None,
@@ -335,126 +311,130 @@ impl GenesisApp {
             font,
             font_families,
             sync_running: false,
-            focus_handle: cx.focus_handle(),
+            dialog: None,
+            app_icon: crate::assets::app_icon(),
+            window_width: 1120.0,
+            update,
+            initial_pdf,
             generation: 0,
+            dirty: false,
             status_sequence: 0,
         };
-        if let Some(path) = initial_pdf {
-            app.import_paths(vec![path], window, cx);
-        }
-        if app.bucket_config.auto_sync && app.bucket_config.validate().is_ok() {
-            app.start_sync(window, cx);
-        }
-        app.spawn_auto_sync(window, cx);
+        app.schedule_auto_sync();
         app
     }
 
-    /// Re-run the bucket sync every few minutes while auto sync is on.
-    fn spawn_auto_sync(&self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(5 * 60))
-                    .await;
-                let updated = this.update_in(cx, |app, window, cx| {
-                    if app.bucket_config.auto_sync
-                        && !app.sync_running
-                        && app.bucket_config.validate().is_ok()
-                    {
-                        app.start_sync(window, cx);
+    /// The interface scale: every design length multiplies by it.
+    pub(crate) fn text_scale(&self) -> f32 {
+        self.font.scale()
+    }
+
+    /// Increase or decrease the interface font size, previewing immediately.
+    pub(crate) fn change_font_size(&mut self, delta: f32, tx: &mut Tx) {
+        let font = self.font.with_size_offset(delta);
+        if font.size != self.font.size {
+            self.font = font;
+            tx.request_poll();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Background workers
+    // ------------------------------------------------------------------
+
+    /// Ask for a bucket sync every few minutes while auto sync is on.
+    fn schedule_auto_sync(&self) {
+        let handle = self.handle.clone();
+        let _ = rune::task::spawn_after(
+            "genesis-auto-sync",
+            Duration::from_secs(5 * 60),
+            move || {
+                handle.update(|app, tx| {
+                    if app.bucket_config.auto_sync && app.bucket_config.validate().is_ok() {
+                        if !app.sync_running {
+                            app.start_sync(tx);
+                        }
+                        app.schedule_auto_sync();
                     }
                 });
-                if updated.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+            },
+        );
     }
 
-    fn spawn_render_pump(mut events: PdfEvents, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| {
-            while let Some(outcome) = events.next().await {
-                let updated =
-                    this.update_in(cx, |app, window, cx| app.handle_render(outcome, window, cx));
-                if updated.is_err() {
-                    break;
-                }
+    fn spawn_render_pump(handle: AppHandle<Self>, mut events: PdfEvents) {
+        let _ = rune::task::spawn("genesis-render-events", move || {
+            while let Some(outcome) = events.recv() {
+                handle.update(move |app, tx| app.handle_render(outcome, tx));
             }
-        })
-        .detach();
+        });
     }
 
-    fn spawn_library_pump(mut events: LibraryEvents, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| {
-            while let Some(event) = events.next().await {
-                let updated =
-                    this.update_in(cx, |app, _window, cx| app.handle_library_event(event, cx));
-                if updated.is_err() {
-                    break;
-                }
+    fn spawn_library_pump(handle: AppHandle<Self>, mut events: LibraryEvents) {
+        let _ = rune::task::spawn("genesis-library-events", move || {
+            while let Some(event) = events.blocking_next() {
+                handle.update(move |app, tx| app.handle_library_event(event, tx));
             }
-        })
-        .detach();
+        });
     }
 
-    /// Files opened through the OS (e.g. Finder's "Open With") arrive as
-    /// `file://` URLs and are imported just like files opened in-app.
-    fn spawn_open_url_pump(
-        mut urls: UnboundedReceiver<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        cx.spawn_in(window, async move |this, cx| {
-            while let Some(url) = urls.recv().await {
-                let Some(path) = file_url_to_path(&url) else {
-                    continue;
-                };
-                let updated = this.update_in(cx, |app, window, cx| {
-                    app.import_paths(vec![path], window, cx);
-                });
-                if updated.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn spawn_thumbnail_pump(
-        mut events: ThumbnailEvents,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        cx.spawn_in(window, async move |this, cx| {
-            while let Some(thumbnail) = events.next().await {
-                let updated = this.update_in(cx, |app, _window, cx| {
+    fn spawn_thumbnail_pump(handle: AppHandle<Self>, mut events: ThumbnailEvents) {
+        let _ = rune::task::spawn("genesis-thumbnail-events", move || {
+            while let Some(thumbnail) = events.blocking_next() {
+                handle.update(move |app, tx| {
                     // A thumbnail can finish after its document was removed or
                     // after the library moved to another page.
                     if app.library_view.accept_cover(thumbnail) {
-                        cx.notify();
+                        app.dirty = true;
+                        tx.request_poll();
                     }
                 });
-                if updated.is_err() {
-                    break;
-                }
             }
-        })
-        .detach();
+        });
     }
+
+    // ------------------------------------------------------------------
+    // Status messages
+    // ------------------------------------------------------------------
+
+    pub(crate) fn set_status(&mut self, text: impl Into<String>, kind: StatusKind, tx: &mut Tx) {
+        self.status = Some(Status {
+            text: text.into(),
+            kind,
+        });
+        self.status_sequence += 1;
+        let sequence = self.status_sequence;
+        let timeout = if kind == StatusKind::Error { 12 } else { 6 };
+        let handle = self.handle.clone();
+        let _ = rune::task::spawn_after(
+            "genesis-status-timeout",
+            Duration::from_secs(timeout),
+            move || {
+                handle.update(move |app, tx| {
+                    if app.status_sequence == sequence {
+                        app.status = None;
+                        app.dirty = true;
+                        tx.request_poll();
+                    }
+                });
+            },
+        );
+        tx.request_poll();
+    }
+
+    // ------------------------------------------------------------------
+    // Library
+    // ------------------------------------------------------------------
 
     pub(crate) fn reload_library(&mut self) {
         self.library_view.reload();
     }
 
-    pub(crate) fn change_library_page(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.library_view.change_page(delta) {
-            cx.notify();
-        }
+    pub(crate) fn change_library_page(&mut self, delta: isize) {
+        self.library_view.change_page(delta);
     }
 
     /// Remove a document's database row, local PDF and cached cover.
-    pub(crate) fn remove_document_now(&mut self, document: &Document, cx: &mut Context<Self>) {
+    pub(crate) fn remove_document_now(&mut self, document: &Document, tx: &mut Tx) {
         match self.library.remove(&document.id) {
             Ok(summary) => {
                 self.reload_library();
@@ -462,7 +442,7 @@ impl GenesisApp {
                     self.set_status(
                         format!("Removed “{}” from the library.", summary.title),
                         StatusKind::Success,
-                        cx,
+                        tx,
                     );
                 } else {
                     self.set_status(
@@ -472,14 +452,14 @@ impl GenesisApp {
                             summary.warnings.join("; ")
                         ),
                         StatusKind::Error,
-                        cx,
+                        tx,
                     );
                 }
             }
             Err(error) => self.set_status(
                 format!("Could not remove “{}”: {error}", document.title),
                 StatusKind::Error,
-                cx,
+                tx,
             ),
         }
     }
@@ -487,70 +467,81 @@ impl GenesisApp {
     /// Rename a document locally and, when it is synced, in the bucket as well.
     /// The library commits the local rename and the bucket move together, so a
     /// failed request is retried by the next sync instead of being lost.
-    pub(crate) fn rename_document_now(
-        &mut self,
-        document: &Document,
-        input: &str,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn rename_document_now(&mut self, document: &Document, input: &str, tx: &mut Tx) {
         match self.library.rename(&document.id, input) {
             Ok(renamed) => {
                 self.reload_library();
                 self.set_status(
                     format!("Renamed to “{}”.", renamed.title),
                     StatusKind::Success,
-                    cx,
+                    tx,
                 );
             }
             Err(error) => self.set_status(
                 format!("Could not rename “{}”: {error}", document.title),
                 StatusKind::Error,
-                cx,
+                tx,
             ),
         }
     }
 
-    pub(crate) fn set_status(
-        &mut self,
-        text: impl Into<SharedString>,
-        kind: StatusKind,
-        cx: &mut Context<Self>,
-    ) {
-        let text: SharedString = text.into();
-        self.status = Some(Status {
-            text: text.clone(),
-            kind,
-        });
-        self.status_sequence += 1;
-        let sequence = self.status_sequence;
-        let timeout = if kind == StatusKind::Error { 12 } else { 6 };
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_secs(timeout))
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.status_sequence == sequence {
-                    app.status = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
+    fn handle_library_event(&mut self, event: LibraryEvent, tx: &mut Tx) {
+        self.dirty = true;
+        match event {
+            LibraryEvent::Status(message) => {
+                self.set_status(message, StatusKind::Info, tx);
+            }
+            LibraryEvent::Problem(message) => {
+                self.set_status(message, StatusKind::Error, tx);
+            }
+            LibraryEvent::Progress { done, total, label } => {
+                self.status_sequence += 1;
+                self.status = Some(Status {
+                    text: format!("{label} · {done}/{total}"),
+                    kind: StatusKind::Info,
+                });
+                tx.request_poll();
+            }
+            LibraryEvent::Changed => {
+                self.reload_library();
+                tx.request_poll();
+            }
+            LibraryEvent::Finished(summary) => {
+                self.sync_running = false;
+                self.reload_library();
+                let message = format!(
+                    "Sync finished · {} downloaded · {} uploaded · \
+                     {} up to date · {} failed",
+                    summary.downloaded, summary.uploaded, summary.skipped, summary.failed
+                );
+                self.set_status(
+                    message,
+                    if summary.failed > 0 {
+                        StatusKind::Error
+                    } else {
+                        StatusKind::Success
+                    },
+                    tx,
+                );
+            }
+            LibraryEvent::Failed(message) => {
+                self.sync_running = false;
+                self.set_status(message, StatusKind::Error, tx);
+            }
+        }
     }
 
-    pub(crate) fn open_document(
-        &mut self,
-        document: Document,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    // ------------------------------------------------------------------
+    // Opening documents
+    // ------------------------------------------------------------------
+
+    pub(crate) fn open_document(&mut self, document: Document, tx: &mut Tx) {
         let path = PathBuf::from(&document.local_path);
         if !path.exists() {
             self.set_status(
                 format!("File is missing: {}", document.local_path),
                 StatusKind::Error,
-                cx,
+                tx,
             );
             return;
         }
@@ -563,8 +554,7 @@ impl GenesisApp {
         };
         let _ = self.library.touch_opened(&document.id);
         let bookmarks = self.library.bookmarks(&document.id).unwrap_or_default();
-        self.generation += 1;
-        let generation = self.generation;
+        let generation = self.next_generation();
         self.renderer.open(&document.id, path, generation);
         self.reader = Some(ReaderState {
             document,
@@ -587,34 +577,51 @@ impl GenesisApp {
             toc: Vec::new(),
             collapsed_toc: HashSet::new(),
             active_toc: None,
-            scroll_handle: ScrollHandle::new(),
-            last_scroll_turn: None,
-            last_scroll_event: None,
-            scroll_to_bottom_pending: false,
-            last_turn_direction: 0,
             text: Arc::new(Vec::new()),
-            selection: None,
-            selecting: false,
+            layer: None,
             sidebar_tab: SidebarTab::Contents,
             show_sidebar: false,
             sidebar_width: SIDEBAR_WIDTH,
             find: None,
+            scroll: Rc::new(RefCell::new(ScrollSignal::default())),
+            last_visible_range: None,
+            viewport: [0.0, 0.0],
+            scroll_to_bottom_pending: false,
         });
         self.view = View::Reader;
         self.persist_progress();
-        self.reader_focus(window, cx);
-        cx.notify();
+        self.request_page_render(tx);
     }
 
-    fn reader_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_handle.focus(window, cx);
+    /// Bump and return the document generation, so stale worker results for a
+    /// previous document are dropped.
+    fn next_generation(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
     }
 
-    pub(crate) fn request_page_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_document_by_id(&mut self, document_id: &str, tx: &mut Tx) {
+        let Some(entry) = self
+            .library_view
+            .rows()
+            .iter()
+            .find(|entry| entry.document.id == document_id)
+        else {
+            return;
+        };
+        let document = entry.document.clone();
+        self.open_document(document, tx);
+    }
+
+    // ------------------------------------------------------------------
+    // Page rendering
+    // ------------------------------------------------------------------
+
+    pub(crate) fn request_page_render(&mut self, tx: &mut Tx) {
+        let viewport_width = self.window_width;
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
-        let viewport_width = f32::from(window.bounds().size.width);
         let sidebar_width = if reader.show_sidebar {
             reader.sidebar_width
         } else {
@@ -622,7 +629,7 @@ impl GenesisApp {
         };
         let available = (viewport_width - READER_PADDING - sidebar_width).max(320.0);
         let logical_width = available * reader.zoom;
-        let scale = window.scale_factor();
+        let scale = tx.scale().max(0.5);
         let render_width = (logical_width * scale)
             .round()
             .clamp(64.0, MAX_RENDER_WIDTH as f32) as u32;
@@ -640,77 +647,73 @@ impl GenesisApp {
             reader.loading = true;
             reader.error = None;
         }
-        self.request_visible_tiles(window);
-        cx.notify();
+        self.request_visible_tiles(tx);
+        tx.request_poll();
     }
 
     /// Retry the tiles that failed for the current page.
-    pub(crate) fn retry_page_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn retry_page_render(&mut self, tx: &mut Tx) {
         if let Some(reader) = self.reader.as_mut() {
             reader.requested_tiles.clear();
             reader.error = None;
         }
-        self.request_page_render(window, cx);
+        self.request_page_render(tx);
     }
 
     /// Ask the renderer for the tiles currently on screen (plus one tile of
     /// margin), skipping ones that are already rendered or in flight.
-    fn request_visible_tiles(&mut self, window: &mut Window) {
-        let (doc_id, generation, page, width, first, last, requests) = {
-            let Some(reader) = self.reader.as_mut() else {
-                return;
-            };
-            let width = reader.requested_width;
-            if width == 0 || reader.layout.tile_count() == 0 {
-                return;
-            }
-            let bounds = reader.scroll_handle.bounds();
-            let viewport_height = if f32::from(bounds.size.height) > 1.0 {
-                f32::from(bounds.size.height)
-            } else {
-                f32::from(window.bounds().size.height) * 0.8
-            };
-            let (first, last) = visible_tile_range(reader, viewport_height);
-            // In-flight requests outside the viewport may be skipped by the
-            // worker without a result, so forget them here.
-            reader
-                .requested_tiles
-                .retain(|index| *index >= first && *index <= last);
-            // Drop bitmaps that scrolled far away. The renderer keeps a byte
-            // budget of its own, so scrolling back stays cheap without the UI
-            // holding every tile of a very tall page forever.
-            for (index, slot) in reader.tiles.iter_mut().enumerate() {
-                if (index as u32) < first || (index as u32) > last {
-                    *slot = None;
-                }
-            }
-            let mut requests = Vec::new();
-            for index in first..=last {
-                if reader
-                    .tiles
-                    .get(index as usize)
-                    .is_some_and(|tile| tile.is_some())
-                    || reader.requested_tiles.contains(&index)
-                {
-                    continue;
-                }
-                requests.push(index);
-            }
-            if !requests.is_empty() {
-                reader.requested_tiles.extend(requests.iter().copied());
-                reader.loading = true;
-                reader.error = None;
-            }
-            (
-                reader.document.id.clone(),
-                reader.generation,
-                reader.page,
-                width,
-                first,
-                last,
-                requests,
-            )
+    pub(crate) fn request_visible_tiles(&mut self, _tx: &mut Tx) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
         };
+        let width = reader.requested_width;
+        if width == 0 || reader.layout.tile_count() == 0 {
+            return;
+        }
+        let offset = (-reader.scroll.borrow().offset).max(0.0);
+        let viewport_height = if reader.viewport[1] > 1.0 {
+            reader.viewport[1]
+        } else {
+            reader.display_height.min(800.0)
+        };
+        let (first, last) = tile_range_for(
+            &reader.layout,
+            reader.display_height,
+            offset,
+            viewport_height,
+        );
+        // In-flight requests outside the viewport may be skipped by the
+        // worker without a result, so forget them here.
+        reader
+            .requested_tiles
+            .retain(|index| *index >= first && *index <= last);
+        // Drop bitmaps that scrolled far away. The renderer keeps a byte
+        // budget of its own, so scrolling back stays cheap without the UI
+        // holding every tile of a very tall page forever.
+        for (index, slot) in reader.tiles.iter_mut().enumerate() {
+            if (index as u32) < first || (index as u32) > last {
+                *slot = None;
+            }
+        }
+        let mut requests = Vec::new();
+        for index in first..=last {
+            if reader
+                .tiles
+                .get(index as usize)
+                .is_some_and(|tile| tile.is_some())
+                || reader.requested_tiles.contains(&index)
+            {
+                continue;
+            }
+            requests.push(index);
+        }
+        if !requests.is_empty() {
+            reader.requested_tiles.extend(requests.iter().copied());
+            reader.loading = true;
+            reader.error = None;
+        }
+        let (doc_id, generation, page) =
+            (reader.document.id.clone(), reader.generation, reader.page);
         self.renderer.viewport(&doc_id, page, width, first, last);
         for index in requests {
             self.renderer
@@ -718,12 +721,8 @@ impl GenesisApp {
         }
     }
 
-    fn handle_render(
-        &mut self,
-        outcome: RenderOutcome,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_render(&mut self, outcome: RenderOutcome, tx: &mut Tx) {
+        self.dirty = true;
         match outcome {
             RenderOutcome::Loaded {
                 doc_id,
@@ -756,7 +755,7 @@ impl GenesisApp {
                         }
                         reader.requested_width = 0;
                     }
-                    self.request_page_render(window, cx);
+                    self.request_page_render(tx);
                 }
             }
             RenderOutcome::Rendered {
@@ -778,17 +777,25 @@ impl GenesisApp {
                     && let Some(reader) = self.reader.as_mut()
                     && let Some(slot) = reader.tiles.get_mut(tile.index as usize)
                 {
-                    *slot = Some(tile.image);
-                    reader.text = text;
+                    *slot = Some(Pixels::from_rgba(
+                        tile.image.width,
+                        tile.image.height,
+                        tile.image.rgba.to_vec(),
+                    ));
+                    if !text.is_empty() {
+                        reader.text = text;
+                        reader.layer = Some(PageTextLayer::new(&reader.text));
+                    }
                     reader.requested_tiles.remove(&tile.index);
                     reader.loading = false;
                     if reader.scroll_to_bottom_pending && tile.index == 0 {
                         reader.scroll_to_bottom_pending = false;
-                        reader.scroll_handle.scroll_to_bottom();
+                        tx.scroll_to_bottom("reader-scroll");
                     }
                     tracing::debug!(page, width, elapsed_ms, "rendered PDF tile");
                 }
-                self.request_visible_tiles(window);
+                self.request_visible_tiles(tx);
+                tx.request_poll();
             }
             RenderOutcome::Searched {
                 doc_id,
@@ -801,7 +808,7 @@ impl GenesisApp {
                 if let Some(page) = self
                     .apply_search_result(doc_id, generation, search_id, query, matches, next_page)
                 {
-                    self.jump_to_page(page, window, cx);
+                    self.jump_to_page(page, tx);
                 }
             }
             RenderOutcome::Failed {
@@ -821,80 +828,63 @@ impl GenesisApp {
                     // The failed tile stays marked as requested, so it is not
                     // retried in a loop; "Try again" clears it.
                 }
-            }
-        }
-        cx.notify();
-    }
-
-    fn handle_library_event(&mut self, event: LibraryEvent, cx: &mut Context<Self>) {
-        match event {
-            LibraryEvent::Status(message) => {
-                self.set_status(message, StatusKind::Info, cx);
-            }
-            LibraryEvent::Problem(message) => {
-                self.set_status(message, StatusKind::Error, cx);
-            }
-            LibraryEvent::Progress { done, total, label } => {
-                self.status_sequence += 1;
-                self.status = Some(Status {
-                    text: format!("{label} · {done}/{total}").into(),
-                    kind: StatusKind::Info,
-                });
-                cx.notify();
-            }
-            LibraryEvent::Changed => {
-                self.reload_library();
-                cx.notify();
-            }
-            LibraryEvent::Finished(summary) => {
-                self.sync_running = false;
-                self.reload_library();
-                let message = format!(
-                    "Sync finished · {} downloaded · {} uploaded · \
-                     {} up to date · {} failed",
-                    summary.downloaded, summary.uploaded, summary.skipped, summary.failed
-                );
-                self.set_status(
-                    message,
-                    if summary.failed > 0 {
-                        StatusKind::Error
-                    } else {
-                        StatusKind::Success
-                    },
-                    cx,
-                );
-            }
-            LibraryEvent::Failed(message) => {
-                self.sync_running = false;
-                self.set_status(message, StatusKind::Error, cx);
+                tx.request_poll();
             }
         }
     }
 
-    fn handle_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view != View::Reader {
+    /// The viewport's size changed; re-render when it moved enough to matter.
+    pub(crate) fn reader_viewport(&mut self, width: f32, height: f32, tx: &mut Tx) {
+        let (changed, requested_width) = {
+            let Some(reader) = self.reader.as_mut() else {
+                return;
+            };
+            let changed = (reader.viewport[1] - height).abs() > 1.0;
+            reader.viewport = [width, height];
+            let wanted = ((width.max(1.0)) * tx.scale().max(0.5) * reader.zoom).round() as u32;
+            let needs_width = (wanted as i64 - reader.requested_width as i64).abs() > 32;
+            if needs_width {
+                reader.requested_width = 0;
+            }
+            (changed, needs_width)
+        };
+        if changed {
+            self.request_visible_tiles(tx);
+        }
+        if requested_width {
+            self.request_page_render(tx);
+        }
+    }
+
+    /// The window size changed; re-render if the reading width moved.
+    pub(crate) fn set_window_width(&mut self, width: f32, tx: &mut Tx) {
+        if (self.window_width - width).abs() < 0.5 {
             return;
         }
-        let Some(reader) = self.reader.as_ref() else {
-            return;
-        };
-        let viewport_width = f32::from(window.bounds().size.width);
-        let sidebar_width = if reader.show_sidebar {
-            reader.sidebar_width
-        } else {
-            0.0
-        };
-        let available = (viewport_width - READER_PADDING - sidebar_width).max(320.0);
-        let logical_width = available * reader.zoom;
-        let wanted = (logical_width * window.scale_factor()).round() as u32;
-        if (wanted as i64 - reader.requested_width as i64).abs() > 32 {
-            self.request_page_render(window, cx);
+        self.window_width = width;
+        if self.view == View::Reader {
+            let Some(reader) = self.reader.as_ref() else {
+                return;
+            };
+            let sidebar_width = if reader.show_sidebar {
+                reader.sidebar_width
+            } else {
+                0.0
+            };
+            let available = (width - READER_PADDING - sidebar_width).max(320.0);
+            let logical_width = available * reader.zoom;
+            let wanted = (logical_width * tx.scale().max(0.5)).round() as u32;
+            if (wanted as i64 - reader.requested_width as i64).abs() > 32 {
+                self.request_page_render(tx);
+            }
         }
     }
 
-    /// Render the neighbouring pages while the reader is idle, so turning a
-    /// page usually costs only a channel round-trip.
-    pub(crate) fn change_page(&mut self, delta: i64, window: &mut Window, cx: &mut Context<Self>) {
+    // ------------------------------------------------------------------
+    // Paging and zoom
+    // ------------------------------------------------------------------
+
+    pub(crate) fn change_page(&mut self, delta: i64, tx: &mut Tx) {
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
@@ -909,18 +899,21 @@ impl GenesisApp {
                 .copied()
                 .unwrap_or(reader.page_aspect);
             reader.text = Arc::new(Vec::new());
-            reader.selection = None;
+            reader.layer = None;
             reader.requested_width = 0;
             reader.loading = true;
-            reader.scroll_handle = ScrollHandle::new();
+            reader.tiles.clear();
+            reader.requested_tiles.clear();
             reader.scroll_to_bottom_pending = delta < 0;
+            *reader.scroll.borrow_mut() = ScrollSignal::default();
+            reader.last_visible_range = None;
+            tx.scroll_to_y("reader-scroll", 0.0);
         }
         self.persist_progress();
-        self.request_page_render(window, cx);
-        cx.notify();
+        self.request_page_render(tx);
     }
 
-    pub(crate) fn jump_to_page(&mut self, page: u32, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn jump_to_page(&mut self, page: u32, tx: &mut Tx) {
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
@@ -935,34 +928,30 @@ impl GenesisApp {
                 .copied()
                 .unwrap_or(reader.page_aspect);
             reader.text = Arc::new(Vec::new());
-            reader.selection = None;
+            reader.layer = None;
             reader.requested_width = 0;
             reader.loading = true;
-            reader.scroll_handle = ScrollHandle::new();
+            reader.tiles.clear();
+            reader.requested_tiles.clear();
             reader.scroll_to_bottom_pending = false;
+            *reader.scroll.borrow_mut() = ScrollSignal::default();
+            reader.last_visible_range = None;
+            tx.scroll_to_y("reader-scroll", 0.0);
         }
         self.persist_progress();
-        self.request_page_render(window, cx);
-        cx.notify();
+        self.request_page_render(tx);
     }
 
     /// Jump to the page of a contents entry and keep that entry highlighted,
     /// even when other entries start on the same page.
-    pub(crate) fn jump_to_toc_entry(
-        &mut self,
-        index: usize,
-        page: u32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.jump_to_page(page, window, cx);
+    pub(crate) fn jump_to_toc_entry(&mut self, index: usize, page: u32, tx: &mut Tx) {
+        self.jump_to_page(page, tx);
         if let Some(reader) = self.reader.as_mut() {
             reader.active_toc = Some(index);
         }
-        cx.notify();
     }
 
-    pub(crate) fn change_zoom(&mut self, factor: f32, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn change_zoom(&mut self, factor: f32, tx: &mut Tx) {
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
@@ -974,13 +963,12 @@ impl GenesisApp {
         reader.requested_width = 0;
         reader.loading = true;
         self.persist_progress();
-        self.request_page_render(window, cx);
-        cx.notify();
+        self.request_page_render(tx);
     }
 
     /// Fit the page to the available width. `zoom` is a multiplier of that
     /// width, so one is exactly fit-to-width.
-    pub(crate) fn reset_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn reset_zoom(&mut self, tx: &mut Tx) {
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
@@ -988,8 +976,7 @@ impl GenesisApp {
         reader.requested_width = 0;
         reader.loading = true;
         self.persist_progress();
-        self.request_page_render(window, cx);
-        cx.notify();
+        self.request_page_render(tx);
     }
 
     pub(crate) fn persist_progress(&mut self) {
@@ -1000,14 +987,10 @@ impl GenesisApp {
         }
     }
 
-    pub(crate) fn back_to_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn back_to_library(&mut self, tx: &mut Tx) {
         // Leaving Settings without saving drops any font preview.
         if self.settings.is_some() {
-            let saved = FontConfig::load(&self.prefs).unwrap_or_default();
-            if saved != self.font {
-                self.font = saved;
-                self.apply_font(cx);
-            }
+            self.font = FontConfig::load(&self.prefs).unwrap_or_default();
         }
         let from_reader = self.view == View::Reader;
         self.persist_progress();
@@ -1016,611 +999,20 @@ impl GenesisApp {
         // Drop any queued page rasterization for the document being closed.
         self.renderer.viewport("", 0, 0, 1, 0);
         self.settings = None;
+        self.dialog = None;
         if from_reader {
             self.library_view.reload_at_first_page();
         } else {
             self.reload_library();
         }
-        self.reader_focus(window, cx);
-        cx.notify();
+        tx.request_poll();
     }
 
-    /// Push the current interface font into the GPUI Kit theme. The root view
-    /// and the window's rem size are set from `self.font` while rendering.
-    pub(crate) fn apply_font(&mut self, cx: &mut Context<Self>) {
-        theme::set_font(self.font.family.clone(), self.font.size, cx);
-        cx.notify();
-    }
+    // ------------------------------------------------------------------
+    // Sidebar
+    // ------------------------------------------------------------------
 
-    /// Increase or decrease the interface font size, previewing immediately.
-    pub(crate) fn change_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
-        let font = self.font.with_size_offset(delta);
-        if font.size != self.font.size {
-            self.font = font;
-            self.apply_font(cx);
-        }
-    }
-
-    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.bucket_config = BucketConfig::load(&self.prefs).unwrap_or_default();
-        self.font = FontConfig::load(&self.prefs).unwrap_or_default();
-        self.apply_font(cx);
-        let config = self.bucket_config.clone();
-
-        let families = self.font_families.clone();
-        let selected = families
-            .iter()
-            .position(|family| *family == self.font.family);
-        let font_family = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(families),
-                selected.map(|index| IndexPath::default().row(index)),
-                window,
-                cx,
-            )
-            .searchable(true)
-        });
-        let _font_family_subscription = cx.subscribe(
-            &font_family,
-            |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
-                if let SelectEvent::Confirm(Some(family)) = event {
-                    this.font.family = family.clone();
-                    this.apply_font(cx);
-                }
-            },
-        );
-
-        self.settings = Some(SettingsState {
-            namespace: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("your-name or org")
-                    .default_value(config.namespace)
-            }),
-            bucket: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("my-bucket")
-                    .default_value(config.bucket)
-            }),
-            prefix: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("pdfs")
-                    .default_value(config.prefix)
-            }),
-            access_key: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("HFAK…")
-                    .default_value(config.access_key)
-            }),
-            secret_key: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("S3 secret key")
-                    .default_value(config.secret_key)
-                    .masked(true)
-            }),
-            auto_sync: config.auto_sync,
-            font_family,
-            _font_family_subscription,
-        });
-        self.view = View::Settings;
-        cx.notify();
-    }
-
-    pub(crate) fn collect_bucket_config(&self, cx: &App) -> BucketConfig {
-        match self.settings.as_ref() {
-            Some(settings) => BucketConfig {
-                namespace: settings.namespace.read(cx).value().trim().to_string(),
-                bucket: settings.bucket.read(cx).value().trim().to_string(),
-                prefix: settings.prefix.read(cx).value().trim().to_string(),
-                access_key: settings.access_key.read(cx).value().trim().to_string(),
-                secret_key: settings.secret_key.read(cx).value().trim().to_string(),
-                auto_sync: settings.auto_sync,
-            },
-            None => self.bucket_config.clone(),
-        }
-    }
-
-    pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
-        let config = self.collect_bucket_config(cx);
-        let result = config
-            .save(&self.prefs)
-            .and_then(|()| self.font.save(&self.prefs));
-        match result {
-            Ok(()) => {
-                self.bucket_config = BucketConfig::from_preferences(&self.prefs).unwrap_or(config);
-                self.font = FontConfig::load(&self.prefs).unwrap_or_default();
-                self.library.configure(self.bucket_config.clone());
-                self.set_status("Settings saved.", StatusKind::Success, cx);
-                self.view = View::Library;
-                self.settings = None;
-            }
-            Err(error) => {
-                self.set_status(
-                    format!("Could not save settings: {error}"),
-                    StatusKind::Error,
-                    cx,
-                );
-            }
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn start_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sync_running {
-            return;
-        }
-        let config = self.collect_bucket_config(cx);
-        if let Err(message) = config.validate() {
-            self.set_status(message, StatusKind::Error, cx);
-            if self.settings.is_none() {
-                self.open_settings(window, cx);
-            } else {
-                self.view = View::Settings;
-                cx.notify();
-            }
-            return;
-        }
-        self.bucket_config = config.clone();
-        let _ = config.save(&self.prefs);
-        self.library.configure(config);
-        self.sync_running = true;
-        self.set_status("Contacting the bucket…", StatusKind::Info, cx);
-        self.library.sync();
-    }
-
-    pub(crate) fn test_connection(&mut self, cx: &mut Context<Self>) {
-        let config = self.collect_bucket_config(cx);
-        if let Err(message) = config.validate() {
-            self.set_status(message, StatusKind::Error, cx);
-            return;
-        }
-        self.library.configure(config);
-        self.set_status("Testing the bucket connection…", StatusKind::Info, cx);
-        self.library.test_connection();
-    }
-
-    pub(crate) fn pick_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The native file dialog runs its own event loop. Calling it directly
-        // from a click handler would re-enter the app while GPUI still holds a
-        // mutable borrow, so open it from a task instead.
-        cx.spawn_in(window, async move |this, cx| {
-            let picked = rfd::AsyncFileDialog::new()
-                .add_filter("PDF", &["pdf"])
-                .pick_files()
-                .await;
-            let Some(files) = picked else {
-                return;
-            };
-            let paths: Vec<PathBuf> = files
-                .into_iter()
-                .map(|file| file.path().to_path_buf())
-                .collect();
-            let _ = this.update_in(cx, |app, window, cx| app.import_paths(paths, window, cx));
-        })
-        .detach();
-    }
-
-    pub(crate) fn handle_file_drop(
-        &mut self,
-        paths: &ExternalPaths,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.import_paths(paths.paths().to_vec(), window, cx);
-    }
-
-    pub(crate) fn import_paths(
-        &mut self,
-        paths: Vec<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let pdfs: Vec<PathBuf> = paths
-            .into_iter()
-            .filter(|path| {
-                path.extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
-            })
-            .collect();
-        if pdfs.is_empty() {
-            self.set_status("Drop a PDF file to add it.", StatusKind::Info, cx);
-            return;
-        }
-        for path in pdfs {
-            let library = self.library.clone();
-            let display_name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| path.display().to_string());
-            cx.spawn_in(window, async move |this, cx| {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { library.import_file(&path) })
-                    .await;
-                let _ = this.update_in(cx, |app, window, cx| match result {
-                    Ok(document) => {
-                        app.reload_library();
-                        app.open_document(document, window, cx);
-                    }
-                    Err(error) => {
-                        app.set_status(
-                            format!("Could not import {display_name}: {error:#}"),
-                            StatusKind::Error,
-                            cx,
-                        );
-                    }
-                });
-            })
-            .detach();
-        }
-    }
-
-    pub(crate) fn begin_selection(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(reader) = self.reader.as_mut() {
-            reader.selection = Some(Selection {
-                anchor: index,
-                head: index,
-            });
-            reader.selecting = true;
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn extend_selection(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(reader) = self.reader.as_mut()
-            && reader.selecting
-            && let Some(selection) = reader.selection.as_mut()
-            && selection.head != index
-        {
-            selection.head = index;
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn end_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some(reader) = self.reader.as_mut()
-            && reader.selecting
-        {
-            reader.selecting = false;
-            cx.notify();
-        }
-    }
-
-    fn handle_copy_selection(
-        &mut self,
-        _: &CopySelection,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.copy_selection(cx);
-    }
-
-    pub(crate) fn on_copy_popup_click(
-        &mut self,
-        _: &ClickEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.copy_selection(cx);
-        // The popup exists for this selection, so dismiss both together.
-        if let Some(reader) = self.reader.as_mut() {
-            reader.selection = None;
-            reader.selecting = false;
-        }
-        cx.notify();
-    }
-
-    fn handle_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_find(window, cx);
-    }
-
-    /// Show the find bar and focus its input.
-    pub(crate) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(reader) = self.reader.as_mut() else {
-            return;
-        };
-        if reader.find.is_none() {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in document…"));
-            cx.subscribe_in(
-                &input,
-                window,
-                |this, _input, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => this.on_find_query_changed(cx),
-                    InputEvent::PressEnter { shift, .. } => {
-                        this.step_match(if *shift { -1 } else { 1 }, window, cx);
-                    }
-                    _ => {}
-                },
-            )
-            .detach();
-            reader.find = Some(FindState {
-                input: input.clone(),
-                query: String::new(),
-                matches: Vec::new(),
-                current: None,
-                search_id: 0,
-                searching: false,
-            });
-        }
-        if let Some(find) = reader.find.as_ref() {
-            find.input.focus_handle(cx).focus(window, cx);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn close_find(&mut self, cx: &mut Context<Self>) {
-        if let Some(reader) = self.reader.as_mut() {
-            reader.find = None;
-        }
-        cx.notify();
-    }
-
-    fn on_find_query_changed(&mut self, cx: &mut Context<Self>) {
-        let request = {
-            let Some(reader) = self.reader.as_mut() else {
-                return;
-            };
-            let Some(find) = reader.find.as_mut() else {
-                return;
-            };
-            let query = find.input.read(cx).value().trim().to_string();
-            if query == find.query {
-                return;
-            }
-            find.query = query;
-            find.matches.clear();
-            find.current = None;
-            find.search_id += 1;
-            find.searching = !find.query.is_empty();
-            if find.searching {
-                Some((
-                    reader.document.id.clone(),
-                    reader.generation,
-                    find.search_id,
-                    find.query.clone(),
-                ))
-            } else {
-                None
-            }
-        };
-        if let Some((doc_id, generation, search_id, query)) = request {
-            self.renderer
-                .search(&doc_id, generation, search_id, query, 0);
-        }
-        cx.notify();
-    }
-
-    /// Move to the next (or previous) match, wrapping around.
-    pub(crate) fn step_match(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let target = {
-            let Some(reader) = self.reader.as_mut() else {
-                return;
-            };
-            let Some(find) = reader.find.as_mut() else {
-                return;
-            };
-            if find.matches.is_empty() {
-                return;
-            }
-            let count = find.matches.len() as isize;
-            let current = find.current.unwrap_or(0) as isize;
-            let next = (current + delta).rem_euclid(count) as usize;
-            find.current = Some(next);
-            find.matches[next].page
-        };
-        self.jump_to_page(target, window, cx);
-    }
-
-    /// Apply one chunk of search results. Returns a page to jump to and, while
-    /// more pages remain, the continuation request.
-    fn apply_search_result(
-        &mut self,
-        doc_id: String,
-        generation: u64,
-        search_id: u64,
-        query: String,
-        matches: Vec<SearchMatch>,
-        next_page: Option<u32>,
-    ) -> Option<u32> {
-        let (request, jump) = {
-            let reader = self.reader.as_mut()?;
-            if reader.document.id != doc_id || reader.generation != generation {
-                return None;
-            }
-            let find = reader.find.as_mut()?;
-            if find.search_id != search_id || find.query != query {
-                return None;
-            }
-            let first_result = find.matches.is_empty();
-            find.matches.extend(matches);
-            find.searching = next_page.is_some();
-            let jump = first_result
-                .then(|| find.matches.first().map(|m| m.page))
-                .flatten();
-            if jump.is_some() {
-                find.current = Some(0);
-            }
-            let request = next_page.map(|from| {
-                (
-                    reader.document.id.clone(),
-                    reader.generation,
-                    find.search_id,
-                    find.query.clone(),
-                    from,
-                )
-            });
-            (request, jump)
-        };
-        if let Some((doc_id, generation, search_id, query, from)) = request {
-            self.renderer
-                .search(&doc_id, generation, search_id, query, from);
-        }
-        jump
-    }
-
-    pub(crate) fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        let copied = {
-            let Some(reader) = self.reader.as_ref() else {
-                return;
-            };
-            let Some(selection) = reader.selection else {
-                return;
-            };
-            let (start, end) = selection.range();
-            TextFlow::new(&reader.text).text(start, end)
-        };
-        if copied.is_empty() {
-            return;
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-        self.set_status(
-            format!("Copied {} characters", copied.chars().count()),
-            StatusKind::Success,
-            cx,
-        );
-    }
-
-    /// Turn pages when a scroll gesture reaches the edge of the current page.
-    pub(crate) fn handle_scroll(
-        &mut self,
-        event: &ScrollEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let turn = {
-            let Some(reader) = self.reader.as_mut() else {
-                return;
-            };
-            let now = Instant::now();
-            let previous_event = reader.last_scroll_event.replace(now);
-            // A turn is followed by the edge of the new page. Wait until that
-            // page has actually been scrolled away from the edge (or the
-            // gesture paused), so one flick cannot flip several pages, while
-            // a long gesture can still turn again after reading a page.
-            let paused = previous_event
-                .is_none_or(|event| now.duration_since(event) >= Duration::from_millis(220));
-            let delta_y = match event.delta {
-                ScrollDelta::Pixels(point) => f32::from(point.y),
-                ScrollDelta::Lines(point) => point.y * 40.0,
-            };
-            if delta_y == 0.0 {
-                return;
-            }
-            let offset = reader.scroll_handle.offset().y;
-            let max = reader.scroll_handle.max_offset().y;
-            // Judge the edge the scroll is heading for, so the page turns on
-            // the event that reaches it rather than one event later.
-            let projected = (offset + px(delta_y)).clamp(-max, px(0.));
-            let at_top = projected >= px(-1.);
-            let at_bottom = projected <= -max + px(1.);
-            let wants = if delta_y < 0.0 && at_bottom {
-                Some(1)
-            } else if delta_y > 0.0 && at_top {
-                Some(-1)
-            } else {
-                None
-            };
-            let continuing = wants == Some(reader.last_turn_direction);
-            let left_edge = !continuing
-                || paused
-                || match wants {
-                    // Only a page with real room to scroll can re-arm by being
-                    // traversed; a short page needs the gesture to pause.
-                    Some(1) => max > px(96.) && offset < px(-48.),
-                    Some(-1) => max > px(96.) && offset > -max + px(48.),
-                    _ => true,
-                };
-            let cooling_down = continuing
-                && reader
-                    .last_scroll_turn
-                    .is_some_and(|last| now.duration_since(last) < Duration::from_millis(150));
-            let turn = if left_edge && !cooling_down {
-                wants
-            } else {
-                None
-            };
-            if let Some(direction) = turn {
-                reader.last_scroll_turn = Some(now);
-                reader.last_turn_direction = direction;
-            }
-            tracing::trace!(
-                delta_y,
-                offset = f32::from(offset),
-                max = f32::from(max),
-                at_top,
-                at_bottom,
-                ?turn,
-                "scroll"
-            );
-            turn
-        };
-        if let Some(delta) = turn {
-            self.change_page(delta, window, cx);
-        }
-        self.request_visible_tiles(window);
-    }
-
-    fn handle_next_page(&mut self, _: &NextPage, window: &mut Window, cx: &mut Context<Self>) {
-        self.change_page(1, window, cx);
-    }
-
-    fn handle_prev_page(&mut self, _: &PrevPage, window: &mut Window, cx: &mut Context<Self>) {
-        self.change_page(-1, window, cx);
-    }
-
-    fn handle_first_page(&mut self, _: &FirstPage, window: &mut Window, cx: &mut Context<Self>) {
-        self.jump_to_page(0, window, cx);
-    }
-
-    fn handle_last_page(&mut self, _: &LastPage, window: &mut Window, cx: &mut Context<Self>) {
-        self.jump_to_page(u32::MAX, window, cx);
-    }
-
-    fn handle_zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
-        self.change_zoom(1.18, window, cx);
-    }
-
-    fn handle_zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
-        self.change_zoom(0.85, window, cx);
-    }
-
-    fn handle_zoom_reset(&mut self, _: &ZoomReset, window: &mut Window, cx: &mut Context<Self>) {
-        self.reset_zoom(window, cx);
-    }
-
-    fn handle_toggle_bookmark(
-        &mut self,
-        _: &ToggleBookmark,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_bookmark(cx);
-    }
-
-    fn handle_toggle_bookmarks_panel(
-        &mut self,
-        _: &ToggleBookmarksPanel,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_sidebar(SidebarTab::Bookmarks, window, cx);
-    }
-
-    fn handle_toggle_contents_panel(
-        &mut self,
-        _: &ToggleContentsPanel,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_sidebar(SidebarTab::Contents, window, cx);
-    }
-
-    pub(crate) fn toggle_sidebar(
-        &mut self,
-        tab: SidebarTab,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn toggle_sidebar(&mut self, tab: SidebarTab, tx: &mut Tx) {
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
@@ -1631,46 +1023,54 @@ impl GenesisApp {
             reader.sidebar_tab = tab;
         }
         reader.requested_width = 0;
-        self.request_page_render(window, cx);
-        cx.notify();
+        self.request_page_render(tx);
     }
 
-    /// Resize the sidebar as its edge is dragged to window x-coordinate `x`.
-    pub(crate) fn resize_sidebar(&mut self, x: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let viewport = f32::from(window.bounds().size.width);
-        let width = clamp_sidebar_width(x, viewport);
-        {
+    /// Resize the sidebar as its edge is dragged to `width` points.
+    pub(crate) fn set_sidebar_width(&mut self, width: f32, tx: &mut Tx) {
+        let viewport = self.window_width;
+        let changed = {
             let Some(reader) = self.reader.as_mut() else {
                 return;
             };
+            let width = clamp_sidebar_width(width, viewport);
             if (reader.sidebar_width - width).abs() < 0.5 {
                 return;
             }
             reader.sidebar_width = width;
+            true
+        };
+        if changed {
+            // Only re-render the page once the width has moved enough to
+            // matter; the sidebar itself follows the pointer every frame.
+            self.request_page_render(tx);
         }
-        // Only re-render the page once the width has moved enough to matter;
-        // the sidebar itself follows the pointer on every frame.
-        self.handle_resize(window, cx);
-        cx.notify();
     }
 
-    pub(crate) fn switch_sidebar_tab(
-        &mut self,
-        tab: SidebarTab,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn switch_sidebar_tab(&mut self, tab: SidebarTab) {
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
         if reader.sidebar_tab != tab {
             reader.sidebar_tab = tab;
             reader.show_sidebar = true;
-            cx.notify();
         }
     }
 
-    pub(crate) fn toggle_bookmark(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_toc_entry(&mut self, index: usize) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        if !reader.collapsed_toc.remove(&index) {
+            reader.collapsed_toc.insert(index);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Bookmarks
+    // ------------------------------------------------------------------
+
+    pub(crate) fn toggle_bookmark(&mut self, tx: &mut Tx) {
         let Some(reader) = self.reader.as_ref() else {
             return;
         };
@@ -1680,23 +1080,23 @@ impl GenesisApp {
             Ok(true) => self.set_status(
                 format!("Bookmarked page {}", page + 1),
                 StatusKind::Success,
-                cx,
+                tx,
             ),
             Ok(false) => self.set_status(
                 format!("Removed bookmark on page {}", page + 1),
                 StatusKind::Info,
-                cx,
+                tx,
             ),
             Err(error) => self.set_status(
                 format!("Could not update bookmark: {error}"),
                 StatusKind::Error,
-                cx,
+                tx,
             ),
         }
         self.reload_bookmarks();
     }
 
-    pub(crate) fn remove_bookmark(&mut self, page: u32, cx: &mut Context<Self>) {
+    pub(crate) fn remove_bookmark(&mut self, page: u32, tx: &mut Tx) {
         let Some(reader) = self.reader.as_ref() else {
             return;
         };
@@ -1705,7 +1105,7 @@ impl GenesisApp {
             self.set_status(
                 format!("Could not remove bookmark: {error}"),
                 StatusKind::Error,
-                cx,
+                tx,
             );
             return;
         }
@@ -1722,142 +1122,552 @@ impl GenesisApp {
             .unwrap_or_default();
     }
 
-    fn handle_open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
-        self.pick_pdf(window, cx);
+    // ------------------------------------------------------------------
+    // Settings, sync and files
+    // ------------------------------------------------------------------
+
+    pub(crate) fn open_settings(&mut self, tx: &mut Tx) {
+        self.bucket_config = BucketConfig::load(&self.prefs).unwrap_or_default();
+        self.font = FontConfig::load(&self.prefs).unwrap_or_default();
+        let config = self.bucket_config.clone();
+        self.settings = Some(SettingsState {
+            namespace: TextEdit::new(config.namespace),
+            bucket: TextEdit::new(config.bucket),
+            prefix: TextEdit::new(config.prefix),
+            access_key: TextEdit::new(config.access_key),
+            secret_key: TextEdit::new(config.secret_key),
+            secret_revealed: false,
+            auto_sync: config.auto_sync,
+            font_family: self.font.family.clone(),
+            font_filter: TextEdit::default(),
+            font_picker_open: false,
+        });
+        self.view = View::Settings;
+        tx.focus("settings-back", false);
     }
 
-    fn handle_open_settings(
-        &mut self,
-        _: &OpenSettings,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_settings(window, cx);
+    pub(crate) fn collect_bucket_config(&self) -> BucketConfig {
+        match self.settings.as_ref() {
+            Some(settings) => BucketConfig {
+                namespace: settings.namespace.text.trim().to_string(),
+                bucket: settings.bucket.text.trim().to_string(),
+                prefix: settings.prefix.text.trim().to_string(),
+                access_key: settings.access_key.text.trim().to_string(),
+                secret_key: settings.secret_key.text.trim().to_string(),
+                auto_sync: settings.auto_sync,
+            },
+            None => self.bucket_config.clone(),
+        }
     }
 
-    fn handle_about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_about(window, cx);
+    pub(crate) fn save_settings(&mut self, tx: &mut Tx) {
+        let config = self.collect_bucket_config();
+        if let Some(settings) = self.settings.as_mut() {
+            self.font.family = settings.font_family.clone();
+        }
+        let result = config
+            .save(&self.prefs)
+            .and_then(|()| self.font.save(&self.prefs));
+        match result {
+            Ok(()) => {
+                self.bucket_config = BucketConfig::from_preferences(&self.prefs).unwrap_or(config);
+                self.font = FontConfig::load(&self.prefs).unwrap_or_default();
+                self.library.configure(self.bucket_config.clone());
+                self.set_status("Settings saved.", StatusKind::Success, tx);
+                self.view = View::Library;
+                self.settings = None;
+            }
+            Err(error) => {
+                self.set_status(
+                    format!("Could not save settings: {error}"),
+                    StatusKind::Error,
+                    tx,
+                );
+            }
+        }
     }
 
-    fn handle_check_for_updates(
-        &mut self,
-        _: &CheckForUpdates,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_about(window, cx);
-        self.update.update(cx, |update, cx| update.check(cx));
+    pub(crate) fn start_sync(&mut self, tx: &mut Tx) {
+        if self.sync_running {
+            return;
+        }
+        let config = self.collect_bucket_config();
+        if let Err(message) = config.validate() {
+            self.set_status(message, StatusKind::Error, tx);
+            if self.settings.is_none() {
+                self.open_settings(tx);
+            } else {
+                self.view = View::Settings;
+            }
+            return;
+        }
+        self.bucket_config = config.clone();
+        let _ = config.save(&self.prefs);
+        self.library.configure(config);
+        self.sync_running = true;
+        self.set_status("Contacting the bucket…", StatusKind::Info, tx);
+        self.library.sync();
     }
 
-    pub(crate) fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let about = self.update.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let about = about.clone();
-            dialog
-                .w(px(380.))
-                .content(move |content, _, _| content.child(about.clone()))
+    pub(crate) fn test_connection(&mut self, tx: &mut Tx) {
+        let config = self.collect_bucket_config();
+        if let Err(message) = config.validate() {
+            self.set_status(message, StatusKind::Error, tx);
+            return;
+        }
+        self.library.configure(config);
+        self.set_status("Testing the bucket connection…", StatusKind::Info, tx);
+        self.library.test_connection();
+    }
+
+    pub(crate) fn pick_pdf(&mut self, tx: &mut Tx) {
+        let options = FileDialogOptions {
+            title: "Open PDF".into(),
+            ..FileDialogOptions::default()
+        }
+        .filter("PDF", &["pdf"]);
+        tx.open_files(options, |app: &mut GenesisApp, result, tx| match result {
+            Ok(Some(paths)) => app.import_paths(paths, tx),
+            Ok(None) => {}
+            Err(error) => app.set_status(
+                format!("Could not open the file dialog: {error}"),
+                StatusKind::Error,
+                tx,
+            ),
         });
     }
 
-    fn handle_sync_action(&mut self, _: &SyncNow, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_sync(window, cx);
+    pub(crate) fn import_paths(&mut self, paths: Vec<PathBuf>, tx: &mut Tx) {
+        let pdfs: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|path| {
+                path.extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+            })
+            .collect();
+        if pdfs.is_empty() {
+            self.set_status("Drop a PDF file to add it.", StatusKind::Info, tx);
+            return;
+        }
+        for path in pdfs {
+            let library = self.library.clone();
+            let handle = self.handle.clone();
+            let display_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string());
+            let _ = rune::task::spawn("genesis-import", move || {
+                let result = library.import_file(&path);
+                handle.update(move |app, tx| match result {
+                    Ok(document) => {
+                        app.reload_library();
+                        app.open_document(document, tx);
+                    }
+                    Err(error) => {
+                        app.set_status(
+                            format!("Could not import {display_name}: {error:#}"),
+                            StatusKind::Error,
+                            tx,
+                        );
+                    }
+                });
+            });
+        }
     }
 
-    fn handle_back(&mut self, _: &BackToLibrary, window: &mut Window, cx: &mut Context<Self>) {
-        self.back_to_library(window, cx);
+    // ------------------------------------------------------------------
+    // Find
+    // ------------------------------------------------------------------
+
+    pub(crate) fn open_find(&mut self, tx: &mut Tx) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        if reader.find.is_none() {
+            reader.find = Some(FindState {
+                input: TextEdit::default(),
+                query: String::new(),
+                matches: Vec::new(),
+                current: None,
+                search_id: 0,
+                searching: false,
+            });
+        }
+        tx.focus("find-input", false);
     }
 
-    fn handle_toggle_fullscreen(
+    pub(crate) fn close_find(&mut self) {
+        if let Some(reader) = self.reader.as_mut() {
+            reader.find = None;
+        }
+    }
+
+    /// Pick up edits to the find field: Rune text fields edit their own model,
+    /// so the query is synced here before the next commit.
+    fn sync_find_query(&mut self) -> bool {
+        let renderer = self.renderer.clone();
+        let Some(reader) = self.reader.as_mut() else {
+            return false;
+        };
+        let Some(find) = reader.find.as_mut() else {
+            return false;
+        };
+        let query = find.input.text.trim().to_string();
+        if query == find.query {
+            return false;
+        }
+        find.query = query;
+        find.matches.clear();
+        find.current = None;
+        find.search_id += 1;
+        find.searching = !find.query.is_empty();
+        if find.searching {
+            renderer.search(
+                &reader.document.id,
+                reader.generation,
+                find.search_id,
+                find.query.clone(),
+                0,
+            );
+        }
+        true
+    }
+
+    /// Move to the next (or previous) match, wrapping around.
+    pub(crate) fn step_match(&mut self, delta: isize, tx: &mut Tx) {
+        let target = {
+            let Some(reader) = self.reader.as_mut() else {
+                return;
+            };
+            let Some(find) = reader.find.as_mut() else {
+                return;
+            };
+            if find.matches.is_empty() {
+                return;
+            }
+            let count = find.matches.len() as isize;
+            let current = find.current.unwrap_or(0) as isize;
+            let next = (current + delta).rem_euclid(count) as usize;
+            find.current = Some(next);
+            find.matches[next].page
+        };
+        self.jump_to_page(target, tx);
+    }
+
+    /// Apply one chunk of search results. Returns a page to jump to and, while
+    /// more pages remain, the continuation request.
+    fn apply_search_result(
         &mut self,
-        _: &ToggleFullscreen,
-        window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-        window.toggle_fullscreen();
+        doc_id: String,
+        generation: u64,
+        search_id: u64,
+        query: String,
+        matches: Vec<SearchMatch>,
+        next_page: Option<u32>,
+    ) -> Option<u32> {
+        let renderer = self.renderer.clone();
+        let reader = self.reader.as_mut()?;
+        if reader.document.id != doc_id || reader.generation != generation {
+            return None;
+        }
+        let find = reader.find.as_mut()?;
+        if find.search_id != search_id || find.query != query {
+            return None;
+        }
+        let first_result = find.matches.is_empty();
+        find.matches.extend(matches);
+        find.searching = next_page.is_some();
+        let jump = first_result
+            .then(|| find.matches.first().map(|m| m.page))
+            .flatten();
+        if jump.is_some() {
+            find.current = Some(0);
+        }
+        if let Some(from) = next_page {
+            renderer.search(
+                &doc_id,
+                generation,
+                find.search_id,
+                find.query.clone(),
+                from,
+            );
+        }
+        jump
     }
 
-    fn handle_quit(&mut self, _: &Quit, _window: &mut Window, cx: &mut Context<Self>) {
-        cx.quit();
+    // ------------------------------------------------------------------
+    // Dialogs
+    // ------------------------------------------------------------------
+
+    pub(crate) fn show_about(&mut self) {
+        self.dialog = Some(Dialog::About);
+    }
+
+    pub(crate) fn close_dialog(&mut self) {
+        self.dialog = None;
+    }
+
+    /// Save the rename card's field.
+    pub(crate) fn submit_rename(&mut self, tx: &mut Tx) {
+        let Some(Dialog::Rename { document, input }) = self.dialog.as_ref() else {
+            return;
+        };
+        let document = document.clone();
+        let value = input.text.clone();
+        self.rename_document_now(&document, &value, tx);
+        self.close_dialog();
+    }
+
+    /// Confirm the remove card.
+    pub(crate) fn submit_remove(&mut self, tx: &mut Tx) {
+        let Some(Dialog::Remove { document }) = self.dialog.as_ref() else {
+            return;
+        };
+        let document = document.clone();
+        self.remove_document_now(&document, tx);
+        self.close_dialog();
+    }
+
+    pub(crate) fn confirm_rename_document(&mut self, document_id: &str) {
+        let Some(entry) = self
+            .library_view
+            .rows()
+            .iter()
+            .find(|entry| entry.document.id == document_id)
+        else {
+            return;
+        };
+        let document = entry.document.clone();
+        let input = TextEdit::new(document.title.clone());
+        self.dialog = Some(Dialog::Rename {
+            document,
+            input: Box::new(input),
+        });
+    }
+
+    pub(crate) fn confirm_remove_document(&mut self, document_id: &str) {
+        let Some(entry) = self
+            .library_view
+            .rows()
+            .iter()
+            .find(|entry| entry.document.id == document_id)
+        else {
+            return;
+        };
+        self.dialog = Some(Dialog::Remove {
+            document: entry.document.clone(),
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Per-frame work
+    // ------------------------------------------------------------------
+
+    /// The scroll observer leaves what it saw here; apply it once per frame.
+    fn drain_scroll(&mut self, tx: &mut Tx) -> bool {
+        let Some(reader) = self.reader.as_mut() else {
+            return false;
+        };
+        let (turn, visible) = {
+            let mut signal = reader.scroll.borrow_mut();
+            if !signal.dirty {
+                return false;
+            }
+            signal.dirty = false;
+            (signal.pending_turn.take(), signal.visible.take())
+        };
+        let mut changed = false;
+        if let Some((first, last)) = visible
+            && reader.last_visible_range != Some((first, last))
+        {
+            reader.last_visible_range = Some((first, last));
+            // Prune and request for the observed range.
+            let width = reader.requested_width;
+            if width > 0 {
+                reader
+                    .requested_tiles
+                    .retain(|index| *index >= first && *index <= last);
+                for (index, slot) in reader.tiles.iter_mut().enumerate() {
+                    if ((index as u32) < first || (index as u32) > last) && slot.is_some() {
+                        *slot = None;
+                        changed = true;
+                    }
+                }
+                let (doc_id, generation, page) =
+                    (reader.document.id.clone(), reader.generation, reader.page);
+                let mut requests = Vec::new();
+                for index in first..=last {
+                    if reader
+                        .tiles
+                        .get(index as usize)
+                        .is_some_and(|tile| tile.is_some())
+                        || reader.requested_tiles.contains(&index)
+                    {
+                        continue;
+                    }
+                    requests.push(index);
+                }
+                if !requests.is_empty() {
+                    reader.requested_tiles.extend(requests.iter().copied());
+                    reader.loading = true;
+                }
+                self.renderer.viewport(&doc_id, page, width, first, last);
+                for index in requests {
+                    self.renderer
+                        .render(&doc_id, generation, page, width, index);
+                }
+            }
+        }
+        if let Some(direction) = turn {
+            self.change_page(direction, tx);
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn poll(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = std::mem::take(&mut self.dirty);
+        if let Some(path) = self.initial_pdf.take() {
+            self.import_paths(vec![path], tx);
+            changed = true;
+        }
+        if self.library_search.text != self.library_view.query() {
+            let query = self.library_search.text.clone();
+            self.library_view.set_query(&query);
+            changed = true;
+        }
+        if self.reader.is_some() {
+            changed |= self.drain_scroll(tx);
+            changed |= self.sync_find_query();
+        }
+        changed
+    }
+
+    pub(crate) fn on_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.dialog.is_some() {
+            if event.key == Key::Escape {
+                self.close_dialog();
+                return true;
+            }
+            return false;
+        }
+        match &event.key {
+            Key::Command('o') => {
+                self.pick_pdf(tx);
+                true
+            }
+            Key::Command('s') => {
+                self.start_sync(tx);
+                true
+            }
+            Key::Command(',') => {
+                self.open_settings(tx);
+                true
+            }
+            Key::Command('q') => {
+                tx.quit();
+                true
+            }
+            Key::Escape => {
+                if self.view != View::Library {
+                    self.back_to_library(tx);
+                    true
+                } else {
+                    false
+                }
+            }
+            key => match self.view {
+                View::Reader => self.reader_key(key, tx),
+                _ => false,
+            },
+        }
+    }
+
+    fn reader_key(&mut self, key: &Key, tx: &mut Tx) -> bool {
+        match key {
+            Key::Command('f') => {
+                self.open_find(tx);
+                true
+            }
+            Key::Left => {
+                self.change_page(-1, tx);
+                true
+            }
+            Key::Right => {
+                self.change_page(1, tx);
+                true
+            }
+            Key::Home => {
+                self.jump_to_page(0, tx);
+                true
+            }
+            Key::End => {
+                self.jump_to_page(u32::MAX, tx);
+                true
+            }
+            Key::Text(ch) => match ch.as_str() {
+                "k" | "h" => {
+                    self.change_page(-1, tx);
+                    true
+                }
+                "j" | "l" | " " => {
+                    self.change_page(1, tx);
+                    true
+                }
+                "+" | "=" => {
+                    self.change_zoom(1.18, tx);
+                    true
+                }
+                "-" => {
+                    self.change_zoom(0.85, tx);
+                    true
+                }
+                "0" => {
+                    self.reset_zoom(tx);
+                    true
+                }
+                "b" => {
+                    self.toggle_bookmark(tx);
+                    true
+                }
+                "m" => {
+                    self.toggle_sidebar(SidebarTab::Bookmarks, tx);
+                    true
+                }
+                "c" => {
+                    self.toggle_sidebar(SidebarTab::Contents, tx);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 }
 
-impl Render for GenesisApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Every design length is in rems, so the chosen font size scales the
-        // whole interface, GPUI Kit components included.
-        window.set_rem_size(px(self.font.size));
+/// Free functions the `AppSpec` holds.
+pub fn poll(app: &mut GenesisApp, _t: f64, tx: &mut Tx) -> bool {
+    app.poll(tx)
+}
 
-        let content = match self.view {
-            View::Library => self.render_library(window, cx).into_any_element(),
-            View::Reader => self.render_reader(window, cx).into_any_element(),
-            View::Settings => self.render_settings(window, cx).into_any_element(),
-        };
-
-        let key_context = match self.view {
-            View::Library => "Library",
-            View::Reader => "Reader",
-            View::Settings => "Settings",
-        };
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .bg(theme::paper())
-            .font_family(self.font.family.clone())
-            .text_color(theme::ink())
-            .key_context(key_context)
-            .track_focus(&self.focus_handle)
-            .on_drop(cx.listener(Self::handle_file_drop))
-            .on_action(cx.listener(Self::handle_next_page))
-            .on_action(cx.listener(Self::handle_prev_page))
-            .on_action(cx.listener(Self::handle_first_page))
-            .on_action(cx.listener(Self::handle_last_page))
-            .on_action(cx.listener(Self::handle_zoom_in))
-            .on_action(cx.listener(Self::handle_zoom_out))
-            .on_action(cx.listener(Self::handle_zoom_reset))
-            .on_action(cx.listener(Self::handle_toggle_bookmark))
-            .on_action(cx.listener(Self::handle_toggle_bookmarks_panel))
-            .on_action(cx.listener(Self::handle_toggle_contents_panel))
-            .on_action(cx.listener(Self::handle_copy_selection))
-            .on_action(cx.listener(Self::handle_find))
-            .on_action(cx.listener(Self::handle_open_file))
-            .on_action(cx.listener(Self::handle_open_settings))
-            .on_action(cx.listener(Self::handle_about))
-            .on_action(cx.listener(Self::handle_check_for_updates))
-            .on_action(cx.listener(Self::handle_sync_action))
-            .on_action(cx.listener(Self::handle_back))
-            .on_action(cx.listener(Self::handle_toggle_fullscreen))
-            .on_action(cx.listener(Self::handle_quit))
-            .child(content)
-    }
+pub fn on_key(app: &mut GenesisApp, event: &KeyEvent, tx: &mut Tx) -> bool {
+    app.on_key(event, tx)
 }
 
 /// Installed font families, sorted, with the configured family kept even if
 /// it is no longer installed so the picker can still show it.
-fn available_font_families(cx: &App, current: &SharedString) -> Vec<SharedString> {
-    let mut families: Vec<SharedString> = cx
-        .text_system()
-        .all_font_names()
-        .into_iter()
-        .map(SharedString::from)
+fn available_font_families(current: &str) -> Vec<String> {
+    let mut families: Vec<String> = rune::text::installed_families()
+        .iter()
+        .map(|family| family.name().to_owned())
         .collect();
     if !families.iter().any(|family| family == current) {
-        families.push(current.clone());
+        families.push(current.to_string());
     }
     families.sort();
     families.dedup();
     families
-}
-
-fn visible_tile_range(reader: &ReaderState, viewport_height: f32) -> (u32, u32) {
-    tile_range_for(
-        &reader.layout,
-        reader.display_height,
-        (-f32::from(reader.scroll_handle.offset().y)).max(0.0),
-        viewport_height,
-    )
 }
 
 fn tile_range_for(
@@ -1895,31 +1705,10 @@ fn tile_range_for(
     (first.min(tile_count - 1), last.min(tile_count - 1))
 }
 
-fn file_url_to_path(url: &str) -> Option<PathBuf> {
-    let rest = url.strip_prefix("file://")?;
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    let decoded = urlencoding::decode(rest).ok()?;
-    Some(PathBuf::from(decoded.into_owned()))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        READER_CONTEXT, READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, file_url_to_path,
-        tile_range_for,
-    };
+    use super::{READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, tile_range_for};
     use genesis_pdf::page_layout::PageLayout;
-    use gpui_kit::{KeyBindingContextPredicate, KeyContext};
-    use std::path::PathBuf;
-
-    #[test]
-    fn reader_shortcuts_yield_to_a_focused_text_input() {
-        let predicate = KeyBindingContextPredicate::parse(READER_CONTEXT).unwrap();
-        let reader = KeyContext::parse("Reader").unwrap();
-        let input = KeyContext::parse("Input").unwrap();
-        assert!(predicate.eval(std::slice::from_ref(&reader)));
-        assert!(!predicate.eval(&[reader, input]));
-    }
 
     #[test]
     fn sidebar_width_stays_within_bounds() {
@@ -1932,19 +1721,6 @@ mod tests {
         );
         // On a tiny window the minimum wins over the reading area.
         assert_eq!(clamp_sidebar_width(500.0, 400.0), SIDEBAR_MIN_WIDTH);
-    }
-
-    #[test]
-    fn file_urls_become_paths() {
-        assert_eq!(
-            file_url_to_path("file:///Users/me/My%20Book.pdf"),
-            Some(PathBuf::from("/Users/me/My Book.pdf"))
-        );
-        assert_eq!(
-            file_url_to_path("file://localhost/tmp/a.pdf"),
-            Some(PathBuf::from("/tmp/a.pdf"))
-        );
-        assert_eq!(file_url_to_path("https://example.com/a.pdf"), None);
     }
 
     #[test]

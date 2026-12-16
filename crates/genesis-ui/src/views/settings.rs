@@ -1,347 +1,599 @@
 //! Appearance and bucket connection settings.
 
-use gpui_kit::{
-    ClickEvent, Context, Div, Window,
-    assets::IconName,
-    component::{
-        Disableable as _,
-        alert::Alert,
-        button::{Button, ButtonVariants as _},
-        form::{Field, Form},
-        input::Input,
-        scroll::ScrollableElement as _,
-        select::Select,
-        switch::Switch,
-    },
-    div,
-    prelude::*,
-    px,
-};
+use rune::{Cursor, El, TextEdit, col, el, row, text, text_input};
 
 use genesis_core::brand;
 
 use crate::{
-    app::GenesisApp,
+    app::{GenesisApp, SettingsState},
+    components::{self, ButtonKind},
     fonts::{MAX_SIZE, MIN_SIZE, SIZE_STEP},
     theme,
 };
 
+/// The settings form while it is open; the view only runs with it present.
+fn settings(app: &mut GenesisApp) -> &mut SettingsState {
+    app.settings.as_mut().expect("settings view without state")
+}
+
+fn namespace_edit(app: &mut GenesisApp) -> &mut TextEdit {
+    &mut settings(app).namespace
+}
+
+fn bucket_edit(app: &mut GenesisApp) -> &mut TextEdit {
+    &mut settings(app).bucket
+}
+
+fn prefix_edit(app: &mut GenesisApp) -> &mut TextEdit {
+    &mut settings(app).prefix
+}
+
+fn access_key_edit(app: &mut GenesisApp) -> &mut TextEdit {
+    &mut settings(app).access_key
+}
+
+fn secret_key_edit(app: &mut GenesisApp) -> &mut TextEdit {
+    &mut settings(app).secret_key
+}
+
+fn font_filter_edit(app: &mut GenesisApp) -> &mut TextEdit {
+    &mut settings(app).font_filter
+}
+
 impl GenesisApp {
-    pub(crate) fn render_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let (namespace, bucket, prefix, access_key, secret_key, auto_sync, font_family) =
-            match self.settings.as_ref() {
-                Some(settings) => (
-                    settings.namespace.clone(),
-                    settings.bucket.clone(),
-                    settings.prefix.clone(),
-                    settings.access_key.clone(),
-                    settings.secret_key.clone(),
-                    settings.auto_sync,
-                    settings.font_family.clone(),
-                ),
-                None => return div(),
-            };
-        let font_size = self.font.size;
+    pub(crate) fn settings_view_el(&self) -> El {
+        let scale = self.text_scale();
+        let Some(settings) = self.settings.as_ref() else {
+            return el();
+        };
         let syncing = self.sync_running;
 
-        div()
-            .key_context("Settings")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
+        let mut page = col()
+            .key("settings")
+            .grow(1.0)
+            .min_h(0.0)
+            .child(self.settings_header())
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .h(px(56.))
-                    .px(px(20.))
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .child(
-                        Button::new("settings-back")
-                            .ghost()
-                            .icon(IconName::ArrowLeft)
-                            .label("Library")
-                            .on_click(cx.listener(Self::on_back_click)),
-                    )
-                    .child(div().h(px(22.)).w(px(1.)).bg(theme::border()))
-                    .child(
-                        div()
-                            .font_family(theme::SERIF)
-                            .text_size(theme::rem(21.))
-                            .child("Settings"),
-                    ),
-            )
-            .child(
-                div()
-                    .id("settings-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_6()
-                            .max_w(px(680.))
-                            .mx_auto()
-                            .px(px(32.))
-                            .py(px(36.))
-                            .child(section_intro(
-                                "Make it yours",
-                                "Choose the interface font and text size. Headings keep the \
-                                 display serif.",
-                            ))
-                            .child(
-                                Form::new()
-                                    .columns(2)
-                                    .child(
-                                        Field::new()
-                                            .label("Font family")
-                                            .description(
-                                                "Any family installed on this machine.",
-                                            )
-                                            .child(Select::new(&font_family).w_full()),
+                components::scroll_column("settings-scroll").child(
+                    col()
+                        .gap(theme::rem(scale, 24.0))
+                        .max_w(theme::rem(scale, 680.0))
+                        .self_center()
+                        .w_full()
+                        .px(theme::rem(scale, 32.0))
+                        .py(theme::rem(scale, 36.0))
+                        .child(section_intro(
+                            scale,
+                            "Make it yours",
+                            "Choose the interface font and text size. Headings keep the \
+                             display serif.",
+                        ))
+                        .child(
+                            row()
+                                .gap(theme::rem(scale, 24.0))
+                                .items_start()
+                                .child(
+                                    field(
+                                        scale,
+                                        "Font family",
+                                        "Any family installed on this machine.",
                                     )
-                                    .child(
-                                        Field::new()
-                                            .label("Font size")
-                                            .description(format!(
-                                                "{MIN_SIZE:.0}–{MAX_SIZE:.0} px. Scales text and \
-                                                 controls across the app."
-                                            ))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(
-                                                        Button::new("font-size-decrease")
-                                                            .ghost()
-                                                            .icon(IconName::Minus)
-                                                            .tooltip("Smaller text")
-                                                            .disabled(font_size <= MIN_SIZE)
-                                                            .on_click(cx.listener(
-                                                                |this, _: &ClickEvent, _window, cx| {
-                                                                    this.change_font_size(
-                                                                        -SIZE_STEP, cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .min_w(px(56.))
-                                                            .text_center()
-                                                            .text_size(theme::rem(12.5))
-                                                            .text_color(theme::muted())
-                                                            .child(format!("{font_size:.0} px")),
-                                                    )
-                                                    .child(
-                                                        Button::new("font-size-increase")
-                                                            .ghost()
-                                                            .icon(IconName::Plus)
-                                                            .tooltip("Larger text")
-                                                            .disabled(font_size >= MAX_SIZE)
-                                                            .on_click(cx.listener(
-                                                                |this, _: &ClickEvent, _window, cx| {
-                                                                    this.change_font_size(
-                                                                        SIZE_STEP, cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    ),
-                                            ),
-                                    ),
-                            )
-                            .child(div().h(px(1.)).w_full().bg(theme::border()))
-                            .child(section_intro(
-                                "Bring your library along",
-                                format!(
-                                    "{} talks to your Storage Bucket over the S3 API. PDFs \
-                                     and reading progress stay on this machine; the bucket holds \
-                                     the files.",
-                                    brand::DISPLAY_NAME
+                                    .grow(1.0)
+                                    .child(self.font_family_picker(settings)),
+                                )
+                                .child(
+                                    field(
+                                        scale,
+                                        "Font size",
+                                        format!(
+                                            "{MIN_SIZE:.0}–{MAX_SIZE:.0} px. Scales text and \
+                                             controls across the app."
+                                        ),
+                                    )
+                                    .grow(1.0)
+                                    .child(self.font_size_stepper(settings)),
                                 ),
-                            ))
-                            .child(
-                                Form::new()
-                                    .columns(2)
-                                    .child(
-                                        Field::new()
-                                            .label("Namespace")
-                                            .description("Your Hugging Face user or organization.")
-                                            .child(Input::new(&namespace)),
+                        )
+                        .child(components::divider())
+                        .child(section_intro(
+                            scale,
+                            "Bring your library along",
+                            format!(
+                                "{} talks to your Storage Bucket over the S3 API. PDFs \
+                                 and reading progress stay on this machine; the bucket holds \
+                                 the files.",
+                                brand::DISPLAY_NAME
+                            ),
+                        ))
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap(theme::rem(scale, 24.0))
+                                .child(
+                                    field(
+                                        scale,
+                                        "Namespace",
+                                        "Your Hugging Face user or organization.",
                                     )
+                                    .w(theme::rem(scale, 320.0))
                                     .child(
-                                        Field::new()
-                                            .label("Bucket")
-                                            .description("The bucket name, without the namespace.")
-                                            .child(Input::new(&bucket)),
-                                    )
-                                    .child(
-                                        Field::new()
-                                            .label("Folder prefix")
-                                            .description(
-                                                "PDFs are listed under this folder. Defaults to “pdfs”.",
-                                            )
-                                            .col_span(2)
-                                            .child(Input::new(&prefix)),
-                                    )
-                                    .child(
-                                        Field::new()
-                                            .label("S3 access key")
-                                            .description(
-                                                "Starts with HFAK. Generated from a Hugging Face token.",
-                                            )
-                                            .child(Input::new(&access_key)),
-                                    )
-                                    .child(
-                                        Field::new()
-                                            .label("S3 secret key")
-                                            .description(
-                                                "Shown only once when the credentials are generated.",
-                                            )
-                                            .child(Input::new(&secret_key).mask_toggle()),
+                                        components::text_field(
+                                            "settings-namespace",
+                                            "Namespace",
+                                            &settings.namespace,
+                                            scale,
+                                            namespace_edit,
+                                        ),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_6()
-                                    .p_4()
-                                    .rounded(px(8.))
-                                    .border_1()
-                                    .border_color(theme::border())
-                                    .bg(theme::surface())
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_size(theme::rem(13.))
-                                                    .child("Sync automatically"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(theme::rem(11.5))
-                                                    .line_height(theme::rem(18.))
-                                                    .text_color(theme::muted())
-                                                    .child(format!(
-                                                        "Pull and upload changes when {} \
-                                                         starts and every 5 minutes.",
-                                                        brand::DISPLAY_NAME
-                                                    )),
-                                            ),
+                                )
+                                .child(
+                                    field(
+                                        scale,
+                                        "Bucket",
+                                        "The bucket name, without the namespace.",
                                     )
+                                    .w(theme::rem(scale, 320.0))
                                     .child(
-                                        Switch::new("auto-sync")
-                                            .checked(auto_sync)
-                                            .on_change(cx.listener(
-                                                |this, checked, _window, cx| {
-                                                    if let Some(settings) =
-                                                        this.settings.as_mut()
-                                                    {
-                                                        settings.auto_sync = *checked;
-                                                    }
-                                                    cx.notify();
-                                                },
-                                            )),
+                                        components::text_field(
+                                            "settings-bucket",
+                                            "Bucket",
+                                            &settings.bucket,
+                                            scale,
+                                            bucket_edit,
+                                        ),
                                     ),
-                            )
-                            .child(Alert::info(
-                                "bucket-help",
-                                "Generate credentials at huggingface.co → Settings → Access \
-                                 Tokens → “Generate S3 credentials”. The endpoint is \
-                                 https://<namespace>.s3.hf.co. Environment variables HF_BUCKET, \
-                                 HF_S3_ACCESS_KEY and HF_S3_SECRET_KEY override these fields.",
-                            )),
-                    ),
+                                )
+                                .child(
+                                    field(
+                                        scale,
+                                        "Folder prefix",
+                                        "PDFs are listed under this folder. Defaults to “pdfs”.",
+                                    )
+                                    .w(theme::rem(scale, 320.0))
+                                    .child(
+                                        components::text_field(
+                                            "settings-prefix",
+                                            "Folder prefix",
+                                            &settings.prefix,
+                                            scale,
+                                            prefix_edit,
+                                        ),
+                                    ),
+                                )
+                                .child(
+                                    field(
+                                        scale,
+                                        "S3 access key",
+                                        "Starts with HFAK. Generated from a Hugging Face token.",
+                                    )
+                                    .w(theme::rem(scale, 320.0))
+                                    .child(
+                                        components::text_field(
+                                            "settings-access-key",
+                                            "S3 access key",
+                                            &settings.access_key,
+                                            scale,
+                                            access_key_edit,
+                                        ),
+                                    ),
+                                )
+                                .child(
+                                    field(
+                                        scale,
+                                        "S3 secret key",
+                                        "Shown only once when the credentials are generated.",
+                                    )
+                                    .w(theme::rem(scale, 320.0))
+                                    .child(self.secret_field(settings)),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .justify_between()
+                                .center_y()
+                                .gap(theme::rem(scale, 24.0))
+                                .padding(theme::rem(scale, 16.0))
+                                .radius(theme::rem(scale, 8.0))
+                                .border(1.0, theme::border())
+                                .fill(theme::surface())
+                                .child(
+                                    col()
+                                        .gap(theme::rem(scale, 4.0))
+                                        .child(
+                                            text("Sync automatically")
+                                                .font(theme::body(
+                                                    scale,
+                                                    13.0,
+                                                    theme::WEIGHT_REGULAR,
+                                                ))
+                                                .color(theme::ink()),
+                                        )
+                                        .child(
+                                            text(
+                                                "Pull and upload changes when Genesis \
+                                                 starts and every 5 minutes.",
+                                            )
+                                            .wrap()
+                                            .font(theme::body(scale, 11.5, theme::WEIGHT_REGULAR))
+                                            .color(theme::muted()),
+                                        ),
+                                )
+                                .child(
+                                    components::switch(
+                                        "auto-sync",
+                                        settings.auto_sync,
+                                        "Sync automatically",
+                                        scale,
+                                    )
+                                    .on_press(
+                                        |app: &mut GenesisApp, tx: &mut rune::Tx| {
+                                            if let Some(settings) = app.settings.as_mut() {
+                                                settings.auto_sync = !settings.auto_sync;
+                                            }
+                                            tx.request_poll();
+                                        },
+                                    ),
+                                ),
+                        )
+                        .child(
+                            el().w_full()
+                                .padding(theme::rem(scale, 12.0))
+                                .radius(theme::rem(scale, 6.0))
+                                .border(1.0, theme::accent_soft(0.25))
+                                .fill(theme::accent_soft(0.06))
+                                .child(
+                                    text(
+                                        "Generate credentials at huggingface.co → Settings → \
+                                         Access Tokens → “Generate S3 credentials”. The endpoint \
+                                         is https://<namespace>.s3.hf.co. Environment variables \
+                                         HF_BUCKET, HF_S3_ACCESS_KEY and HF_S3_SECRET_KEY \
+                                         override these fields.",
+                                    )
+                                    .wrap()
+                                    .font(theme::body(scale, 11.5, theme::WEIGHT_REGULAR))
+                                    .color(theme::muted()),
+                                ),
+                        ),
+                ),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
+                row()
                     .justify_between()
-                    .px(px(32.))
-                    .py(px(14.))
-                    .border_t_1()
-                    .border_color(theme::border())
-                    .bg(theme::paper())
+                    .center_y()
+                    .px(theme::rem(scale, 32.0))
+                    .py(theme::rem(scale, 14.0))
+                    .border_sides([1.0, 0.0, 0.0, 0.0], theme::border())
+                    .fill(theme::paper())
                     .child(
-                        div()
-                            .text_size(theme::rem(11.5))
-                            .text_color(theme::faint())
-                            .child("Settings are stored in the local database."),
+                        text("Settings are stored in the local database.")
+                            .font(theme::body(scale, 11.5, theme::WEIGHT_REGULAR))
+                            .color(theme::faint()),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
+                        row()
+                            .center_y()
+                            .gap(theme::rem(scale, 12.0))
                             .child(
-                                Button::new("settings-test")
-                                    .icon(IconName::PlugZap)
-                                    .label("Test connection")
-                                    .on_click(cx.listener(
-                                        |this, _: &ClickEvent, _window, cx| {
-                                            this.test_connection(cx);
-                                        },
-                                    )),
+                                components::button(
+                                    "settings-test",
+                                    "Test connection",
+                                    ButtonKind::Secondary,
+                                    scale,
+                                )
+                                .on_press(
+                                    |app: &mut GenesisApp, tx: &mut rune::Tx| {
+                                        app.test_connection(tx)
+                                    },
+                                ),
                             )
                             .child(
-                                Button::new("settings-sync")
-                                    .icon(IconName::RefreshCw)
-                                    .label(if syncing { "Syncing…" } else { "Sync now" })
-                                    .loading(syncing)
-                                    .disabled(syncing)
-                                    .on_click(cx.listener(
-                                        |this, _: &ClickEvent, window, cx| {
-                                            this.start_sync(window, cx);
-                                        },
-                                    )),
+                                components::button(
+                                    "settings-sync",
+                                    if syncing { "Syncing…" } else { "Sync now" },
+                                    ButtonKind::Secondary,
+                                    scale,
+                                )
+                                .opacity(if syncing { 0.5 } else { 1.0 })
+                                .on_press(
+                                    |app: &mut GenesisApp, tx: &mut rune::Tx| app.start_sync(tx),
+                                ),
                             )
                             .child(
-                                Button::new("settings-save")
-                                    .primary()
-                                    .icon(IconName::Check)
-                                    .label("Save")
-                                    .on_click(cx.listener(
-                                        |this, _: &ClickEvent, _window, cx| {
-                                            this.save_settings(cx);
-                                        },
-                                    )),
+                                components::button(
+                                    "settings-save",
+                                    "Save",
+                                    ButtonKind::Primary,
+                                    scale,
+                                )
+                                .on_press(
+                                    |app: &mut GenesisApp, tx: &mut rune::Tx| app.save_settings(tx),
+                                ),
                             ),
                     ),
             )
-            .child(self.status_bar("esc back · ⌘S sync · ⌘O open a PDF"))
+            .child(components::status_bar(
+                self,
+                "esc back · ⌘S sync · ⌘O open a PDF",
+            ));
+
+        if settings.font_picker_open {
+            page = page.child(self.font_picker_overlay(settings));
+        }
+        page
+    }
+
+    fn settings_header(&self) -> El {
+        let scale = self.text_scale();
+        row()
+            .key("settings-header")
+            .center_y()
+            .gap(theme::rem(scale, 16.0))
+            .h(theme::rem(scale, 56.0))
+            .px(theme::rem(scale, 20.0))
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme::border())
+            .fill(theme::paper())
+            .child(
+                components::button("settings-back", "‹ Library", ButtonKind::Ghost, scale)
+                    .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| app.back_to_library(tx)),
+            )
+            .child(el().h(theme::rem(scale, 22.0)).w(1.0).fill(theme::border()))
+            .child(
+                text("Settings")
+                    .font(theme::serif(scale, 21.0, theme::WEIGHT_REGULAR))
+                    .color(theme::ink()),
+            )
+    }
+
+    /// The font family field: a button that opens the picker.
+    fn font_family_picker(&self, settings: &SettingsState) -> El {
+        let scale = self.text_scale();
+        row()
+            .key("font-family")
+            .role("button")
+            .label("Font family")
+            .w_full()
+            .h(theme::rem(scale, 32.0))
+            .px(theme::rem(scale, 10.0))
+            .justify_between()
+            .center_y()
+            .radius(theme::rem(scale, 6.0))
+            .fill(theme::surface())
+            .border(1.0, theme::border())
+            .hover(theme::canvas())
+            .cursor(Cursor::Pointer)
+            .on_press(|app: &mut GenesisApp, _: &mut rune::Tx| {
+                if let Some(settings) = app.settings.as_mut() {
+                    settings.font_picker_open = true;
+                    settings.font_filter = TextEdit::default();
+                }
+            })
+            .child(
+                text(settings.font_family.clone())
+                    .font(theme::body(scale, 12.5, theme::WEIGHT_REGULAR))
+                    .color(theme::ink()),
+            )
+            .child(
+                text("▾")
+                    .font(theme::body(scale, 11.0, theme::WEIGHT_REGULAR))
+                    .color(theme::faint()),
+            )
+    }
+
+    fn font_size_stepper(&self, settings: &SettingsState) -> El {
+        let scale = self.text_scale();
+        let _ = settings;
+        let size = self.font.size;
+        row()
+            .center_y()
+            .gap(theme::rem(scale, 8.0))
+            .child(
+                components::stepper(
+                    "font-size-decrease",
+                    "−",
+                    "Smaller text",
+                    size > MIN_SIZE,
+                    scale,
+                )
+                .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| {
+                    app.change_font_size(-SIZE_STEP, tx)
+                }),
+            )
+            .child(
+                text(format!("{size:.0} px"))
+                    .w(theme::rem(scale, 56.0))
+                    .font(theme::body(scale, 12.5, theme::WEIGHT_REGULAR))
+                    .color(theme::muted()),
+            )
+            .child(
+                components::stepper(
+                    "font-size-increase",
+                    "+",
+                    "Larger text",
+                    size < MAX_SIZE,
+                    scale,
+                )
+                .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| {
+                    app.change_font_size(SIZE_STEP, tx)
+                }),
+            )
+    }
+
+    fn secret_field(&self, settings: &SettingsState) -> El {
+        let scale = self.text_scale();
+        el().w_full()
+            .h(theme::rem(scale, 32.0))
+            .px(theme::rem(scale, 8.0))
+            .center_y()
+            .radius(theme::rem(scale, 6.0))
+            .fill(theme::surface())
+            .border(1.0, theme::border())
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(theme::rem(scale, 6.0))
+                    .child(
+                        text_input(
+                            &settings.secret_key,
+                            theme::body(scale, 13.0, theme::WEIGHT_REGULAR),
+                        )
+                        .grow(1.0)
+                        .label("S3 secret key")
+                        .secure()
+                        .revealed(settings.secret_revealed)
+                        .on_edit(secret_key_edit),
+                    )
+                    .child(
+                        components::icon_button(
+                            "reveal-secret",
+                            if settings.secret_revealed {
+                                "◉"
+                            } else {
+                                "◎"
+                            },
+                            "Show secret key",
+                            ButtonKind::Ghost,
+                            scale,
+                        )
+                        .on_press(
+                            |app: &mut GenesisApp, tx: &mut rune::Tx| {
+                                if let Some(settings) = app.settings.as_mut() {
+                                    settings.secret_revealed = !settings.secret_revealed;
+                                }
+                                tx.request_poll();
+                            },
+                        ),
+                    ),
+            )
+    }
+
+    /// The font family chooser, drawn over the settings page.
+    fn font_picker_overlay(&self, settings: &SettingsState) -> El {
+        let scale = self.text_scale();
+        let filter = settings.font_filter.text.trim().to_lowercase();
+        let mut list = col()
+            .key("font-picker-list")
+            .max_h(theme::rem(scale, 320.0))
+            .scroll(rune::ScrollSpec::default());
+        for family in &self.font_families {
+            if !filter.is_empty() && !family.to_lowercase().contains(&filter) {
+                continue;
+            }
+            let chosen = *family == settings.font_family;
+            let value = family.clone();
+            list = list.child(
+                row()
+                    .key(format!("font-{family}"))
+                    .role("button")
+                    .label(family.clone())
+                    .h(theme::rem(scale, 28.0))
+                    .px(theme::rem(scale, 8.0))
+                    .center_y()
+                    .radius(theme::rem(scale, 4.0))
+                    .fill(if chosen {
+                        theme::accent_soft(0.16)
+                    } else {
+                        theme::surface()
+                    })
+                    .hover(theme::canvas())
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |app: &mut GenesisApp, tx: &mut rune::Tx| {
+                        if let Some(settings) = app.settings.as_mut() {
+                            settings.font_family = value.clone();
+                            settings.font_picker_open = false;
+                        }
+                        tx.request_poll();
+                    })
+                    .child(
+                        text(family.clone())
+                            .font(theme::body_in(family, scale, 12.5, theme::WEIGHT_REGULAR))
+                            .color(theme::ink()),
+                    ),
+            );
+        }
+        el().key("font-picker-scrim")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(theme::ink().alpha(0.35))
+            .justify_center()
+            .center_y()
+            .on_press(|_app: &mut GenesisApp, _: &mut rune::Tx| {})
+            .child(
+                col()
+                    .w(theme::rem(scale, 380.0))
+                    .padding(theme::rem(scale, 16.0))
+                    .gap(theme::rem(scale, 10.0))
+                    .radius(theme::rem(scale, 10.0))
+                    .fill(theme::surface())
+                    .border(1.0, theme::border())
+                    .on_press(|_app: &mut GenesisApp, _: &mut rune::Tx| {})
+                    .child(
+                        row()
+                            .justify_between()
+                            .center_y()
+                            .child(
+                                text("Font family")
+                                    .font(theme::serif(scale, 20.0, theme::WEIGHT_REGULAR))
+                                    .color(theme::ink()),
+                            )
+                            .child(
+                                components::button(
+                                    "font-picker-cancel",
+                                    "Cancel",
+                                    ButtonKind::Ghost,
+                                    scale,
+                                )
+                                .on_press(
+                                    |app: &mut GenesisApp, tx: &mut rune::Tx| {
+                                        if let Some(settings) = app.settings.as_mut() {
+                                            settings.font_picker_open = false;
+                                        }
+                                        tx.request_poll();
+                                    },
+                                ),
+                            ),
+                    )
+                    .child(components::text_field(
+                        "font-filter",
+                        "Filter fonts",
+                        &settings.font_filter,
+                        scale,
+                        font_filter_edit,
+                    ))
+                    .child(list),
+            )
     }
 }
 
-/// A serif section title with a short explanation underneath.
-fn section_intro(title: &'static str, description: impl Into<gpui_kit::SharedString>) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
+/// A labeled field: title, description, then the control.
+fn field(scale: f32, label: &'static str, description: impl Into<String>) -> El {
+    col()
+        .gap(theme::rem(scale, 6.0))
         .child(
-            div()
-                .font_family(theme::SERIF)
-                .text_size(theme::rem(30.))
-                .line_height(theme::rem(32.))
-                .child(title),
+            text(label)
+                .font(theme::body(scale, 12.5, theme::WEIGHT_MEDIUM))
+                .color(theme::ink()),
         )
         .child(
-            div()
-                .text_size(theme::rem(12.5))
-                .line_height(theme::rem(19.))
-                .text_color(theme::muted())
-                .child(description.into()),
+            text(description.into())
+                .wrap()
+                .font(theme::body(scale, 11.0, theme::WEIGHT_REGULAR))
+                .color(theme::faint()),
+        )
+}
+
+/// A serif section title with a short explanation underneath.
+fn section_intro(scale: f32, title: &'static str, description: impl Into<String>) -> El {
+    col()
+        .gap(theme::rem(scale, 8.0))
+        .child(
+            text(title)
+                .font(theme::serif(scale, 30.0, theme::WEIGHT_REGULAR))
+                .color(theme::ink()),
+        )
+        .child(
+            text(description.into())
+                .wrap()
+                .font(theme::body(scale, 12.5, theme::WEIGHT_REGULAR))
+                .color(theme::muted()),
         )
 }

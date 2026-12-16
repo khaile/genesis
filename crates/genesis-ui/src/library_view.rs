@@ -7,10 +7,9 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::Arc,
 };
 
-use gpui_kit::RenderImage;
+use rune::Pixels;
 
 use genesis_core::{db::LibraryEntry, library::Library};
 use genesis_pdf::thumbnails::{Thumbnail, ThumbnailEvents, ThumbnailService};
@@ -52,7 +51,7 @@ pub(crate) struct LibraryView {
     rows: Vec<LibraryEntry>,
     query: String,
     page: usize,
-    covers: HashMap<String, Arc<RenderImage>>,
+    covers: HashMap<String, Pixels>,
     /// Covers requested from the worker and not delivered yet.
     requested: HashSet<String>,
 }
@@ -107,7 +106,7 @@ impl LibraryView {
         (start, end)
     }
 
-    pub(crate) fn cover(&self, document_id: &str) -> Option<&Arc<RenderImage>> {
+    pub(crate) fn cover(&self, document_id: &str) -> Option<&Pixels> {
         self.covers.get(document_id)
     }
 
@@ -153,8 +152,13 @@ impl LibraryView {
         if !self.is_visible(&thumbnail.document_id) {
             return false;
         }
+        let image = Pixels::from_rgba(
+            thumbnail.image.width,
+            thumbnail.image.height,
+            thumbnail.image.rgba.to_vec(),
+        );
         self.requested.remove(&thumbnail.document_id);
-        self.covers.insert(thumbnail.document_id, thumbnail.image);
+        self.covers.insert(thumbnail.document_id, image);
         true
     }
 
@@ -318,20 +322,6 @@ mod tests {
     }
 
     #[test]
-    fn reload_clamps_the_page_when_rows_disappear() {
-        let titles: Vec<String> = (0..25).map(|index| format!("Book {index}")).collect();
-        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
-        let (mut view, covers) = view(&titles);
-        assert!(view.change_page(2));
-
-        covers.entries.borrow_mut().truncate(2);
-        view.reload();
-        assert_eq!(view.page(), 0);
-        assert_eq!(view.rows().len(), 2);
-        assert_eq!(view.page_bounds(), (0, 2));
-    }
-
-    #[test]
     fn reload_at_first_page_returns_to_the_first_page() {
         let titles: Vec<String> = (0..25).map(|index| format!("Book {index}")).collect();
         let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
@@ -350,5 +340,41 @@ mod tests {
         assert_eq!(view.page(), 0);
         assert_eq!(view.page_bounds(), (0, 10));
         assert_eq!(view.rows()[0].document.title, "Book 22");
+    }
+
+    #[test]
+    fn reload_clamps_the_page_when_rows_disappear() {
+        let titles: Vec<String> = (0..25).map(|index| format!("Book {index}")).collect();
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let (mut view, covers) = view(&titles);
+        assert!(view.change_page(2));
+
+        covers.entries.borrow_mut().truncate(2);
+        view.reload();
+        assert_eq!(view.page(), 0);
+        assert_eq!(view.rows().len(), 2);
+        assert_eq!(view.page_bounds(), (0, 2));
+    }
+
+    #[test]
+    fn a_cover_is_kept_only_for_a_visible_document() {
+        let (mut view, _covers) = view(&["Book 0", "Book 1"]);
+        let visible = Thumbnail {
+            document_id: "book-0".into(),
+            image: std::sync::Arc::new(
+                genesis_pdf::RgbaImage::new(1, 1, vec![0, 0, 0, 255]).unwrap(),
+            ),
+        };
+        assert!(view.accept_cover(visible));
+        assert!(view.cover("book-0").is_some());
+
+        let gone = Thumbnail {
+            document_id: "book-9".into(),
+            image: std::sync::Arc::new(
+                genesis_pdf::RgbaImage::new(1, 1, vec![0, 0, 0, 255]).unwrap(),
+            ),
+        };
+        assert!(!view.accept_cover(gone));
+        assert!(view.cover("book-9").is_none());
     }
 }

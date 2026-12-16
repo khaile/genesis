@@ -1,81 +1,16 @@
-//! Application assets: the default GPUI Kit icons plus a few extra ones.
+//! Application assets.
 
-use std::borrow::Cow;
-
-use gpui_kit::{
-    AssetSource, Result, SharedString,
-    assets::{Assets as ComponentAssets, icon_assets},
-};
-
-icon_assets!(
-    ExtraIcons,
-    [
-        Bookmark,
-        BookmarkCheck,
-        Cloud,
-        CloudDownload,
-        Pencil,
-        PlugZap,
-        Search,
-        Trash
-    ]
-);
+use rune::Pixels;
 
 /// The application icon, shown in the About dialog.
-pub(crate) const APP_ICON: &str = "logo/genesis-icon-256.png";
-const APP_ICON_BYTES: &[u8] = include_bytes!(concat!(
+pub(crate) const APP_ICON_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../assets/logo/genesis-icon-256.png"
 ));
 
-pub struct AppAssets;
-
-impl AssetSource for AppAssets {
-    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if path == APP_ICON {
-            return Ok(Some(Cow::Borrowed(APP_ICON_BYTES)));
-        }
-        if let Some(bytes) = ExtraIcons.load(path)? {
-            return Ok(Some(bytes));
-        }
-        ComponentAssets.load(path)
-    }
-
-    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut paths = ComponentAssets.list(path)?;
-        paths.extend(ExtraIcons.list(path)?);
-        if path.is_empty() || APP_ICON.starts_with(path) {
-            paths.push(APP_ICON.into());
-        }
-        paths.sort();
-        paths.dedup();
-        Ok(paths)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extra_icons_resolve() {
-        assert!(AppAssets.load("icons/trash.svg").unwrap().is_some());
-        assert!(AppAssets.load("icons/pencil.svg").unwrap().is_some());
-        assert!(AppAssets.load("icons/search.svg").unwrap().is_some());
-        assert!(AppAssets.load("icons/cloud.svg").unwrap().is_some());
-        assert!(
-            AppAssets
-                .load("icons/cloud-download.svg")
-                .unwrap()
-                .is_some()
-        );
-        assert!(AppAssets.load(APP_ICON).unwrap().is_some());
-        assert!(
-            AppAssets
-                .list("icons/")
-                .unwrap()
-                .iter()
-                .any(|path| path == "icons/trash.svg")
-        );
-    }
+/// Decode the bundled icon into a GPU-ready bitmap.
+pub(crate) fn app_icon() -> Option<Pixels> {
+    let image = image::load_from_memory(APP_ICON_BYTES).ok()?.to_rgba8();
+    let (width, height) = image.dimensions();
+    Some(Pixels::from_rgba(width, height, image.into_raw()))
 }

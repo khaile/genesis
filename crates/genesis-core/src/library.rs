@@ -119,6 +119,13 @@ pub struct LibraryEvents {
     rx: async_mpsc::UnboundedReceiver<LibraryEvent>,
 }
 
+impl LibraryEvents {
+    /// The next event, waiting for it on a plain (non-async) thread.
+    pub fn blocking_next(&mut self) -> Option<LibraryEvent> {
+        self.rx.blocking_recv()
+    }
+}
+
 impl Library {
     /// Open the library and start its sync worker.
     pub fn open(

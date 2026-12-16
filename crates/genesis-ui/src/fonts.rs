@@ -1,7 +1,6 @@
 //! User-adjustable interface typography.
 
 use anyhow::Result;
-use gpui_kit::SharedString;
 
 use crate::theme;
 use genesis_core::preferences::Preferences;
@@ -20,8 +19,8 @@ pub const SIZE_STEP: f32 = 1.0;
 /// The interface font chosen in Settings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontConfig {
-    pub family: SharedString,
-    /// Base font size in pixels; also the window's rem size.
+    pub family: String,
+    /// Base font size in pixels; every design length scales with it.
     pub size: f32,
 }
 
@@ -42,7 +41,6 @@ impl FontConfig {
             .get(KEY_FAMILY)?
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
-            .map(SharedString::from)
             .unwrap_or_else(|| Self::default().family);
         let size = prefs
             .get(KEY_SIZE)?
@@ -53,7 +51,7 @@ impl FontConfig {
     }
 
     pub fn save(&self, prefs: &Preferences) -> Result<()> {
-        prefs.set(KEY_FAMILY, self.family.as_ref())?;
+        prefs.set(KEY_FAMILY, &self.family)?;
         prefs.set(KEY_SIZE, &self.size.to_string())?;
         Ok(())
     }
@@ -65,6 +63,11 @@ impl FontConfig {
             size: (self.size + delta).clamp(MIN_SIZE, MAX_SIZE),
         }
     }
+
+    /// The interface scale: 1.0 at the 16px default.
+    pub fn scale(&self) -> f32 {
+        theme::scale(self.size)
+    }
 }
 
 #[cfg(test)]
@@ -74,7 +77,7 @@ mod tests {
     #[test]
     fn defaults_use_the_bundled_sans_font() {
         let config = FontConfig::default();
-        assert_eq!(config.family.as_ref(), theme::SANS);
+        assert_eq!(config.family.as_str(), theme::SANS);
         assert_eq!(config.size, DEFAULT_SIZE);
     }
 

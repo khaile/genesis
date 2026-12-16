@@ -5,7 +5,6 @@ use std::{
     time::Instant,
 };
 
-use gpui_kit::RenderImage;
 use hayro::{
     RenderCache, RenderSettings,
     hayro_interpret::{InterpreterSettings, TransformExt},
@@ -14,12 +13,12 @@ use hayro::{
 };
 // Direct dependency only to turn on its multithreading feature for hayro;
 // importing the types here keeps the dependency honest.
-use tokio::sync::mpsc as async_mpsc;
 use vello_cpu::{
     Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit, color::palette::css::WHITE,
 };
 
 use crate::{
+    RgbaImage,
     page_layout::{DEFAULT_ASPECT, PageLayout},
     text_flow::TextFlow,
     text_layer::{TextGlyph, extract_text},
@@ -42,7 +41,7 @@ const BITMAP_CACHE_BYTES: usize = 64 * 1024 * 1024;
 pub struct PageTile {
     pub index: u32,
     pub count: u32,
-    pub image: Arc<RenderImage>,
+    pub image: Arc<RgbaImage>,
     /// Vertical span of this tile within the page, as fractions of its height.
     pub top: f32,
     pub bottom: f32,
@@ -132,9 +131,9 @@ pub struct PdfRenderer {
     tx: mpsc::Sender<Command>,
 }
 
-/// The receiving end of render results, owned by an async task.
+/// The receiving end of render results, owned by the app's event pump.
 pub struct PdfEvents {
-    rx: async_mpsc::UnboundedReceiver<RenderOutcome>,
+    rx: mpsc::Receiver<RenderOutcome>,
 }
 
 impl PdfRenderer {
@@ -143,7 +142,7 @@ impl PdfRenderer {
     /// `Send` and because rasterization is CPU-heavy.
     pub fn start() -> (Self, PdfEvents) {
         let (command_tx, command_rx) = mpsc::channel();
-        let (event_tx, event_rx) = async_mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("genesis-pdf".to_string())
             .spawn(move || worker_loop(command_rx, event_tx))
@@ -202,15 +201,13 @@ impl PdfRenderer {
 }
 
 impl PdfEvents {
-    pub async fn next(&mut self) -> Option<RenderOutcome> {
-        self.rx.recv().await
+    /// The next finished piece of work, waiting for it on a plain thread.
+    pub fn recv(&mut self) -> Option<RenderOutcome> {
+        self.rx.recv().ok()
     }
 }
 
-fn worker_loop(
-    commands: mpsc::Receiver<Command>,
-    events: async_mpsc::UnboundedSender<RenderOutcome>,
-) {
+fn worker_loop(commands: mpsc::Receiver<Command>, events: mpsc::Sender<RenderOutcome>) {
     let mut current: Option<LoadedDoc> = None;
     // The tiles the UI last asked for. Renders queued before a scroll or page
     // change are dropped instead of being rasterized for nothing.
@@ -380,21 +377,12 @@ pub(crate) fn render_page_slice<'a>(
     pixmap
 }
 
-/// Convert vello's premultiplied RGBA pixels into the BGRA `RenderImage` GPUI
-/// uploads to the GPU.
-pub(crate) fn render_image_from_rgba(
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-) -> Option<Arc<RenderImage>> {
-    // GPUI uploads BGRA. Copy once, then swap R and B in place: a second
-    // full-size buffer would double the transient memory of every render.
-    let mut bgra = rgba.to_vec();
-    for pixel in bgra.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+/// Wrap vello's premultiplied RGBA pixels in an [`RgbaImage`].
+///
+/// Rendered pages are painted over an opaque white target, so the
+/// premultiplied buffer is already the straight color the UI draws.
+pub(crate) fn rgba_image(width: u32, height: u32, rgba: &[u8]) -> Option<Arc<RgbaImage>> {
+    RgbaImage::new(width, height, rgba.to_vec()).map(Arc::new)
 }
 
 /// Memory-map a PDF file.
@@ -425,7 +413,7 @@ struct LoadedDoc {
 }
 
 struct CachedTile {
-    image: Arc<RenderImage>,
+    image: Arc<RgbaImage>,
     bytes: usize,
 }
 
@@ -536,7 +524,7 @@ impl LoadedDoc {
 
         let pixmap_width = u32::from(pixmap.width());
         let pixmap_height = u32::from(pixmap.height());
-        let image = render_image_from_rgba(pixmap_width, pixmap_height, pixmap.data_as_u8_slice())
+        let image = rgba_image(pixmap_width, pixmap_height, pixmap.data_as_u8_slice())
             .ok_or_else(|| "renderer produced an invalid pixel buffer".to_string())?;
         let bytes = pixmap_width as usize * pixmap_height as usize * 4;
         self.remember_bitmap(
@@ -707,9 +695,8 @@ mod tests {
         assert!(text.is_empty(), "the synthetic page has no text");
         assert_eq!(tile.count, layout.tile_count());
         assert_eq!(tile.index, 0);
-        let size = tile.image.size(0);
-        assert_eq!(size.width.0, 100);
-        assert_eq!(size.height.0, 150);
+        let image = &tile.image;
+        assert_eq!((image.width, image.height), (100, 150));
         let span = layout.tile(0).unwrap();
         assert_eq!(tile.top, span.top);
         assert_eq!(tile.bottom, span.bottom);
@@ -739,10 +726,10 @@ mod tests {
         doc.render_tile(0, 101, 0).unwrap();
         assert_eq!(doc.bitmaps.len(), 1);
         assert!(doc.bitmaps.contains_key(&(0, 101, 0)));
-        let size = doc.bitmaps[&(0, 101, 0)].image.size(0);
+        let size = &doc.bitmaps[&(0, 101, 0)].image;
         assert_eq!(
             doc.bitmap_bytes,
-            u32::from(size.width) as usize * u32::from(size.height) as usize * 4
+            size.width as usize * size.height as usize * 4
         );
     }
 }

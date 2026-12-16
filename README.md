@@ -4,8 +4,8 @@
   <img src="assets/logo/genesis-icon-256.png" width="112" alt="Genesis icon">
 </p>
 
-A quiet, local-first PDF reader built with [GPUI Kit](https://gpui-kit.com) on
-[GPUI](https://gpui.rs), SQLite, and optional Hugging Face Storage Bucket sync.
+A quiet, local-first PDF reader built with [Rune](https://github.com/anomalyco/rune),
+SQLite, and optional Hugging Face Storage Bucket sync.
 macOS and Linux, on x86_64 and arm64.
 
 ![home-macos-arm64](assets/docs/home-macos-arm64.png)
@@ -60,7 +60,7 @@ The project is a Cargo workspace:
 
 - `genesis` (repository root) – the binary entry point that wires services
   together.
-- `crates/genesis-ui` – the GPUI application layer: views, theme, fonts, and
+- `crates/genesis-ui` – the Rune application layer: views, theme, fonts, and
   shared UI state.
 - `crates/genesis-core` – documents, library state, preferences, and bucket
   sync.

@@ -1,48 +1,294 @@
-//! Shared view chrome.
+//! Shared view chrome: the root view and its modal cards.
 
 pub mod library;
 pub mod reader;
 pub mod settings;
 
-use gpui_kit::{SharedString, component::status_bar::StatusBar, div, prelude::*, px};
+use rune::{Cx, El, SurfaceFit, col, el, row, text};
 
-use crate::{app::GenesisApp, theme};
+use crate::{
+    app::{Dialog, GenesisApp},
+    components::{self, ButtonKind},
+    theme,
+};
+
+/// The root view of the Genesis window.
+pub fn view(app: &GenesisApp, _cx: &mut Cx<GenesisApp>) -> El {
+    let content = match app.view {
+        crate::app::View::Library => app.library_view_el(),
+        crate::app::View::Reader => app.reader_view_el(),
+        crate::app::View::Settings => app.settings_view_el(),
+    };
+    let mut root = col()
+        .key("root")
+        .w_full()
+        .h_full()
+        .fill(theme::paper())
+        .on_layout_tx(|app: &mut GenesisApp, [_, _, width, _], tx| app.set_window_width(width, tx))
+        .on_drop_files(|app: &mut GenesisApp, paths, tx| app.import_paths(paths.to_vec(), tx))
+        .child(content);
+    if let Some(dialog) = app.dialog_el() {
+        root = root.child(dialog);
+    }
+    root
+}
 
 impl GenesisApp {
-    /// The thin footer shown at the bottom of every view.
-    pub(crate) fn status_bar(&self, hint: &'static str) -> impl IntoElement {
-        let (text, color) = match &self.status {
-            Some(status) => (
-                status.text.clone(),
-                match status.kind {
-                    crate::app::StatusKind::Info => theme::muted(),
-                    crate::app::StatusKind::Success => theme::success().into(),
-                    crate::app::StatusKind::Error => theme::danger().into(),
-                },
-            ),
-            None => (SharedString::from("Ready"), theme::muted()),
+    /// The modal card over the current view, if one is open.
+    pub(crate) fn dialog_el(&self) -> Option<El> {
+        let scale = self.text_scale();
+        let card = match self.dialog.as_ref()? {
+            Dialog::About => self.about_card(scale),
+            Dialog::Rename { document, input } => self.rename_card(document, input, scale),
+            Dialog::Remove { document } => self.remove_card(document, scale),
         };
-        let has_status = self.status.is_some();
+        Some(
+            el().key("dialog-scrim")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(theme::ink().alpha(0.35))
+                .justify_center()
+                .center_y()
+                .on_press(|_: &mut GenesisApp, _: &mut rune::Tx| {})
+                .child(card),
+        )
+    }
 
-        StatusBar::new()
-            .h(px(32.))
-            .px(px(20.))
-            .left(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().size(px(5.)).rounded_full().bg(if has_status {
-                        color.opacity(0.8)
-                    } else {
-                        theme::faint()
-                    }))
-                    .child(div().text_color(color).child(text)),
+    fn about_card(&self, scale: f32) -> El {
+        let mut body = col()
+            .w(theme::rem(scale, 380.0))
+            .padding(theme::rem(scale, 20.0))
+            .gap(theme::rem(scale, 12.0))
+            .items_center()
+            .radius(theme::rem(scale, 10.0))
+            .fill(theme::surface())
+            .border(1.0, theme::border())
+            .on_press(|_: &mut GenesisApp, _: &mut rune::Tx| {});
+        if let Some(icon) = &self.app_icon {
+            body = body.child(
+                el().w(theme::rem(scale, 96.0))
+                    .h(theme::rem(scale, 96.0))
+                    .pixels_fit(icon, SurfaceFit::Fit),
+            );
+        }
+        body = body
+            .child(
+                text(genesis_core::brand::DISPLAY_NAME)
+                    .font(theme::serif(scale, 30.0, theme::WEIGHT_REGULAR))
+                    .color(theme::ink()),
             )
-            .right(
-                div()
-                    .text_color(theme::faint())
-                    .child(SharedString::from(hint)),
+            .child(
+                text(format!(
+                    "Version {} ({})",
+                    self.update.version, self.update.commit
+                ))
+                .font(theme::body(scale, 12.5, theme::WEIGHT_REGULAR))
+                .color(theme::muted()),
+            )
+            .child(
+                text("A quiet, local-first PDF reader.")
+                    .font(theme::body(scale, 12.5, theme::WEIGHT_REGULAR))
+                    .color(theme::faint()),
+            );
+
+        fn status_text(message: String, color: rune::Color, scale: f32) -> El {
+            text(message)
+                .wrap()
+                .max_w(theme::rem(scale, 300.0))
+                .font(theme::body(scale, 12.5, theme::WEIGHT_REGULAR))
+                .color(color)
+        }
+
+        use crate::update::UpdateStatus;
+        let update_controls: Vec<El> = match &self.update.status {
+            UpdateStatus::Idle => vec![
+                components::button(
+                    "update-check",
+                    "Check for Updates",
+                    ButtonKind::Secondary,
+                    scale,
+                )
+                .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| app.check_for_updates(tx)),
+            ],
+            UpdateStatus::Checking => vec![
+                components::button(
+                    "update-checking",
+                    "Checking for updates…",
+                    ButtonKind::Secondary,
+                    scale,
+                )
+                .opacity(0.5),
+            ],
+            UpdateStatus::UpToDate => vec![
+                status_text(
+                    format!("{} is up to date.", genesis_core::brand::DISPLAY_NAME),
+                    theme::muted(),
+                    scale,
+                ),
+                components::button(
+                    "update-check-again",
+                    "Check Again",
+                    ButtonKind::Secondary,
+                    scale,
+                )
+                .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| app.check_for_updates(tx)),
+            ],
+            UpdateStatus::Available(info) => vec![
+                status_text(
+                    format!("Version {} is available.", info.version),
+                    theme::ink(),
+                    scale,
+                ),
+                components::button(
+                    "update-install",
+                    format!("Update to {}", info.version),
+                    ButtonKind::Primary,
+                    scale,
+                )
+                .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| app.install_update(tx)),
+            ],
+            UpdateStatus::Updating(version) => vec![
+                status_text(
+                    format!("Downloading and installing {version}…"),
+                    theme::muted(),
+                    scale,
+                ),
+                components::button(
+                    "update-installing",
+                    "Updating…",
+                    ButtonKind::Secondary,
+                    scale,
+                )
+                .opacity(0.5),
+            ],
+            UpdateStatus::Ready { version, .. } => vec![
+                status_text(
+                    format!("Version {version} is installed. Restart to use it."),
+                    theme::ink(),
+                    scale,
+                ),
+                components::button("update-restart", "Restart Now", ButtonKind::Primary, scale)
+                    .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| {
+                        app.restart_after_update(tx)
+                    }),
+            ],
+            UpdateStatus::Error(message) => vec![
+                status_text(message.clone(), theme::danger(), scale),
+                components::button("update-retry", "Try Again", ButtonKind::Secondary, scale)
+                    .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| app.check_for_updates(tx)),
+            ],
+        };
+
+        for control in update_controls {
+            body = body.child(control);
+        }
+
+        body.child(
+            components::button("about-close", "Close", ButtonKind::Secondary, scale)
+                .on_press(|app: &mut GenesisApp, _: &mut rune::Tx| app.close_dialog()),
+        )
+    }
+
+    fn rename_card(
+        &self,
+        document: &genesis_core::db::Document,
+        input: &rune::TextEdit,
+        scale: f32,
+    ) -> El {
+        let _ = document;
+        col()
+            .w(theme::rem(scale, 360.0))
+            .padding(theme::rem(scale, 20.0))
+            .gap(theme::rem(scale, 12.0))
+            .radius(theme::rem(scale, 10.0))
+            .fill(theme::surface())
+            .border(1.0, theme::border())
+            .on_press(|_: &mut GenesisApp, _: &mut rune::Tx| {})
+            .child(
+                text("Rename File")
+                    .font(theme::serif(scale, 22.0, theme::WEIGHT_REGULAR))
+                    .color(theme::ink()),
+            )
+            .child(
+                el().w_full()
+                    .h(theme::rem(scale, 32.0))
+                    .px(theme::rem(scale, 8.0))
+                    .center_y()
+                    .radius(theme::rem(scale, 6.0))
+                    .fill(theme::paper())
+                    .border(1.0, theme::border())
+                    .child(
+                        rune::text_input(input, theme::body(scale, 13.0, theme::WEIGHT_REGULAR))
+                            .key("rename-input")
+                            .w_full()
+                            .on_edit(|app: &mut GenesisApp| match app.dialog.as_mut() {
+                                Some(Dialog::Rename { input, .. }) => input,
+                                _ => unreachable!("rename field outside its dialog"),
+                            })
+                            .on_submit(|app: &mut GenesisApp, tx: &mut rune::Tx| {
+                                app.submit_rename(tx)
+                            })
+                            .on_escape(|app: &mut GenesisApp, _: &mut rune::Tx| app.close_dialog()),
+                    ),
+            )
+            .child(
+                row()
+                    .justify_end()
+                    .gap(theme::rem(scale, 8.0))
+                    .child(
+                        components::button("rename-cancel", "Cancel", ButtonKind::Ghost, scale)
+                            .on_press(|app: &mut GenesisApp, _: &mut rune::Tx| app.close_dialog()),
+                    )
+                    .child(
+                        components::button("rename-save", "Save", ButtonKind::Primary, scale)
+                            .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| {
+                                app.submit_rename(tx)
+                            }),
+                    ),
+            )
+    }
+
+    fn remove_card(&self, document: &genesis_core::db::Document, scale: f32) -> El {
+        let title = document.title.clone();
+        let description = if document.remote_key.is_some() {
+            format!("“{title}” will be deleted from this device and from your bucket.")
+        } else {
+            format!("“{title}” will be permanently deleted from this device.")
+        };
+        col()
+            .w(theme::rem(scale, 360.0))
+            .padding(theme::rem(scale, 20.0))
+            .gap(theme::rem(scale, 12.0))
+            .radius(theme::rem(scale, 10.0))
+            .fill(theme::surface())
+            .border(1.0, theme::border())
+            .on_press(|_: &mut GenesisApp, _: &mut rune::Tx| {})
+            .child(
+                text("Remove from library?")
+                    .font(theme::serif(scale, 22.0, theme::WEIGHT_REGULAR))
+                    .color(theme::ink()),
+            )
+            .child(
+                text(description)
+                    .wrap()
+                    .font(theme::body(scale, 12.5, theme::WEIGHT_REGULAR))
+                    .color(theme::muted()),
+            )
+            .child(
+                row()
+                    .justify_end()
+                    .gap(theme::rem(scale, 8.0))
+                    .child(
+                        components::button("remove-cancel", "Cancel", ButtonKind::Ghost, scale)
+                            .on_press(|app: &mut GenesisApp, _: &mut rune::Tx| app.close_dialog()),
+                    )
+                    .child(
+                        components::button("remove-confirm", "Remove", ButtonKind::Primary, scale)
+                            .fill(theme::danger())
+                            .border(1.0, theme::danger())
+                            .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| {
+                                app.submit_remove(tx)
+                            }),
+                    ),
             )
     }
 }

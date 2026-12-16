@@ -6,11 +6,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use gpui_kit::RenderImage;
 use hayro::{RenderCache, RenderSettings, hayro_interpret::InterpreterSettings, hayro_syntax::Pdf};
-use tokio::sync::mpsc as async_mpsc;
 
-use crate::pdf::{render_image_from_rgba, render_page_slice};
+use crate::{
+    RgbaImage,
+    pdf::{render_page_slice, rgba_image},
+};
 
 /// Rendered width of a cover. Displayed at ~46×56 logical pixels, so this
 /// leaves room for 2× displays.
@@ -19,7 +20,7 @@ const THUMBNAIL_WIDTH: u32 = 160;
 #[derive(Clone)]
 pub struct Thumbnail {
     pub document_id: String,
-    pub image: Arc<RenderImage>,
+    pub image: Arc<RgbaImage>,
 }
 
 enum Request {
@@ -38,13 +39,13 @@ pub struct ThumbnailService {
 
 /// Results produced by the thumbnail worker.
 pub struct ThumbnailEvents {
-    rx: async_mpsc::UnboundedReceiver<Thumbnail>,
+    rx: mpsc::Receiver<Thumbnail>,
 }
 
 impl ThumbnailService {
     pub fn start() -> (Self, ThumbnailEvents) {
         let (request_tx, request_rx) = mpsc::channel();
-        let (event_tx, event_rx) = async_mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("genesis-thumbnails".to_string())
             .spawn(move || worker(request_rx, event_tx))
@@ -62,12 +63,13 @@ impl ThumbnailService {
 }
 
 impl ThumbnailEvents {
-    pub async fn next(&mut self) -> Option<Thumbnail> {
-        self.rx.recv().await
+    /// The next cover, waiting for it on a plain (non-async) thread.
+    pub fn blocking_next(&mut self) -> Option<Thumbnail> {
+        self.rx.recv().ok()
     }
 }
 
-fn worker(requests: mpsc::Receiver<Request>, events: async_mpsc::UnboundedSender<Thumbnail>) {
+fn worker(requests: mpsc::Receiver<Request>, events: mpsc::Sender<Thumbnail>) {
     while let Ok(Request::Load {
         document_id,
         path,
@@ -87,12 +89,11 @@ fn worker(requests: mpsc::Receiver<Request>, events: async_mpsc::UnboundedSender
     }
 }
 
-fn load_thumbnail(path: &Path, cache_path: &Path) -> Result<Arc<RenderImage>> {
+fn load_thumbnail(path: &Path, cache_path: &Path) -> Result<Arc<RgbaImage>> {
     if cache_path.exists()
         && let Ok(cached) = load_cached(cache_path)
     {
-        let size = cached.size(0);
-        let aspect = u32::from(size.height) as f32 / u32::from(size.width).max(1) as f32;
+        let aspect = cached.aspect();
         // Covers cached by older builds for a very tall first page are a
         // sliver; regenerate those.
         if aspect <= 8.0 {
@@ -134,7 +135,7 @@ fn load_thumbnail(path: &Path, cache_path: &Path) -> Result<Arc<RenderImage>> {
         ),
         0.0,
     );
-    let image = render_image_from_rgba(
+    let image = rgba_image(
         pixmap.width() as u32,
         pixmap.height() as u32,
         pixmap.data_as_u8_slice(),
@@ -154,11 +155,10 @@ fn load_thumbnail(path: &Path, cache_path: &Path) -> Result<Arc<RenderImage>> {
     Ok(image)
 }
 
-fn load_cached(path: &Path) -> Result<Arc<RenderImage>> {
+fn load_cached(path: &Path) -> Result<Arc<RgbaImage>> {
     let bytes = std::fs::read(path)?;
     let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?;
     let rgba = decoded.to_rgba8();
     let (width, height) = rgba.dimensions();
-    render_image_from_rgba(width, height, rgba.as_raw())
-        .ok_or_else(|| anyhow!("invalid cached thumbnail"))
+    rgba_image(width, height, rgba.as_raw()).ok_or_else(|| anyhow!("invalid cached thumbnail"))
 }

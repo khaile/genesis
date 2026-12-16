@@ -3,18 +3,16 @@ name = "genesis-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The GPUI application layer for Genesis"
+description = "The Rune application layer for Genesis"
 
 [dependencies]
 anyhow.workspace = true
 genesis-core = { path = "../genesis-core" }
 genesis-pdf = { path = "../genesis-pdf" }
-gpui-kit.workspace = true
-rfd.workspace = true
+image.workspace = true
+rune.workspace = true
 semver.workspace = true
 serde.workspace = true
 sha2.workspace = true
-tokio.workspace = true
 tracing.workspace = true
 ureq.workspace = true
-urlencoding.workspace = true

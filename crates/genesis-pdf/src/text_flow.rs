@@ -171,6 +171,15 @@ fn break_between(previous: &TextGlyph, glyph: &TextGlyph) -> Option<Kind> {
     }
 }
 
+/// The break character implied between two adjacent glyphs, if any: a
+/// newline when the glyph moves to another line, a space across a word gap.
+pub fn inferred_break(previous: &TextGlyph, glyph: &TextGlyph) -> Option<char> {
+    break_between(previous, glyph).map(|kind| match kind {
+        Kind::Line => '\n',
+        Kind::Space | Kind::Text => ' ',
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

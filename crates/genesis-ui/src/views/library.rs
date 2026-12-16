@@ -1,219 +1,187 @@
 //! The library: every PDF this reader knows about.
 
-use std::cell::Cell;
-
-use gpui_kit::{
-    ClickEvent, Context, Div, Focusable as _, ImageSource, ObjectFit, Stateful, Window,
-    assets::IconName,
-    component::{
-        Disableable as _, Icon, Sizable as _, WindowExt as _,
-        button::{Button, ButtonVariant, ButtonVariants as _},
-        dialog::DialogFooter,
-        input::{Input, InputEvent, InputState},
-        scroll::ScrollableElement as _,
-    },
-    div, img,
-    prelude::*,
-    px, relative,
-};
+use rune::{Cursor, El, SurfaceFit, col, el, row, text};
 
 use genesis_core::brand;
 
 use crate::{
-    app::{GenesisApp, View},
-    components::eyebrow,
+    app::GenesisApp,
+    components::{self, ButtonKind},
     theme,
 };
 
 impl GenesisApp {
-    pub(crate) fn render_library(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn library_view_el(&self) -> El {
+        let scale = self.text_scale();
         let syncing = self.sync_running;
         let has_bucket = !self.bucket_config.bucket.is_empty();
 
-        let mut page = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(self.library_header(syncing, has_bucket, cx));
+        let mut page = col()
+            .key("library")
+            .grow(1.0)
+            .min_h(0.0)
+            .child(self.library_header(syncing, has_bucket));
 
         if self.library_view.has_entries() || !self.library_view.query().is_empty() {
             page = page.child(self.library_search_bar());
         }
 
         if self.library_view.rows().is_empty() {
-            page = page.child(self.empty_library(cx));
+            page = page.child(self.empty_library());
         } else {
             let (start, end) = self.library_view.page_bounds();
-            let mut list = div()
-                .id(format!("library-list-{}", self.library_view.page()))
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scrollbar()
-                .px(px(48.))
-                .pb(px(40.));
+            let mut list =
+                components::scroll_column(format!("library-list-{}", self.library_view.page()))
+                    .px(theme::rem(scale, 48.0))
+                    .pb(theme::rem(scale, 40.0));
             for index in start..end {
-                list = list.child(self.library_row(index, cx));
+                list = list.child(self.library_row(index));
             }
-            page = page.child(list).child(self.library_pagination(cx));
+            page = page.child(list).child(self.library_pagination());
         }
 
-        page.child(self.status_bar("⌘O open · ⌘S sync · ⌘, settings · drop a PDF anywhere"))
+        page.child(components::status_bar(
+            self,
+            "⌘O open · ⌘S sync · ⌘, settings · drop a PDF anywhere",
+        ))
     }
 
     /// Previous/next controls for the library, ten documents at a time.
-    fn library_pagination(&mut self, cx: &mut Context<Self>) -> Div {
+    fn library_pagination(&self) -> El {
+        let scale = self.text_scale();
         let pages = self.library_view.page_count();
         if pages <= 1 {
-            return div();
+            return el();
         }
         let (start, end) = self.library_view.page_bounds();
         let page = self.library_view.page();
-
-        div()
-            .flex()
-            .items_center()
+        let previous = components::button(
+            "library-previous-page",
+            "‹ Previous",
+            ButtonKind::Ghost,
+            scale,
+        )
+        .opacity(if page == 0 { 0.35 } else { 1.0 })
+        .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| {
+            app.change_library_page(-1);
+            app.reload_library();
+            tx.request_poll();
+        });
+        let next = components::button("library-next-page", "Next ›", ButtonKind::Ghost, scale)
+            .opacity(if page + 1 >= pages { 0.35 } else { 1.0 })
+            .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| {
+                app.change_library_page(1);
+                app.reload_library();
+                tx.request_poll();
+            });
+        row()
+            .key("library-pagination")
+            .w_full()
+            .px(theme::rem(scale, 48.0))
+            .py(theme::rem(scale, 12.0))
             .justify_between()
-            .px(px(48.))
-            .py(px(12.))
-            .border_t_1()
-            .border_color(theme::border())
+            .center_y()
+            .border_sides([1.0, 0.0, 0.0, 0.0], theme::border())
             .child(
-                div()
-                    .text_size(theme::rem(11.5))
-                    .text_color(theme::faint())
-                    .child(format!(
-                        "Showing {}–{} of {}",
-                        start + 1,
-                        end,
-                        self.library_view.rows().len()
-                    )),
+                text(format!(
+                    "Showing {}–{} of {}",
+                    start + 1,
+                    end,
+                    self.library_view.rows().len()
+                ))
+                .font(theme::body(scale, 11.5, theme::WEIGHT_REGULAR))
+                .color(theme::faint()),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
+                row()
+                    .center_y()
+                    .gap(theme::rem(scale, 12.0))
+                    .child(previous)
                     .child(
-                        Button::new("library-previous-page")
-                            .ghost()
-                            .icon(IconName::ChevronLeft)
-                            .label("Previous")
-                            .disabled(page == 0)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                this.change_library_page(-1, cx);
-                            })),
+                        text(format!("Page {} of {pages}", page + 1))
+                            .font(theme::body(scale, 11.5, theme::WEIGHT_REGULAR))
+                            .color(theme::muted()),
                     )
-                    .child(
-                        div()
-                            .text_size(theme::rem(11.5))
-                            .text_color(theme::muted())
-                            .child(format!("Page {} of {pages}", page + 1)),
-                    )
-                    .child(
-                        Button::new("library-next-page")
-                            .ghost()
-                            .label("Next")
-                            .disabled(page + 1 >= pages)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                this.change_library_page(1, cx);
-                            }))
-                            .icon(IconName::ChevronRight),
-                    ),
+                    .child(next),
             )
     }
 
-    fn library_header(&mut self, syncing: bool, has_bucket: bool, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
+    fn library_header(&self, syncing: bool, has_bucket: bool) -> El {
+        let scale = self.text_scale();
+        let title_row = row().center_y().gap(theme::rem(scale, 12.0)).child(
+            text(brand::DISPLAY_NAME)
+                .font(theme::serif(scale, 42.0, theme::WEIGHT_REGULAR))
+                .color(theme::ink()),
+        );
+
+        let mut actions = row()
+            .center_y()
+            .gap(theme::rem(scale, 8.0))
+            .child(
+                components::button("library-open", "Open PDF", ButtonKind::Ghost, scale)
+                    .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| app.pick_pdf(tx)),
+            )
+            .child(
+                components::button(
+                    "library-sync",
+                    if syncing { "Syncing…" } else { "Sync bucket" },
+                    ButtonKind::Ghost,
+                    scale,
+                )
+                .opacity(if syncing { 0.5 } else { 1.0 })
+                .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| app.start_sync(tx)),
+            )
+            .child(
+                components::button("library-settings", "Settings", ButtonKind::Ghost, scale)
+                    .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| app.open_settings(tx)),
+            );
+        // The menu bar is macOS-only, so other platforms keep a button.
+        if !cfg!(target_os = "macos") {
+            actions = actions.child(
+                components::icon_button(
+                    "library-about",
+                    "ⓘ",
+                    format!("About {}", brand::DISPLAY_NAME),
+                    ButtonKind::Ghost,
+                    scale,
+                )
+                .on_press(|app: &mut GenesisApp, _: &mut rune::Tx| app.show_about()),
+            );
+        }
+
+        row()
+            .key("library-header")
+            .w_full()
+            .px(theme::rem(scale, 48.0))
+            .pt(theme::rem(scale, 38.0))
+            .pb(theme::rem(scale, 22.0))
+            .justify_between()
             .items_end()
-            .justify_between()
-            .px(px(48.))
-            .pt(px(38.))
-            .pb(px(22.))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .font_family(theme::SERIF)
-                            .text_size(theme::rem(42.))
-                            .line_height(theme::rem(44.))
-                            .child(brand::DISPLAY_NAME),
-                    )
-                    .child(eyebrow("A quiet place to read PDFs")),
+                col()
+                    .gap(theme::rem(scale, 4.0))
+                    .child(title_row)
+                    .child(components::eyebrow("A quiet place to read PDFs", scale)),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
+                col()
                     .items_end()
-                    .gap_2()
+                    .gap(theme::rem(scale, 8.0))
+                    .child(actions)
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("library-open")
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .icon(IconName::FolderOpen)
-                                    .label("Open PDF")
-                                    .on_click(cx.listener(Self::on_open_click)),
-                            )
-                            .child(
-                                Button::new("library-sync")
-                                    .ghost()
-                                    .when(!syncing, |this| this.cursor_pointer())
-                                    .icon(IconName::RefreshCw)
-                                    .label(if syncing { "Syncing…" } else { "Sync bucket" })
-                                    .loading(syncing)
-                                    .disabled(syncing)
-                                    .on_click(cx.listener(Self::on_sync_click)),
-                            )
-                            .child(
-                                Button::new("library-settings")
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .icon(IconName::Settings)
-                                    .label("Settings")
-                                    .on_click(cx.listener(Self::on_settings_click)),
-                            )
-                            // The menu bar is macOS-only, so Linux keeps a button.
-                            .when(!cfg!(target_os = "macos"), |this| {
-                                this.child(
-                                    Button::new("library-about")
-                                        .ghost()
-                                        .cursor_pointer()
-                                        .icon(IconName::Info)
-                                        .tooltip(format!("About {}", brand::DISPLAY_NAME))
-                                        .accessibility_label(format!(
-                                            "About {}",
-                                            brand::DISPLAY_NAME
-                                        ))
-                                        .on_click(cx.listener(Self::on_about_click)),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme::rem(11.))
-                            .text_color(theme::faint())
-                            .child(if has_bucket {
-                                self.bucket_config.bucket_id()
-                            } else {
-                                "No bucket connected".to_string()
-                            }),
+                        text(if has_bucket {
+                            self.bucket_config.bucket_id()
+                        } else {
+                            "No bucket connected".to_string()
+                        })
+                        .font(theme::body(scale, 11.0, theme::WEIGHT_REGULAR))
+                        .color(theme::faint()),
                     ),
             )
     }
 
-    fn library_row(&self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn library_row(&self, index: usize) -> El {
+        let scale = self.text_scale();
         let entry = &self.library_view.rows()[index];
         let document = &entry.document;
         let reading = entry.reading;
@@ -239,447 +207,213 @@ impl GenesisApp {
         } else {
             meta
         };
-        div()
-            .id(document.id.clone())
-            .flex()
+        let cover = match self.library_view.cover(&document.id) {
+            Some(image) => el().w_full().h_full().pixels_fit(image, SurfaceFit::Fit),
+            None => pdf_file_icon(),
+        };
+        row()
+            .key(document.id.clone())
             .items_center()
-            .gap(px(20.))
-            .py(px(18.))
-            .px(px(4.))
-            .border_b_1()
-            .border_color(theme::border())
-            .cursor_pointer()
-            .hover(|style| style.bg(theme::surface()))
-            .on_click(cx.listener(
-                move |this: &mut GenesisApp,
-                      _: &ClickEvent,
-                      window: &mut Window,
-                      cx: &mut Context<GenesisApp>| {
-                    this.open_document_by_id(&open_id, window, cx);
-                },
-            ))
+            .gap(theme::rem(scale, 20.0))
+            .py(theme::rem(scale, 18.0))
+            .px(theme::rem(scale, 4.0))
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme::border())
+            .cursor(Cursor::Pointer)
+            .hover(theme::surface())
+            .on_press(move |app: &mut GenesisApp, tx: &mut rune::Tx| {
+                app.open_document_by_id(&open_id, tx);
+            })
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(48.))
-                    .h(px(64.))
-                    .rounded(px(3.))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(theme::border())
-                    .bg(theme::surface())
-                    .child(match self.library_view.cover(&document.id) {
-                        Some(image) => img(ImageSource::Render(image.clone()))
-                            .object_fit(ObjectFit::Contain)
-                            .w_full()
-                            .h_full()
-                            .into_any_element(),
-                        None => pdf_file_icon().into_any_element(),
-                    }),
+                el().w(theme::rem(scale, 48.0))
+                    .h(theme::rem(scale, 64.0))
+                    .radius(theme::rem(scale, 3.0))
+                    .clip_soft(0.0)
+                    .border(1.0, theme::border())
+                    .fill(theme::surface())
+                    .child(cover),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .gap_1()
+                col()
+                    .grow(1.0)
+                    .gap(theme::rem(scale, 4.0))
                     .child(
-                        div()
-                            .font_family(theme::SERIF)
-                            .text_size(theme::rem(23.))
-                            .line_height(theme::rem(26.))
-                            .child(document.title.clone()),
+                        text(document.title.clone())
+                            .font(theme::serif(scale, 23.0, theme::WEIGHT_REGULAR))
+                            .color(theme::ink())
+                            .truncate(),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .text_size(theme::rem(12.))
-                            .text_color(theme::muted())
-                            .child(meta),
+                        row().center_y().gap(theme::rem(scale, 12.0)).child(
+                            text(meta)
+                                .font(theme::body(scale, 12.0, theme::WEIGHT_REGULAR))
+                                .color(theme::muted()),
+                        ),
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
+                row()
+                    .center_y()
+                    .gap(theme::rem(scale, 16.0))
                     .child(
-                        div()
-                            .w(px(84.))
-                            .h(px(3.))
-                            .rounded_full()
-                            .bg(theme::border())
+                        el().w(theme::rem(scale, 84.0))
+                            .h(theme::rem(scale, 3.0))
+                            .radius(theme::rem(scale, 2.0))
+                            .fill(theme::border())
                             .child(
-                                div()
-                                    .h_full()
-                                    .rounded_full()
-                                    .w(relative(progress))
-                                    .bg(theme::accent()),
+                                el().h_full()
+                                    .radius(theme::rem(scale, 2.0))
+                                    .w(theme::rem(scale, 84.0) * progress)
+                                    .fill(theme::accent()),
                             ),
                     )
                     .child(
-                        Button::new(format!("rename-{rename_id}"))
-                            .ghost()
-                            .small()
-                            .cursor_pointer()
-                            .icon(IconName::Pencil)
-                            .tooltip("Rename File")
-                            .accessibility_label("Rename File")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.confirm_rename_document(rename_id.clone(), window, cx);
-                            })),
+                        components::icon_button(
+                            format!("rename-{rename_id}"),
+                            "✎",
+                            "Rename File",
+                            ButtonKind::Ghost,
+                            scale,
+                        )
+                        .on_press(
+                            move |app: &mut GenesisApp, _: &mut rune::Tx| {
+                                app.confirm_rename_document(&rename_id)
+                            },
+                        ),
                     )
                     .child(
-                        Button::new(format!("remove-{document_id}"))
-                            .ghost()
-                            .small()
-                            .cursor_pointer()
-                            .icon(IconName::Trash)
-                            .tooltip("Remove from library")
-                            .accessibility_label("Remove from library")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.confirm_remove_document(document_id.clone(), window, cx);
-                            })),
+                        components::icon_button(
+                            format!("remove-{document_id}"),
+                            "✕",
+                            "Remove from library",
+                            ButtonKind::Ghost,
+                            scale,
+                        )
+                        .on_press(
+                            move |app: &mut GenesisApp, _: &mut rune::Tx| {
+                                app.confirm_remove_document(&document_id)
+                            },
+                        ),
                     )
                     .child(
-                        Icon::new(IconName::ChevronRight)
-                            .small()
-                            .text_color(theme::faint()),
+                        text("›")
+                            .font(theme::body(scale, 14.0, theme::WEIGHT_REGULAR))
+                            .color(theme::faint()),
                     ),
             )
     }
 
     /// Title search shown above the document list.
-    fn library_search_bar(&mut self) -> Div {
-        div().px(px(48.)).pb(px(14.)).child(
-            Input::new(&self.library_search)
-                .cleanable(true)
-                .prefix(
-                    Icon::new(IconName::Search)
-                        .small()
-                        .text_color(theme::faint()),
-                )
-                .w(px(360.)),
-        )
+    fn library_search_bar(&self) -> El {
+        let scale = self.text_scale();
+        row()
+            .px(theme::rem(scale, 48.0))
+            .pb(theme::rem(scale, 14.0))
+            .child(
+                el().w(theme::rem(scale, 360.0))
+                    .child(components::text_field(
+                        "library-search",
+                        "Search titles",
+                        &self.library_search,
+                        scale,
+                        |app: &mut GenesisApp| &mut app.library_search,
+                    )),
+            )
     }
 
-    fn empty_library(&mut self, cx: &mut Context<Self>) -> Div {
+    fn empty_library(&self) -> El {
+        let scale = self.text_scale();
         if !self.library_view.query().trim().is_empty() {
-            return div()
-                .flex()
-                .flex_col()
-                .flex_1()
+            return col()
+                .grow(1.0)
                 .items_center()
                 .justify_center()
-                .gap_3()
-                .px(px(48.))
+                .gap(theme::rem(scale, 12.0))
+                .px(theme::rem(scale, 48.0))
                 .child(
-                    div()
-                        .font_family(theme::SERIF)
-                        .text_size(theme::rem(30.))
-                        .line_height(theme::rem(34.))
-                        .text_color(theme::ink())
-                        .child(format!(
-                            "No titles match “{}”.",
-                            self.library_view.query().trim()
-                        )),
+                    text(format!(
+                        "No titles match “{}”.",
+                        self.library_view.query().trim()
+                    ))
+                    .font(theme::serif(scale, 30.0, theme::WEIGHT_REGULAR))
+                    .color(theme::ink()),
                 )
                 .child(
-                    div()
-                        .text_size(theme::rem(13.5))
-                        .text_color(theme::muted())
-                        .child("Try a shorter search or clear the field."),
+                    text("Try a shorter search or clear the field.")
+                        .font(theme::body(scale, 13.5, theme::WEIGHT_REGULAR))
+                        .color(theme::muted()),
                 );
         }
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
+        col()
+            .grow(1.0)
             .items_center()
             .justify_center()
-            .gap_5()
-            .px(px(48.))
+            .gap(theme::rem(scale, 20.0))
+            .px(theme::rem(scale, 48.0))
             .child(
-                div()
-                    .font_family(theme::SERIF)
-                    .text_size(theme::rem(34.))
-                    .line_height(theme::rem(38.))
-                    .text_color(theme::ink())
-                    .child("Your reading room is empty."),
+                text("Your reading room is empty.")
+                    .font(theme::serif(scale, 34.0, theme::WEIGHT_REGULAR))
+                    .color(theme::ink()),
             )
             .child(
-                div()
-                    .max_w(px(420.))
-                    .text_center()
-                    .text_size(theme::rem(13.5))
-                    .line_height(theme::rem(21.))
-                    .text_color(theme::muted())
-                    .child(
-                        "Open a PDF from your computer, or connect a Hugging Face bucket to \
-                         bring your library along.",
-                    ),
+                text(
+                    "Open a PDF from your computer, or connect a Hugging Face bucket to \
+                     bring your library along.",
+                )
+                .max_w(theme::rem(scale, 420.0))
+                .wrap()
+                .font(theme::body(scale, 13.5, theme::WEIGHT_REGULAR))
+                .color(theme::muted()),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
+                row()
+                    .center_y()
+                    .gap(theme::rem(scale, 12.0))
                     .child(
-                        Button::new("empty-open")
-                            .primary()
-                            .cursor_pointer()
-                            .icon(IconName::FolderOpen)
-                            .label("Open a PDF")
-                            .on_click(cx.listener(Self::on_open_click)),
+                        components::button("empty-open", "Open a PDF", ButtonKind::Primary, scale)
+                            .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| app.pick_pdf(tx)),
                     )
                     .child(
-                        Button::new("empty-settings")
-                            .cursor_pointer()
-                            .icon(IconName::Cloud)
-                            .label("Connect a bucket")
-                            .on_click(cx.listener(Self::on_settings_click)),
+                        components::button(
+                            "empty-settings",
+                            "☁ Connect a bucket",
+                            ButtonKind::Secondary,
+                            scale,
+                        )
+                        .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| app.open_settings(tx)),
                     ),
             )
-    }
-
-    pub(crate) fn open_document_by_id(
-        &mut self,
-        document_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(entry) = self
-            .library_view
-            .rows()
-            .iter()
-            .find(|entry| entry.document.id == document_id)
-        else {
-            return;
-        };
-        let document = entry.document.clone();
-        self.open_document(document, window, cx);
-    }
-
-    pub(crate) fn on_open_click(
-        &mut self,
-        _: &ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.pick_pdf(window, cx);
-    }
-
-    pub(crate) fn on_sync_click(
-        &mut self,
-        _: &ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.start_sync(window, cx);
-    }
-
-    pub(crate) fn on_settings_click(
-        &mut self,
-        _: &ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_settings(window, cx);
-    }
-
-    pub(crate) fn on_about_click(
-        &mut self,
-        _: &ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_about(window, cx);
-    }
-
-    /// Ask before deleting a document's local copy.
-    pub(crate) fn confirm_rename_document(
-        &mut self,
-        document_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(entry) = self
-            .library_view
-            .rows()
-            .iter()
-            .find(|entry| entry.document.id == document_id)
-        else {
-            return;
-        };
-        let document = entry.document.clone();
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(document.title.clone()));
-        let initial_focus = Cell::new(true);
-        let app = cx.entity();
-
-        let enter_document = document.clone();
-        cx.subscribe_in(
-            &input,
-            window,
-            move |this, input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    let value = input.read(cx).value().to_string();
-                    this.rename_document_now(&enter_document, &value, cx);
-                    window.close_dialog(cx);
-                }
-            },
-        )
-        .detach();
-
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if initial_focus.replace(false) {
-                input.focus_handle(cx).focus(window, cx);
-                input.update(cx, |input, cx| input.select_all(window, cx));
-            }
-            let ok_input = input.clone();
-            let ok_document = document.clone();
-            let ok_app = app.clone();
-            let save_input = input.clone();
-            let save_document = document.clone();
-            let save_app = app.clone();
-            dialog
-                .title("Rename File")
-                .close_button(false)
-                .child(Input::new(&input))
-                .footer(
-                    DialogFooter::new().child(
-                        Button::new("rename-save")
-                            .label("Save")
-                            .icon(IconName::Check)
-                            .primary()
-                            .on_click(move |_, window, cx| {
-                                let value = save_input.read(cx).value().to_string();
-                                save_app.update(cx, |this, cx| {
-                                    this.rename_document_now(&save_document, &value, cx)
-                                });
-                                window.close_dialog(cx);
-                            }),
-                    ),
-                )
-                .on_ok(move |_, _, cx| {
-                    let value = ok_input.read(cx).value().to_string();
-                    ok_app.update(cx, |this, cx| {
-                        this.rename_document_now(&ok_document, &value, cx)
-                    });
-                    true
-                })
-        });
-    }
-
-    pub(crate) fn confirm_remove_document(
-        &mut self,
-        document_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(entry) = self
-            .library_view
-            .rows()
-            .iter()
-            .find(|entry| entry.document.id == document_id)
-        else {
-            return;
-        };
-        let document = entry.document.clone();
-        let title = document.title.clone();
-        let synced = document.remote_key.is_some();
-        let app = cx.entity();
-
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let app = app.clone();
-            let document = document.clone();
-            let title = title.clone();
-            let description = if synced {
-                format!("“{title}” will be deleted from this device and from your bucket.")
-            } else {
-                format!("“{title}” will be permanently deleted from this device.")
-            };
-            alert
-                .title("Remove from library?")
-                .description(description)
-                .confirm()
-                .ok_text("Remove")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    let document = document.clone();
-                    app.update(cx, |this, cx| this.remove_document_now(&document, cx));
-                    true
-                })
-        });
-    }
-
-    pub(crate) fn on_back_click(
-        &mut self,
-        _: &ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.back_to_library(window, cx);
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn go_library(&mut self, cx: &mut Context<Self>) {
-        self.view = View::Library;
-        self.reader = None;
-        self.reload_library();
-        cx.notify();
     }
 }
 
 /// A tiny document icon: a page with a bookmark ribbon and a few text lines.
-fn pdf_file_icon() -> Div {
-    div()
-        .relative()
-        .w(px(19.))
-        .h(px(24.))
-        .rounded(px(2.))
-        .bg(theme::surface())
-        .border_1()
-        .border_color(theme::ink().opacity(0.35))
+fn pdf_file_icon() -> El {
+    el().w(19.0)
+        .h(24.0)
+        .radius(2.0)
+        .fill(theme::surface())
+        .border(1.0, theme::ink().alpha(0.35))
         .child(
-            div()
-                .absolute()
-                .top(px(0.))
-                .right(px(3.))
-                .w(px(5.))
-                .h(px(10.))
-                .bg(theme::accent()),
+            el().pin(Some(0.0), None, Some(3.0), None)
+                .w(5.0)
+                .h(10.0)
+                .fill(theme::accent()),
         )
         .child(
-            div()
-                .absolute()
-                .top(px(11.))
-                .left(px(3.))
-                .w(px(8.))
-                .h(px(1.5))
-                .bg(theme::ink().opacity(0.45)),
+            el().pin(None, Some(11.0), None, None)
+                .w(8.0)
+                .h(1.5)
+                .fill(theme::ink().alpha(0.45)),
         )
         .child(
-            div()
-                .absolute()
-                .top(px(15.))
-                .left(px(3.))
-                .w(px(11.))
-                .h(px(1.5))
-                .bg(theme::ink().opacity(0.3)),
+            el().pin(None, Some(15.0), None, None)
+                .w(11.0)
+                .h(1.5)
+                .fill(theme::ink().alpha(0.3)),
         )
         .child(
-            div()
-                .absolute()
-                .top(px(19.))
-                .left(px(3.))
-                .w(px(6.))
-                .h(px(1.5))
-                .bg(theme::ink().opacity(0.2)),
+            el().pin(None, Some(19.0), None, None)
+                .w(6.0)
+                .h(1.5)
+                .fill(theme::ink().alpha(0.2)),
         )
 }

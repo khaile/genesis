@@ -1,444 +1,206 @@
 //! The page reader.
 
-use std::{collections::HashSet, rc::Rc, sync::Arc};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
-use gpui_kit::{
-    Axis, Bounds, Canvas, ClickEvent, Context, Corners, CursorStyle, DispatchPhase, Div,
-    DragMoveEvent, Entity, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, RenderImage, Window,
-    assets::IconName,
-    base::{HandleEdge, ResizeHandleState, resize_handle},
-    canvas,
-    component::{
-        Disableable as _, Icon, Selectable as _, Sizable as _,
-        button::{Button, ButtonVariants as _},
-        input::Input,
-        scroll::ScrollableElement as _,
-        spinner::Spinner,
-        tab::{Tab, TabBar},
-    },
-    div, fill, point,
-    prelude::*,
-    px, size, white,
+use rune::{
+    Cursor, Drag, El, Key, KeyEvent, Phase, ScrollPos, ScrollSpec, SurfaceFit, TextHighlight, Tx,
+    col, el, positioned_text, row, text, text_input,
 };
 
 use crate::{
-    app::{GenesisApp, READER_PADDING, SidebarTab},
-    components::eyebrow,
+    app::{GenesisApp, ReaderState, SidebarTab},
+    components::{self, ButtonKind},
     theme,
 };
-use genesis_core::db::Bookmark;
-use genesis_pdf::{text_layer::TextGlyph, toc::TocEntry};
+use genesis_pdf::toc::TocEntry;
+
+fn find_edit(app: &mut GenesisApp) -> &mut rune::TextEdit {
+    &mut app
+        .reader
+        .as_mut()
+        .expect("find field outside the reader")
+        .find
+        .as_mut()
+        .expect("find field outside the find bar")
+        .input
+}
 
 impl GenesisApp {
-    pub(crate) fn render_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn reader_view_el(&self) -> El {
+        let scale = self.text_scale();
         let Some(reader) = self.reader.as_ref() else {
-            return div();
+            return el();
         };
-        let title = reader.document.title.clone();
-        let file_name = reader.document.file_name.clone();
-        let page = reader.page;
-        let page_count = reader.page_count;
-        let zoom = reader.zoom;
-        let tiles = reader.tiles.clone();
-        let spans: Vec<(f32, f32)> = reader.layout.spans().collect();
-        let text = reader.text.clone();
-        let selection = reader.selection.map(|selection| selection.range());
-        let selection_head = reader.selection.map(|selection| selection.head);
-        let selecting = reader.selecting;
-        let marks = PageMarks {
-            selection,
-            matches: reader
-                .find
-                .as_ref()
-                .map(|find| {
-                    find.matches
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, matched)| matched.page == page)
-                        .map(|(index, matched)| {
-                            (matched.start, matched.end, Some(index) == find.current)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-        };
-        let display_width = reader.display_width;
-        let display_height = reader.display_height;
-        let loading = reader.loading;
-        let error = reader.error.clone();
-        let bookmarks = reader.bookmarks.clone();
-        let toc = reader.toc.clone();
-        let sidebar_tab = reader.sidebar_tab;
-        let show_sidebar = reader.show_sidebar;
-        let stored_sidebar_width = reader.sidebar_width;
-        let scroll_id = format!("reader-scroll-{page}");
-        let is_bookmarked = bookmarks.iter().any(|bookmark| bookmark.page == page);
-
-        let viewport = f32::from(window.bounds().size.width);
-        let sidebar_width = if show_sidebar {
-            stored_sidebar_width
+        let sidebar = if reader.show_sidebar {
+            Some(self.sidebar(reader, scale))
         } else {
-            0.0
+            None
         };
-        let placeholder_width = if display_width > 0.0 {
-            display_width
-        } else {
-            (viewport - READER_PADDING - sidebar_width).max(320.0) * zoom
-        };
-        let placeholder_height = if display_height > 0.0 {
-            display_height
-        } else {
-            placeholder_width * 1.32
-        };
-
-        let page_area = if let Some(error) = error {
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_4()
-                .w_full()
-                .py(px(80.))
-                .child(
-                    div()
-                        .font_family(theme::SERIF)
-                        .text_size(theme::rem(24.))
-                        .text_color(theme::ink())
-                        .child("This page could not be rendered."),
-                )
-                .child(
-                    div()
-                        .max_w(px(560.))
-                        .text_center()
-                        .text_size(theme::rem(12.5))
-                        .line_height(theme::rem(19.))
-                        .text_color(theme::muted())
-                        .child(error),
-                )
-                .child(
-                    Button::new("reader-retry")
-                        .icon(IconName::RefreshCw)
-                        .label("Try again")
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.retry_page_render(window, cx);
-                        })),
-                )
-                .into_any_element()
-        } else if !spans.is_empty() {
-            let mut column = div().flex().flex_col();
-            for (index, (top, bottom)) in spans.iter().enumerate() {
-                let tile_height = (display_height * (bottom - top)).max(1.0);
-                match tiles.get(index).and_then(|tile| tile.clone()) {
-                    Some(image) => {
-                        column = column.child(selectable_page(
-                            image,
-                            display_width,
-                            tile_height,
-                            text.clone(),
-                            marks.clone(),
-                            (*top, *bottom),
-                            cx.entity(),
-                        ));
-                    }
-                    None => {
-                        let mut cell = div().w(px(display_width)).h(px(tile_height)).bg(white());
-                        if loading && index == 0 {
-                            cell = cell
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(Spinner::new());
-                        }
-                        column = column.child(cell);
-                    }
-                }
-            }
-            let mut page_column = div().relative().shadow_lg().bg(white()).child(column);
-            if !selecting
-                && selection.is_some_and(|(start, end)| end > start)
-                && let Some(glyph) = selection_head.and_then(|head| text.get(head))
-            {
-                const POPUP: f32 = 30.0;
-                // Sit next to the end of the selection: to the right of the
-                // cursor when there is room, otherwise to its left.
-                let right = glyph.rect[2] * display_width + 6.0;
-                let left = if right + POPUP <= display_width - 8.0 {
-                    right
-                } else {
-                    (glyph.rect[0] * display_width - POPUP - 6.0)
-                        .clamp(8.0, (display_width - POPUP - 8.0).max(8.0))
-                };
-                let above = glyph.rect[1] * display_height - POPUP - 4.0;
-                let top = if above >= 8.0 {
-                    above
-                } else {
-                    (glyph.rect[3] * display_height + 4.0)
-                        .min((display_height - POPUP - 8.0).max(8.0))
-                };
-                page_column = page_column.child(
-                    div()
-                        .absolute()
-                        .left(px(left))
-                        .top(px(top))
-                        // Keep the page's own mouse handlers from replacing the
-                        // selection under the popup.
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            Button::new("copy-selection-popup")
-                                .icon(IconName::Copy)
-                                .tooltip("Copy")
-                                .small()
-                                .on_click(cx.listener(Self::on_copy_popup_click)),
-                        ),
-                );
-            }
-            div()
-                .flex()
-                .justify_center()
-                .min_w_full()
-                .child(page_column)
-                .into_any_element()
-        } else {
-            let label = if loading {
-                format!("Rendering page {}…", page + 1)
-            } else {
-                "No page loaded.".to_string()
-            };
-            div()
-                .flex()
-                .justify_center()
-                .min_w_full()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(placeholder_width))
-                        .h(px(placeholder_height))
-                        .bg(theme::surface())
-                        .border_1()
-                        .border_color(theme::border())
-                        .text_size(theme::rem(12.5))
-                        .text_color(theme::faint())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap_3()
-                                .when(loading, |this| this.child(Spinner::new()))
-                                .child(label),
-                        ),
-                )
-                .into_any_element()
-        };
-
-        let scroll_handle = reader.scroll_handle.clone();
-        let needs_h_scroll = display_width > (viewport - READER_PADDING - sidebar_width) + 0.5;
-        let page_scroll = div()
-            .id(scroll_id)
-            .flex_1()
-            .min_h_0()
-            .track_scroll(&scroll_handle)
-            .on_scroll(cx.listener(Self::handle_scroll))
-            .overflow_scroll()
-            .bg(theme::canvas())
-            .px(px(32.))
-            .py(px(36.))
-            .child(page_area)
-            .vertical_scrollbar(&scroll_handle);
-        let page_scroll = if needs_h_scroll {
-            page_scroll.horizontal_scrollbar(&scroll_handle)
-        } else {
-            page_scroll
-        };
-
-        let sidebar = show_sidebar.then(|| {
-            self.sidebar(
-                &toc,
-                &bookmarks,
-                sidebar_tab,
-                page,
-                stored_sidebar_width,
-                cx,
-            )
-        });
-
-        div()
-            .key_context("Reader")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .h(px(56.))
-                    .px(px(20.))
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .bg(theme::paper())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                Button::new("reader-back")
-                                    .ghost()
-                                    .icon(IconName::ArrowLeft)
-                                    .label("Library")
-                                    .on_click(cx.listener(Self::on_back_click)),
-                            )
-                            .child(div().h(px(22.)).w(px(1.)).bg(theme::border()))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .min_w_0()
-                                    .max_w(px(300.))
-                                    .child(
-                                        div()
-                                            .font_family(theme::SERIF)
-                                            .text_size(theme::rem(21.))
-                                            .line_height(theme::rem(23.))
-                                            .truncate()
-                                            .child(title),
-                                    )
-                                    .child(eyebrow(file_name).truncate()),
-                            )
-                            .child(div().h(px(22.)).w(px(1.)).bg(theme::border()))
-                            .child(
-                                Button::new("contents-toggle")
-                                    .ghost()
-                                    .icon(IconName::PanelLeft)
-                                    .label("Contents")
-                                    .selected(show_sidebar && sidebar_tab == SidebarTab::Contents)
-                                    .tooltip("Toggle contents (c)")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.toggle_sidebar(SidebarTab::Contents, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("bookmark-toggle")
-                                    .ghost()
-                                    .icon(IconName::Bookmark)
-                                    .label(if is_bookmarked {
-                                        "Bookmarked"
-                                    } else {
-                                        "Bookmark"
-                                    })
-                                    .selected(is_bookmarked)
-                                    .tooltip("Bookmark this page (b)")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                        this.toggle_bookmark(cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Button::new("zoom-out")
-                                    .ghost()
-                                    .icon(IconName::Minus)
-                                    .tooltip("Zoom out")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.change_zoom(0.85, window, cx);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .w(px(52.))
-                                    .text_center()
-                                    .text_size(theme::rem(12.))
-                                    .text_color(theme::muted())
-                                    .child(format!("{}%", (zoom * 100.0).round() as i32)),
-                            )
-                            .child(
-                                Button::new("zoom-in")
-                                    .ghost()
-                                    .icon(IconName::Plus)
-                                    .tooltip("Zoom in")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.change_zoom(1.18, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("zoom-reset")
-                                    .ghost()
-                                    .icon(IconName::Maximize)
-                                    .tooltip("Fit page (0)")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.reset_zoom(window, cx);
-                                    })),
-                            )
-                            .child(div().h(px(22.)).w(px(1.)).mx_1().bg(theme::border()))
-                            .child(
-                                Button::new("page-prev")
-                                    .ghost()
-                                    .icon(IconName::ChevronLeft)
-                                    .tooltip("Previous page")
-                                    .disabled(page == 0)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.change_page(-1, window, cx);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .min_w(px(72.))
-                                    .text_center()
-                                    .text_size(theme::rem(12.))
-                                    .text_color(theme::muted())
-                                    .child(if page_count > 0 {
-                                        format!("{} / {page_count}", page + 1)
-                                    } else {
-                                        format!("{}", page + 1)
-                                    }),
-                            )
-                            .child(
-                                Button::new("page-next")
-                                    .ghost()
-                                    .icon(IconName::ChevronRight)
-                                    .tooltip("Next page")
-                                    .disabled(page_count == 0 || page + 1 >= page_count)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.change_page(1, window, cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .child(self.find_bar(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .on_drag_move::<SidebarResize>(cx.listener(
-                        |this, event: &DragMoveEvent<SidebarResize>, window, cx| {
-                            this.resize_sidebar(f32::from(event.event.position.x), window, cx);
-                        },
-                    ))
-                    .children(sidebar)
-                    .child(page_scroll),
-            )
-            .child(self.status_bar(
-                "← → pages · 0 fit · c contents · b bookmark · m marks · ⌘F find · ⌘C copy · esc library",
+        let body = row()
+            .key("reader-body")
+            .grow(1.0)
+            .min_h(0.0)
+            .children(sidebar)
+            .child(self.page_scroll(reader, scale));
+        col()
+            .key("reader")
+            .grow(1.0)
+            .min_h(0.0)
+            .child(self.reader_toolbar(reader, scale))
+            .child(self.find_bar(reader, scale))
+            .child(body)
+            .child(components::status_bar(
+                self,
+                "← → pages · 0 fit · c contents · b bookmark · m marks · ⌘F find · esc library",
             ))
     }
 
-    fn find_bar(&mut self, cx: &mut Context<Self>) -> Div {
-        let Some(find) = self.reader.as_ref().and_then(|reader| reader.find.as_ref()) else {
-            return div();
+    fn reader_toolbar(&self, reader: &ReaderState, scale: f32) -> El {
+        let page = reader.page;
+        let page_count = reader.page_count;
+        let zoom = reader.zoom;
+        let is_bookmarked = reader
+            .bookmarks
+            .iter()
+            .any(|bookmark| bookmark.page == page);
+        let contents_shown = reader.show_sidebar && reader.sidebar_tab == SidebarTab::Contents;
+
+        let nav = |key: &'static str, glyph: &'static str, label: &'static str, enabled: bool| {
+            let button = components::icon_button(key, glyph, label, ButtonKind::Ghost, scale);
+            if enabled {
+                button
+            } else {
+                button.opacity(0.35)
+            }
         };
-        let input = find.input.clone();
+
+        row()
+            .key("reader-toolbar")
+            .center_y()
+            .justify_between()
+            .h(theme::rem(scale, 56.0))
+            .px(theme::rem(scale, 20.0))
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme::border())
+            .fill(theme::paper())
+            .child(
+                row()
+                    .center_y()
+                    .gap(theme::rem(scale, 12.0))
+                    .child(
+                        components::button("reader-back", "‹ Library", ButtonKind::Ghost, scale)
+                            .on_press(|app: &mut GenesisApp, tx: &mut Tx| app.back_to_library(tx)),
+                    )
+                    .child(el().h(theme::rem(scale, 22.0)).w(1.0).fill(theme::border()))
+                    .child(
+                        col()
+                            .gap(theme::rem(scale, 2.0))
+                            .max_w(theme::rem(scale, 300.0))
+                            .child(
+                                text(reader.document.title.clone())
+                                    .font(theme::serif(scale, 21.0, theme::WEIGHT_REGULAR))
+                                    .color(theme::ink())
+                                    .truncate(),
+                            )
+                            .child(components::eyebrow(
+                                reader.document.file_name.clone(),
+                                scale,
+                            )),
+                    )
+                    .child(el().h(theme::rem(scale, 22.0)).w(1.0).fill(theme::border()))
+                    .child(
+                        components::button("contents-toggle", "Contents", ButtonKind::Ghost, scale)
+                            .fill(if contents_shown {
+                                theme::accent_soft(0.14)
+                            } else {
+                                rune::Color::TRANSPARENT
+                            })
+                            .on_press(|app: &mut GenesisApp, tx: &mut Tx| {
+                                app.toggle_sidebar(SidebarTab::Contents, tx)
+                            }),
+                    )
+                    .child(
+                        components::button(
+                            "bookmark-toggle",
+                            if is_bookmarked {
+                                "Bookmarked"
+                            } else {
+                                "Bookmark"
+                            },
+                            ButtonKind::Ghost,
+                            scale,
+                        )
+                        .fill(if is_bookmarked {
+                            theme::accent_soft(0.14)
+                        } else {
+                            rune::Color::TRANSPARENT
+                        })
+                        .on_press(|app: &mut GenesisApp, tx: &mut Tx| app.toggle_bookmark(tx)),
+                    ),
+            )
+            .child(
+                row()
+                    .center_y()
+                    .gap(theme::rem(scale, 4.0))
+                    .child(
+                        nav("zoom-out", "−", "Zoom out", true).on_press(
+                            |app: &mut GenesisApp, tx: &mut Tx| app.change_zoom(0.85, tx),
+                        ),
+                    )
+                    .child(
+                        text(format!("{}%", (zoom * 100.0).round() as i32))
+                            .w(theme::rem(scale, 52.0))
+                            .font(theme::body(scale, 12.0, theme::WEIGHT_REGULAR))
+                            .color(theme::muted()),
+                    )
+                    .child(
+                        nav("zoom-in", "+", "Zoom in", true).on_press(
+                            |app: &mut GenesisApp, tx: &mut Tx| app.change_zoom(1.18, tx),
+                        ),
+                    )
+                    .child(
+                        nav("zoom-reset", "⤢", "Fit page", true)
+                            .on_press(|app: &mut GenesisApp, tx: &mut Tx| app.reset_zoom(tx)),
+                    )
+                    .child(
+                        el().h(theme::rem(scale, 22.0))
+                            .w(1.0)
+                            .ml(theme::rem(scale, 4.0))
+                            .mr(theme::rem(scale, 4.0))
+                            .fill(theme::border()),
+                    )
+                    .child(
+                        nav("page-prev", "‹", "Previous page", page > 0)
+                            .on_press(|app: &mut GenesisApp, tx: &mut Tx| app.change_page(-1, tx)),
+                    )
+                    .child(
+                        text(if page_count > 0 {
+                            format!("{} / {page_count}", page + 1)
+                        } else {
+                            format!("{}", page + 1)
+                        })
+                        .min_w(theme::rem(scale, 72.0))
+                        .font(theme::body(scale, 12.0, theme::WEIGHT_REGULAR))
+                        .color(theme::muted()),
+                    )
+                    .child(
+                        nav(
+                            "page-next",
+                            "›",
+                            "Next page",
+                            page_count > 0 && page + 1 < page_count,
+                        )
+                        .on_press(|app: &mut GenesisApp, tx: &mut Tx| app.change_page(1, tx)),
+                    ),
+            )
+    }
+
+    fn find_bar(&self, reader: &ReaderState, scale: f32) -> El {
+        let Some(find) = reader.find.as_ref() else {
+            return el();
+        };
         let total = find.matches.len();
         let current = find.current.map(|current| current + 1).unwrap_or(0);
         let searching = find.searching;
@@ -457,606 +219,574 @@ impl GenesisApp {
             format!("{current} of {total}")
         };
         let has_matches = total > 0;
-        div()
-            .flex()
-            .items_center()
+        let nav = |key: &'static str, glyph: &'static str, label: &'static str, enabled: bool| {
+            let button = components::icon_button(key, glyph, label, ButtonKind::Ghost, scale);
+            if enabled {
+                button
+            } else {
+                button.opacity(0.35)
+            }
+        };
+        row()
+            .key("find-bar")
+            .center_y()
             .justify_end()
-            .gap_1()
-            .px(px(20.))
-            .py(px(6.))
-            .child(Input::new(&input).cleanable(true).w(px(200.)))
+            .gap(theme::rem(scale, 4.0))
+            .px(theme::rem(scale, 20.0))
+            .py(theme::rem(scale, 6.0))
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme::border())
+            .fill(theme::paper())
             .child(
-                div()
-                    .min_w(px(64.))
-                    .text_center()
-                    .text_size(theme::rem(12.))
-                    .text_color(theme::muted())
-                    .child(label),
+                el().w(theme::rem(scale, 200.0)).child(
+                    text_input(&find.input, theme::body(scale, 13.0, theme::WEIGHT_REGULAR))
+                        .key("find-input")
+                        .label("Find in document")
+                        .on_escape(|app: &mut GenesisApp, _: &mut Tx| app.close_find())
+                        .on_edit(find_edit)
+                        .on_input_key(
+                            |app: &mut GenesisApp, event: &KeyEvent, tx: &mut Tx| -> bool {
+                                if event.key == Key::Enter {
+                                    app.step_match(if event.mods.shift { -1 } else { 1 }, tx);
+                                    return true;
+                                }
+                                false
+                            },
+                        ),
+                ),
             )
             .child(
-                Button::new("find-prev")
-                    .ghost()
-                    .icon(IconName::ChevronUp)
-                    .tooltip("Previous match (⇧Enter)")
-                    .disabled(!has_matches)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.step_match(-1, window, cx);
-                    })),
+                text(label)
+                    .min_w(theme::rem(scale, 64.0))
+                    .font(theme::body(scale, 12.0, theme::WEIGHT_REGULAR))
+                    .color(theme::muted()),
             )
             .child(
-                Button::new("find-next")
-                    .ghost()
-                    .icon(IconName::ChevronDown)
-                    .tooltip("Next match (Enter)")
-                    .disabled(!has_matches)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.step_match(1, window, cx);
-                    })),
+                nav("find-prev", "⌃", "Previous match", has_matches)
+                    .on_press(|app: &mut GenesisApp, tx: &mut Tx| app.step_match(-1, tx)),
             )
             .child(
-                Button::new("find-close")
-                    .ghost()
-                    .icon(IconName::Close)
-                    .tooltip("Close find")
-                    .on_click(cx.listener(|this, _, _, cx| this.close_find(cx))),
+                nav("find-next", "⌄", "Next match", has_matches)
+                    .on_press(|app: &mut GenesisApp, tx: &mut Tx| app.step_match(1, tx)),
+            )
+            .child(
+                nav("find-close", "✕", "Close find", true)
+                    .on_press(|app: &mut GenesisApp, _: &mut Tx| app.close_find()),
             )
     }
 
-    fn sidebar(
-        &self,
-        toc: &[TocEntry],
-        bookmarks: &[Bookmark],
-        tab: SidebarTab,
-        current_page: u32,
-        width: f32,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let contents_active = tab == SidebarTab::Contents;
+    fn sidebar(&self, reader: &ReaderState, scale: f32) -> El {
+        let contents_active = reader.sidebar_tab == SidebarTab::Contents;
         let count = if contents_active {
-            toc.len()
+            reader.toc.len()
         } else {
-            bookmarks.len()
+            reader.bookmarks.len()
         };
-
-        let tabs = TabBar::new("sidebar-tabs")
-            .segmented()
-            .small()
-            .selected_index(if contents_active { 0 } else { 1 })
-            .child(Tab::new().label("Contents"))
-            .child(Tab::new().label("Marks"))
-            .on_click(cx.listener(|this, index: &usize, window, cx| {
-                let tab = if *index == 0 {
-                    SidebarTab::Contents
+        let tab = |key: &'static str, label: &'static str, tab: SidebarTab, active: bool| {
+            components::button(key, label, ButtonKind::Ghost, scale)
+                .fill(if active {
+                    theme::surface()
                 } else {
-                    SidebarTab::Bookmarks
-                };
-                this.switch_sidebar_tab(tab, window, cx);
-            }));
-
+                    rune::Color::TRANSPARENT
+                })
+                .border(
+                    1.0,
+                    if active {
+                        theme::border()
+                    } else {
+                        rune::Color::TRANSPARENT
+                    },
+                )
+                .on_press(move |app: &mut GenesisApp, _: &mut Tx| app.switch_sidebar_tab(tab))
+        };
         let body = if contents_active {
-            self.contents_list(toc, current_page, cx)
+            self.contents_list(reader, scale)
         } else {
-            self.bookmarks_list(bookmarks, cx)
+            self.bookmarks_list(reader, scale)
         };
-
-        div()
-            .relative()
-            .w(px(width))
-            .flex_none()
+        row()
+            .key("reader-sidebar")
             .h_full()
-            .flex()
-            .flex_col()
-            .bg(theme::paper())
-            .border_r_1()
-            .border_color(theme::border())
+            .w(reader.sidebar_width)
+            .border_sides([0.0, 1.0, 0.0, 0.0], theme::border())
+            .fill(theme::paper())
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .h(px(40.))
-                    .px(px(10.))
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .child(tabs)
+                col()
+                    .grow(1.0)
+                    .min_h(0.0)
                     .child(
-                        div()
-                            .text_size(theme::rem(10.5))
-                            .text_color(theme::faint())
-                            .child(format!("{count}")),
-                    ),
-            )
-            .child(
-                div()
-                    .id("sidebar-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .p(px(8.))
-                    .child(body),
-            )
-            // Last child so the handle paints above the list and its
-            // scrollbar; otherwise the scrollbar owns the hover and the
-            // resize cursor never appears on the sidebar edge.
-            .child(
-                resize_handle("sidebar-resize", Axis::Horizontal)
-                    .inside(HandleEdge::Trailing)
-                    .with_appearance(Rc::new(|handle, _, _| {
-                        let color = match handle.state() {
-                            ResizeHandleState::Idle => theme::border(),
-                            ResizeHandleState::Hovered => theme::accent_soft(0.55),
-                            _ => theme::accent_soft(0.9),
-                        };
-                        Some(div().h_full().w(px(1.)).bg(color).into_any_element())
-                    }))
-                    .on_drag(SidebarResize, |drag, _, _, cx| cx.new(|_| *drag)),
-            )
-    }
-
-    fn contents_list(&self, toc: &[TocEntry], current_page: u32, cx: &mut Context<Self>) -> Div {
-        if toc.is_empty() {
-            return div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_2()
-                .px(px(16.))
-                .py(px(28.))
-                .text_center()
-                .child(
-                    div()
-                        .text_size(theme::rem(12.))
-                        .text_color(theme::muted())
-                        .child("This PDF has no table of contents."),
-                )
-                .child(
-                    div()
-                        .text_size(theme::rem(11.))
-                        .line_height(theme::rem(17.))
-                        .text_color(theme::faint())
-                        .child("You can still bookmark pages with b."),
-                );
-        }
-
-        let selected = self.reader.as_ref().and_then(|reader| reader.active_toc);
-        let active = active_toc_entry(toc, current_page, selected);
-        let collapsed = self
-            .reader
-            .as_ref()
-            .map(|reader| reader.collapsed_toc.clone())
-            .unwrap_or_default();
-        let visible = visible_toc_entries(toc, &collapsed);
-
-        div().flex().flex_col().gap(px(1.)).children(
-            toc.iter()
-                .enumerate()
-                .filter(|(index, _)| visible[*index])
-                .map(|(index, entry)| {
-                    let page = entry.page;
-                    let depth = entry.depth as f32;
-                    let title = entry.title.clone();
-                    let clickable = page.is_some();
-                    let current = active == Some(index);
-                    let has_children = toc
-                        .get(index + 1)
-                        .is_some_and(|next| next.depth > entry.depth);
-                    let is_collapsed = collapsed.contains(&index);
-                    div()
-                        .id(format!("toc-row-{index}"))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .pl(px(8. + depth * 12.))
-                        .pr(px(8.))
-                        .py(px(5.))
-                        .rounded(px(4.))
-                        .when(clickable || has_children, |element| {
-                            element.cursor_pointer()
-                        })
-                        .hover(|style| style.bg(theme::surface()))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            if let Some(page) = page {
-                                this.jump_to_toc_entry(index, page, window, cx);
-                            } else if has_children {
-                                this.toggle_toc_entry(index, cx);
-                            }
-                        }))
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(16.))
-                                .h(px(16.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(has_children, |this| {
-                                    this.child(
-                                        div()
-                                            .id(format!("toc-toggle-{index}"))
-                                            .size_full()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(3.))
-                                            .cursor_pointer()
-                                            .hover(|style| style.bg(theme::canvas()))
-                                            .on_click(cx.listener(
-                                                move |this, _: &ClickEvent, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_toc_entry(index, cx);
-                                                },
-                                            ))
-                                            .child(
-                                                Icon::new(if is_collapsed {
-                                                    IconName::ChevronRight
-                                                } else {
-                                                    IconName::ChevronDown
-                                                })
-                                                .small()
-                                                .text_color(theme::faint()),
-                                            ),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .line_clamp(2)
-                                .text_size(theme::rem(11.5))
-                                .font_weight(if entry.depth == 0 {
-                                    theme::WEIGHT_MEDIUM
-                                } else {
-                                    theme::WEIGHT_REGULAR
-                                })
-                                .text_color(if current {
-                                    theme::accent().into()
-                                } else if clickable {
-                                    theme::ink().into()
-                                } else {
-                                    theme::faint()
-                                })
-                                .child(title),
-                        )
-                        .children(page.map(|page| {
-                            div()
-                                .text_size(theme::rem(10.))
-                                .text_color(if current {
-                                    theme::accent().into()
-                                } else {
-                                    theme::faint()
-                                })
-                                .child(format!("{}", page + 1))
-                        }))
-                }),
-        )
-    }
-
-    fn toggle_toc_entry(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(reader) = self.reader.as_mut() else {
-            return;
-        };
-        if !reader.collapsed_toc.remove(&index) {
-            reader.collapsed_toc.insert(index);
-        }
-        cx.notify();
-    }
-
-    fn bookmarks_list(&self, bookmarks: &[Bookmark], cx: &mut Context<Self>) -> Div {
-        if bookmarks.is_empty() {
-            return div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_2()
-                .px(px(16.))
-                .py(px(28.))
-                .text_center()
-                .child(
-                    div()
-                        .text_size(theme::rem(12.))
-                        .text_color(theme::muted())
-                        .child("No bookmarks yet."),
-                )
-                .child(
-                    div()
-                        .text_size(theme::rem(11.))
-                        .line_height(theme::rem(17.))
-                        .text_color(theme::faint())
-                        .child("Press b or use the Bookmark button to mark a page."),
-                );
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .children(bookmarks.iter().enumerate().map(|(index, bookmark)| {
-                let page = bookmark.page;
-                div()
-                    .id(format!("bookmark-row-{index}"))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme::surface()))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.jump_to_page(page, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
+                        row()
+                            .center_y()
+                            .justify_between()
+                            .h(theme::rem(scale, 40.0))
+                            .px(theme::rem(scale, 10.0))
+                            .border_sides([0.0, 0.0, 1.0, 0.0], theme::border())
                             .child(
-                                div()
-                                    .w(px(3.))
-                                    .h(px(14.))
-                                    .rounded_full()
-                                    .bg(theme::accent()),
+                                row()
+                                    .center_y()
+                                    .gap(theme::rem(scale, 4.0))
+                                    .child(tab(
+                                        "sidebar-tab-contents",
+                                        "Contents",
+                                        SidebarTab::Contents,
+                                        contents_active,
+                                    ))
+                                    .child(tab(
+                                        "sidebar-tab-marks",
+                                        "Marks",
+                                        SidebarTab::Bookmarks,
+                                        !contents_active,
+                                    )),
                             )
                             .child(
-                                div()
-                                    .text_size(theme::rem(12.))
-                                    .text_color(theme::ink())
-                                    .child(format!("Page {}", page + 1)),
+                                text(format!("{count}"))
+                                    .font(theme::body(scale, 10.5, theme::WEIGHT_REGULAR))
+                                    .color(theme::faint()),
                             ),
                     )
                     .child(
-                        div()
-                            .id(format!("bookmark-remove-{index}"))
-                            .px(px(4.))
-                            .rounded(px(3.))
-                            .text_size(theme::rem(14.))
-                            .text_color(theme::faint())
-                            .hover(|style| style.text_color(theme::danger()))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                                cx.stop_propagation();
-                                this.remove_bookmark(page, cx);
-                            }))
-                            .child(Icon::new(IconName::Close).small()),
-                    )
-            }))
+                        col()
+                            .key("sidebar-list")
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .scroll(ScrollSpec::default())
+                            .padding(theme::rem(scale, 8.0))
+                            .child(body),
+                    ),
+            )
+            .child(
+                el().key("sidebar-resize")
+                    .w(theme::rem(scale, 5.0))
+                    .h_full()
+                    .ml(-theme::rem(scale, 5.0))
+                    .cursor(Cursor::ResizeEw)
+                    .on_drag(|app: &mut GenesisApp, drag: &mut Drag, tx: &mut Tx| {
+                        if drag.phase == Phase::Down {
+                            drag.data = app
+                                .reader
+                                .as_ref()
+                                .map(|reader| reader.sidebar_width)
+                                .unwrap_or(0.0);
+                        }
+                        if drag.phase == Phase::Move {
+                            app.set_sidebar_width(drag.data + drag.dx, tx);
+                        }
+                    }),
+            )
     }
-}
 
-/// Paint one inclusive glyph range, merging neighbours into line runs so the
-/// highlight has no seams between glyphs.
-#[allow(clippy::too_many_arguments)]
-fn paint_glyph_range(
-    window: &mut Window,
-    glyphs: &[TextGlyph],
-    (start, end): (usize, usize),
-    (tile_top, tile_bottom): (f32, f32),
-    span: f32,
-    bounds: Bounds<Pixels>,
-    color: gpui_kit::Hsla,
-) {
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    let mut runs: Vec<[f32; 4]> = Vec::new();
-    for glyph in glyphs.iter().take(end + 1).skip(start) {
-        let center = (glyph.rect[1] + glyph.rect[3]) / 2.0;
-        if center < tile_top || center >= tile_bottom {
-            continue;
+    fn contents_list(&self, reader: &ReaderState, scale: f32) -> El {
+        if reader.toc.is_empty() {
+            return col()
+                .items_center()
+                .gap(theme::rem(scale, 8.0))
+                .px(theme::rem(scale, 16.0))
+                .py(theme::rem(scale, 28.0))
+                .child(
+                    text("This PDF has no table of contents.")
+                        .font(theme::body(scale, 12.0, theme::WEIGHT_REGULAR))
+                        .color(theme::muted()),
+                )
+                .child(
+                    text("You can still bookmark pages with b.")
+                        .wrap()
+                        .font(theme::body(scale, 11.0, theme::WEIGHT_REGULAR))
+                        .color(theme::faint()),
+                );
         }
-        let [x0, y0, x1, y1] = glyph.rect;
-        if let Some(run) = runs.last_mut() {
-            let same_line = y0 < run[3] && y1 > run[1];
-            let gap = x0 - run[2];
-            // Bridge spaces inside a line, but not a column gutter.
-            let bridge = (run[3] - run[1]).max(y1 - y0);
-            if same_line && gap <= bridge {
-                run[0] = run[0].min(x0);
-                run[1] = run[1].min(y0);
-                run[2] = run[2].max(x1);
-                run[3] = run[3].max(y1);
+
+        let active = active_toc_entry(&reader.toc, reader.page, reader.active_toc);
+        let visible = visible_toc_entries(&reader.toc, &reader.collapsed_toc);
+        let mut list = col().gap(1.0);
+        for (index, entry) in reader.toc.iter().enumerate() {
+            if !visible[index] {
                 continue;
             }
-        }
-        runs.push([x0, y0, x1, y1]);
-    }
-    for [x0, y0, x1, y1] in runs {
-        let top = (y0 - tile_top) / span;
-        let bottom = (y1 - tile_top) / span;
-        let origin = point(
-            bounds.left() + px(x0 * width),
-            bounds.top() + px(top * height),
-        );
-        let quad_size = size(px((x1 - x0) * width), px((bottom - top) * height));
-        window.paint_quad(fill(Bounds::new(origin, quad_size), color));
-    }
-}
-
-/// Text ranges painted over a page tile: the user's selection and search hits.
-#[derive(Clone, Default)]
-struct PageMarks {
-    selection: Option<(usize, usize)>,
-    /// Inclusive glyph ranges, with whether each match is the active one.
-    matches: Vec<(usize, usize, bool)>,
-}
-
-/// A rendered page with an invisible text layer: drag to select, ⌘C to copy.
-fn selectable_page(
-    image: Arc<RenderImage>,
-    display_width: f32,
-    display_height: f32,
-    glyphs: Arc<Vec<TextGlyph>>,
-    marks: PageMarks,
-    (tile_top, tile_bottom): (f32, f32),
-    entity: Entity<GenesisApp>,
-) -> Canvas<Bounds<Pixels>> {
-    let span = (tile_bottom - tile_top).max(f32::EPSILON);
-    canvas(
-        move |bounds, _window, _cx| bounds,
-        move |bounds, _prepaint, window, _cx| {
-            if let Err(error) =
-                window.paint_image(bounds, bounds, Corners::default(), image, 0, false)
-            {
-                tracing::error!(%error, "could not paint the PDF page");
+            let page = entry.page;
+            let depth = entry.depth as f32;
+            let clickable = page.is_some();
+            let current = active == Some(index);
+            let has_children = reader
+                .toc
+                .get(index + 1)
+                .is_some_and(|next| next.depth > entry.depth);
+            let is_collapsed = reader.collapsed_toc.contains(&index);
+            let mut toggle_cell = el()
+                .w(theme::rem(scale, 16.0))
+                .h(theme::rem(scale, 16.0))
+                .center();
+            if has_children {
+                toggle_cell = toggle_cell.child(
+                    el().key(format!("toc-toggle-{index}"))
+                        .w_full()
+                        .h_full()
+                        .center()
+                        .radius(theme::rem(scale, 3.0))
+                        .hover(theme::canvas())
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |app: &mut GenesisApp, _: &mut Tx| {
+                            app.toggle_toc_entry(index)
+                        })
+                        .child(
+                            text(if is_collapsed { "›" } else { "⌄" })
+                                .font(theme::body(scale, 10.0, theme::WEIGHT_REGULAR))
+                                .color(theme::faint()),
+                        ),
+                );
             }
-
-            // Search hits first, the active one on top, then the selection.
-            for active in [false, true] {
-                for (start, end, is_active) in marks.matches.iter() {
-                    if *is_active != active {
-                        continue;
+            let mut entry_row = row()
+                .key(format!("toc-row-{index}"))
+                .center_y()
+                .justify_between()
+                .gap(theme::rem(scale, 8.0))
+                .pl(theme::rem(scale, 8.0) + depth * theme::rem(scale, 12.0))
+                .pr(theme::rem(scale, 8.0))
+                .py(theme::rem(scale, 5.0))
+                .radius(theme::rem(scale, 4.0))
+                .hover(theme::surface())
+                .on_press(move |app: &mut GenesisApp, tx: &mut Tx| {
+                    if let Some(page) = page {
+                        app.jump_to_toc_entry(index, page, tx);
+                    } else if has_children {
+                        app.toggle_toc_entry(index);
                     }
-                    let color = if active {
-                        theme::accent_soft(0.45)
-                    } else {
-                        theme::accent_soft(0.16)
-                    };
-                    paint_glyph_range(
-                        window,
-                        &glyphs,
-                        (*start, *end),
-                        (tile_top, tile_bottom),
-                        span,
-                        bounds,
-                        color,
+                })
+                .child(toggle_cell)
+                .child(
+                    text(entry.title.clone())
+                        .grow(1.0)
+                        .max_lines(2)
+                        .font(theme::body(
+                            scale,
+                            11.5,
+                            if entry.depth == 0 {
+                                theme::WEIGHT_MEDIUM
+                            } else {
+                                theme::WEIGHT_REGULAR
+                            },
+                        ))
+                        .color(if current {
+                            theme::accent()
+                        } else if clickable {
+                            theme::ink()
+                        } else {
+                            theme::faint()
+                        }),
+                );
+            if let Some(page) = page {
+                entry_row = entry_row.child(
+                    text(format!("{}", page + 1))
+                        .font(theme::body(scale, 10.0, theme::WEIGHT_REGULAR))
+                        .color(if current {
+                            theme::accent()
+                        } else {
+                            theme::faint()
+                        }),
+                );
+            }
+            list = list.child(entry_row);
+        }
+        list
+    }
+
+    fn bookmarks_list(&self, reader: &ReaderState, scale: f32) -> El {
+        if reader.bookmarks.is_empty() {
+            return col()
+                .items_center()
+                .gap(theme::rem(scale, 8.0))
+                .px(theme::rem(scale, 16.0))
+                .py(theme::rem(scale, 28.0))
+                .child(
+                    text("No bookmarks yet.")
+                        .font(theme::body(scale, 12.0, theme::WEIGHT_REGULAR))
+                        .color(theme::muted()),
+                )
+                .child(
+                    text("Press b or use the Bookmark button to mark a page.")
+                        .wrap()
+                        .font(theme::body(scale, 11.0, theme::WEIGHT_REGULAR))
+                        .color(theme::faint()),
+                );
+        }
+        let mut list = col().gap(1.0);
+        for (index, bookmark) in reader.bookmarks.iter().enumerate() {
+            let page = bookmark.page;
+            list = list.child(
+                row()
+                    .key(format!("bookmark-row-{index}"))
+                    .center_y()
+                    .justify_between()
+                    .px(theme::rem(scale, 10.0))
+                    .py(theme::rem(scale, 8.0))
+                    .radius(theme::rem(scale, 4.0))
+                    .hover(theme::surface())
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |app: &mut GenesisApp, tx: &mut Tx| app.jump_to_page(page, tx))
+                    .child(
+                        row()
+                            .center_y()
+                            .gap(theme::rem(scale, 8.0))
+                            .child(
+                                el().w(theme::rem(scale, 3.0))
+                                    .h(theme::rem(scale, 14.0))
+                                    .radius(theme::rem(scale, 2.0))
+                                    .fill(theme::accent()),
+                            )
+                            .child(
+                                text(format!("Page {}", page + 1))
+                                    .font(theme::body(scale, 12.0, theme::WEIGHT_REGULAR))
+                                    .color(theme::ink()),
+                            ),
+                    )
+                    .child(
+                        el().key(format!("bookmark-remove-{index}"))
+                            .px(theme::rem(scale, 4.0))
+                            .radius(theme::rem(scale, 3.0))
+                            .hover(theme::danger())
+                            .on_press(move |app: &mut GenesisApp, tx: &mut Tx| {
+                                app.remove_bookmark(page, tx)
+                            })
+                            .child(
+                                text("✕")
+                                    .font(theme::body(scale, 12.0, theme::WEIGHT_REGULAR))
+                                    .color(theme::faint()),
+                            ),
+                    ),
+            );
+        }
+        list
+    }
+
+    /// The scrollable page: rendered tiles under a selectable text layer.
+    fn page_scroll(&self, reader: &ReaderState, _scale: f32) -> El {
+        let scale = self.text_scale();
+        let placeholder_width = if reader.display_width > 0.0 {
+            reader.display_width
+        } else {
+            (self.window_width - crate::app::READER_PADDING).max(320.0) * reader.zoom
+        };
+        let placeholder_height = if reader.display_height > 0.0 {
+            reader.display_height
+        } else {
+            placeholder_width * 1.32
+        };
+
+        let page_area = if let Some(error) = &reader.error {
+            col()
+                .items_center()
+                .justify_center()
+                .gap(theme::rem(scale, 16.0))
+                .w_full()
+                .py(theme::rem(scale, 80.0))
+                .child(
+                    text("This page could not be rendered.")
+                        .font(theme::serif(scale, 24.0, theme::WEIGHT_REGULAR))
+                        .color(theme::ink()),
+                )
+                .child(
+                    text(error.clone())
+                        .max_w(theme::rem(scale, 560.0))
+                        .wrap()
+                        .font(theme::body(scale, 12.5, theme::WEIGHT_REGULAR))
+                        .color(theme::muted()),
+                )
+                .child(
+                    components::button("reader-retry", "Try again", ButtonKind::Secondary, scale)
+                        .on_press(|app: &mut GenesisApp, tx: &mut Tx| app.retry_page_render(tx)),
+                )
+        } else if reader.layout.tile_count() > 0 && !reader.tiles.is_empty() {
+            self.page_column(reader, scale)
+        } else {
+            let label = if reader.loading {
+                format!("Rendering page {}…", reader.page + 1)
+            } else {
+                "No page loaded.".to_string()
+            };
+            row().justify_center().w_full().child(
+                col()
+                    .center()
+                    .w(placeholder_width)
+                    .h(placeholder_height)
+                    .fill(theme::surface())
+                    .border(1.0, theme::border())
+                    .child(
+                        col().items_center().gap(theme::rem(scale, 12.0)).child(
+                            text(label)
+                                .font(theme::body(scale, 12.5, theme::WEIGHT_REGULAR))
+                                .color(theme::faint()),
+                        ),
+                    ),
+            )
+        };
+
+        let signal = reader.scroll.clone();
+        let layout = reader.layout;
+        let display_height = reader.display_height;
+        let viewport_height = if reader.viewport[1] > 1.0 {
+            reader.viewport[1]
+        } else {
+            reader.display_height.min(800.0)
+        };
+
+        col()
+            .key("reader-scroll")
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .fill(theme::canvas())
+            .on_layout_tx(|app: &mut GenesisApp, [_, _, width, height], tx| {
+                app.reader_viewport(width, height, tx)
+            })
+            .on_scroll_offset(move |pos: ScrollPos| {
+                let mut signal = signal.borrow_mut();
+                let now = Instant::now();
+                let paused = signal
+                    .last_event
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(220));
+                signal.last_event = Some(now);
+                let offset = pos.offset[1];
+                let max = pos.max[1];
+                let delta = offset - signal.last_offset;
+                signal.last_offset = offset;
+                signal.offset = offset;
+                signal.max = max;
+
+                // Arm each edge once the reader has actually moved away from it,
+                // so opening a page never turns it by itself.
+                if offset < -48.0 {
+                    signal.armed_top = true;
+                }
+                if max > 0.0 && offset > -(max - 48.0) {
+                    signal.armed_bottom = true;
+                }
+                let at_top = offset >= -1.0;
+                let at_bottom = max > 96.0 && offset <= -max + 1.0;
+                let cooling_down = signal
+                    .last_turn
+                    .is_some_and(|last| now.duration_since(last) < Duration::from_millis(150));
+                let wants = if at_bottom && signal.armed_bottom && delta < 0.0 {
+                    Some(1)
+                } else if at_top && signal.armed_top && delta > 0.0 {
+                    Some(-1)
+                } else {
+                    None
+                };
+                let continuing = wants == Some(signal.last_turn_direction);
+                let left_edge = !continuing || paused;
+                if let Some(direction) = wants
+                    && left_edge
+                    && !cooling_down
+                {
+                    signal.pending_turn = Some(direction);
+                    signal.last_turn = Some(now);
+                    signal.last_turn_direction = direction;
+                    signal.armed_top = false;
+                    signal.armed_bottom = false;
+                }
+                signal.visible = Some(tile_range(
+                    &layout,
+                    display_height,
+                    (-offset).max(0.0),
+                    viewport_height,
+                ));
+                signal.dirty = true;
+            })
+            .child(
+                col()
+                    .w_full()
+                    .px(theme::rem(scale, 32.0))
+                    .py(theme::rem(scale, 36.0))
+                    .child(page_area),
+            )
+    }
+
+    fn page_column(&self, reader: &ReaderState, scale: f32) -> El {
+        let display_width = reader.display_width;
+        let display_height = reader.display_height;
+        let mut column = col();
+        for (index, (top, bottom)) in reader.layout.spans().enumerate() {
+            let tile_height = (display_height * (bottom - top)).max(1.0);
+            match reader.tiles.get(index).and_then(|tile| tile.as_ref()) {
+                Some(image) => {
+                    column = column.child(
+                        el().key(format!("tile-{index}"))
+                            .w(display_width)
+                            .h(tile_height)
+                            .pixels_fit(image, SurfaceFit::Stretch),
                     );
                 }
-            }
-            if let Some(selection) = marks.selection {
-                paint_glyph_range(
-                    window,
-                    &glyphs,
-                    selection,
-                    (tile_top, tile_bottom),
-                    span,
-                    bounds,
-                    theme::accent_soft(0.28),
-                );
-            }
-
-            if glyphs.is_empty() {
-                return;
-            }
-
-            let down_entity = entity.clone();
-            let down_glyphs = glyphs.clone();
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, _window, cx| {
-                if phase != DispatchPhase::Bubble
-                    || event.button != MouseButton::Left
-                    || !bounds.contains(&event.position)
-                {
-                    return;
+                None => {
+                    let mut cell = el()
+                        .w(display_width)
+                        .h(tile_height)
+                        .fill(rune::Color::WHITE);
+                    if reader.loading && index == 0 {
+                        cell = cell.center().child(
+                            text("Rendering…")
+                                .font(theme::body(scale, 12.0, theme::WEIGHT_REGULAR))
+                                .color(theme::faint()),
+                        );
+                    }
+                    column = column.child(cell);
                 }
-                let index = hit_test(&down_glyphs, bounds, event.position, tile_top, span);
-                down_entity.update(cx, |app, cx| app.begin_selection(index, cx));
-            });
-
-            let move_entity = entity.clone();
-            let move_glyphs = glyphs.clone();
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
-                if phase != DispatchPhase::Bubble {
-                    return;
-                }
-                // Every tile registers this handler, so only the tile that
-                // owns the selection anchor may extend it.
-                let anchor_here = move_entity.read_with(cx, |app: &GenesisApp, _| {
-                    let Some(reader) = app.reader.as_ref() else {
-                        return false;
-                    };
-                    reader.selecting
-                        && reader.selection.is_some_and(|selection| {
-                            move_glyphs.get(selection.anchor).is_none_or(|glyph| {
-                                let center = (glyph.rect[1] + glyph.rect[3]) / 2.0;
-                                center >= tile_top && center < tile_bottom
-                            })
-                        })
-                });
-                if !anchor_here {
-                    return;
-                }
-                let position = point(
-                    event.position.x.clamp(bounds.left(), bounds.right()),
-                    event.position.y.clamp(bounds.top(), bounds.bottom()),
-                );
-                let index = hit_test(&move_glyphs, bounds, position, tile_top, span);
-                move_entity.update(cx, |app, cx| app.extend_selection(index, cx));
-            });
-
-            let up_entity = entity;
-            window.on_mouse_event(move |_: &MouseUpEvent, phase, _window, cx| {
-                if phase == DispatchPhase::Bubble {
-                    up_entity.update(cx, |app, cx| app.end_selection(cx));
-                }
-            });
-        },
-    )
-    .w(px(display_width))
-    .h(px(display_height))
-    .cursor(CursorStyle::IBeam)
-}
-
-/// Find the glyph under a point, falling back to the closest one so dragging
-/// into whitespace still extends the selection sensibly.
-fn hit_test(
-    glyphs: &[TextGlyph],
-    bounds: Bounds<Pixels>,
-    position: Point<Pixels>,
-    tile_top: f32,
-    span: f32,
-) -> usize {
-    if glyphs.is_empty() {
-        return 0;
-    }
-    let width = f32::from(bounds.size.width).max(1.0);
-    let height = f32::from(bounds.size.height).max(1.0);
-    let x = (f32::from(position.x - bounds.left()) / width).clamp(0.0, 1.0);
-    let local_y = (f32::from(position.y - bounds.top()) / height).clamp(0.0, 1.0);
-    let y = tile_top + local_y * span;
-
-    let mut best: Option<(usize, f32)> = None;
-    for (index, glyph) in glyphs.iter().enumerate() {
-        if glyph.contains(x, y) {
-            let area = (glyph.rect[2] - glyph.rect[0]) * (glyph.rect[3] - glyph.rect[1]);
-            if best.is_none_or(|(_, best_area)| area < best_area) {
-                best = Some((index, area));
             }
         }
+
+        let mut page_column = col()
+            .key(format!("page-{}", reader.page))
+            .w(display_width)
+            .fill(rune::Color::WHITE)
+            .box_shadow(rune::Shadow::core_animation(
+                0.0,
+                theme::rem(scale, 6.0),
+                theme::rem(scale, 12.0),
+                theme::card_shadow(),
+            ))
+            .child(column);
+
+        if let Some(layer) = &reader.layer {
+            let highlights = self.page_highlights(reader, layer);
+            page_column = page_column.child(
+                el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(
+                    positioned_text(&layer.positioned)
+                        .key("page-text-layer")
+                        .w_full()
+                        .h_full()
+                        .selection_group(true)
+                        .caret_browsing(true)
+                        .selection_color(theme::accent_soft(0.28))
+                        .text_highlights(highlights),
+                ),
+            );
+        }
+        row().justify_center().w_full().child(page_column)
     }
-    if let Some((index, _)) = best {
-        return index;
-    }
 
-    glyphs
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            glyph_distance(a, x, y)
-                .partial_cmp(&glyph_distance(b, x, y))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .map(|(index, _)| index)
-        .unwrap_or(0)
-}
-
-fn glyph_distance(glyph: &TextGlyph, x: f32, y: f32) -> f32 {
-    let (center_x, center_y) = glyph.center();
-    let horizontal = if x < glyph.rect[0] {
-        glyph.rect[0] - x
-    } else if x > glyph.rect[2] {
-        x - glyph.rect[2]
-    } else {
-        0.0
-    };
-    (center_y - y).abs() * 4.0 + horizontal + (center_x - x).abs() * 0.05
-}
-
-/// Drag payload for the sidebar's resize handle.
-#[derive(Clone, Copy)]
-struct SidebarResize;
-
-impl Render for SidebarResize {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+    /// Search hits on this page, the active one painted last (on top).
+    fn page_highlights(
+        &self,
+        reader: &ReaderState,
+        layer: &crate::app::PageTextLayer,
+    ) -> Vec<TextHighlight> {
+        let Some(find) = reader.find.as_ref() else {
+            return Vec::new();
+        };
+        let mut inactive = Vec::new();
+        let mut active = Vec::new();
+        for (index, matched) in find.matches.iter().enumerate() {
+            if matched.page != reader.page {
+                continue;
+            }
+            let Some(range) = layer.byte_range(matched.start, matched.end) else {
+                continue;
+            };
+            if find.current == Some(index) {
+                active.push(TextHighlight::new(range, theme::accent_soft(0.45)));
+            } else {
+                inactive.push(TextHighlight::new(range, theme::accent_soft(0.16)));
+            }
+        }
+        inactive.extend(active);
+        inactive
     }
 }
 
@@ -1103,6 +833,39 @@ fn active_toc_entry(toc: &[TocEntry], current_page: u32, selected: Option<usize>
         .filter(|(_, entry)| entry.page.is_some_and(|page| page <= current_page))
         .map(|(index, _)| index)
         .next_back()
+}
+
+/// Tiles of a laid-out page that intersect a viewport at `offset` (in points).
+fn tile_range(
+    layout: &genesis_pdf::page_layout::PageLayout,
+    display_height: f32,
+    offset: f32,
+    viewport_height: f32,
+) -> (u32, u32) {
+    let tile_count = layout.tile_count();
+    if tile_count == 0 {
+        return (0, 0);
+    }
+    let total = display_height.max(1.0);
+    let top = (offset - 36.0).max(0.0);
+    let bottom = (top + viewport_height.max(1.0)).min(total);
+    let mut first = None;
+    let mut last = 0;
+    for index in 0..tile_count {
+        let Some(span) = layout.tile(index) else {
+            continue;
+        };
+        let tile_top = span.top * total;
+        let tile_bottom = span.bottom * total;
+        if tile_bottom > top && tile_top < bottom {
+            first.get_or_insert(index);
+            last = index;
+        }
+    }
+    let Some(first) = first else {
+        return (0, tile_count.saturating_sub(1).min(1));
+    };
+    (first.min(tile_count - 1), last.min(tile_count - 1))
 }
 
 #[cfg(test)]
