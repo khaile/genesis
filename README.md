@@ -27,6 +27,9 @@ Genesis app is running on Linux arm64 - Omarchy for Apple Silicon.
 - **Optional bucket sync** – pull and upload PDFs through a Hugging Face
   Storage Bucket's S3-compatible API, with optional auto sync at launch and
   every five minutes.
+- **In-app updates** – check for a newer GitHub release from **Genesis →
+  Check for Updates…** (or the About dialog), download and verify it, install
+  it in place, and restart.
 
 ## Install
 
@@ -108,6 +111,5 @@ The library database is `genesis.db`; cover thumbnails are cached separately.
 
 ## License
 
-Application code is [MIT licensed](LICENSE). Bundled fonts (Instrument Serif
-and IBM Plex Mono) are under the SIL Open Font License; see
-`assets/fonts/LICENSE-*`.
+Application code is [MIT licensed](LICENSE). Bundled fonts (Inter and
+Literata) are under the SIL Open Font License; see `assets/fonts/LICENSE-*`.

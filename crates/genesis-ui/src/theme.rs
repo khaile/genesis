@@ -4,8 +4,10 @@ use gpui_kit::{
     App, FontWeight, Hsla, Rems, Rgba, SharedString, component::Theme, hsla, px, rems, rgb,
 };
 
-pub const MONO: &str = "IBM Plex Mono";
-pub const SERIF: &str = "Instrument Serif";
+/// Interface sans serif: every label, control, and body text in the app chrome.
+pub const SANS: &str = "Inter";
+/// Reading serif: document titles, display headings, and the reading view.
+pub const SERIF: &str = "Literata";
 
 /// The rem size every design length below was drawn against.
 pub const BASE_REM: f32 = 16.0;
@@ -97,8 +99,8 @@ pub fn set_font(family: SharedString, size: f32, cx: &mut App) {
 /// components share the app's paper-and-ink visual language.
 pub fn init(cx: &mut App) {
     Theme::update(cx, |theme| {
-        theme.font_family = MONO.into();
-        theme.mono_font_family = MONO.into();
+        theme.font_family = SANS.into();
+        theme.mono_font_family = SANS.into();
         theme.font_size = px(16.);
         theme.mono_font_size = px(13.);
         theme.radius = px(6.);

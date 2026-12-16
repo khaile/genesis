@@ -10,4 +10,5 @@ pub mod components;
 pub mod fonts;
 mod library_view;
 pub mod theme;
+mod update;
 pub mod views;

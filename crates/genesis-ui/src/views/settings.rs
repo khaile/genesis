@@ -18,6 +18,8 @@ use gpui_kit::{
     px,
 };
 
+use genesis_core::brand;
+
 use crate::{
     app::GenesisApp,
     fonts::{MAX_SIZE, MIN_SIZE, SIZE_STEP},
@@ -157,9 +159,12 @@ impl GenesisApp {
                             .child(div().h(px(1.)).w_full().bg(theme::border()))
                             .child(section_intro(
                                 "Bring your library along",
-                                "Genesis talks to your Storage Bucket over the S3 API. PDFs \
-                                 and reading progress stay on this machine; the bucket holds \
-                                 the files.",
+                                format!(
+                                    "{} talks to your Storage Bucket over the S3 API. PDFs \
+                                     and reading progress stay on this machine; the bucket holds \
+                                     the files.",
+                                    brand::DISPLAY_NAME
+                                ),
                             ))
                             .child(
                                 Form::new()
@@ -228,10 +233,11 @@ impl GenesisApp {
                                                     .text_size(theme::rem(11.5))
                                                     .line_height(theme::rem(18.))
                                                     .text_color(theme::muted())
-                                                    .child(
-                                                        "Pull and upload changes when Genesis \
+                                                    .child(format!(
+                                                        "Pull and upload changes when {} \
                                                          starts and every 5 minutes.",
-                                                    ),
+                                                        brand::DISPLAY_NAME
+                                                    )),
                                             ),
                                     )
                                     .child(

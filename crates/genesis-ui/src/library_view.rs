@@ -127,6 +127,14 @@ impl LibraryView {
         self.sync_covers();
     }
 
+    /// Reload the library and return to its first page. Used when leaving the
+    /// reader, since the document just closed is now the most recently opened
+    /// one and has moved to the front of the list.
+    pub(crate) fn reload_at_first_page(&mut self) {
+        self.page = 0;
+        self.reload();
+    }
+
     /// Move by `delta` pages, clamped to the existing pages. Returns whether
     /// the page changed.
     pub(crate) fn change_page(&mut self, delta: isize) -> bool {
@@ -321,5 +329,26 @@ mod tests {
         assert_eq!(view.page(), 0);
         assert_eq!(view.rows().len(), 2);
         assert_eq!(view.page_bounds(), (0, 2));
+    }
+
+    #[test]
+    fn reload_at_first_page_returns_to_the_first_page() {
+        let titles: Vec<String> = (0..25).map(|index| format!("Book {index}")).collect();
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let (mut view, covers) = view(&titles);
+        assert!(view.change_page(2));
+        assert_eq!(view.page(), 2);
+
+        // Reordering the most recently opened document to the front moves it
+        // to the first page, which the reset makes visible.
+        let mut entries = covers.entries.borrow_mut();
+        let newest = entries.remove(22);
+        entries.insert(0, newest);
+        drop(entries);
+
+        view.reload_at_first_page();
+        assert_eq!(view.page(), 0);
+        assert_eq!(view.page_bounds(), (0, 10));
+        assert_eq!(view.rows()[0].document.title, "Book 22");
     }
 }

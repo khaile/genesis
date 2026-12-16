@@ -17,6 +17,8 @@ use gpui_kit::{
     px, relative,
 };
 
+use genesis_core::brand;
+
 use crate::{
     app::{GenesisApp, View},
     components::eyebrow,
@@ -138,17 +140,10 @@ impl GenesisApp {
                     .gap_1()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(img(crate::assets::APP_ICON).w(px(40.)).h(px(40.)))
-                            .child(
-                                div()
-                                    .font_family(theme::SERIF)
-                                    .text_size(theme::rem(42.))
-                                    .line_height(theme::rem(44.))
-                                    .child("Genesis"),
-                            ),
+                            .font_family(theme::SERIF)
+                            .text_size(theme::rem(42.))
+                            .line_height(theme::rem(44.))
+                            .child(brand::DISPLAY_NAME),
                     )
                     .child(eyebrow("A quiet place to read PDFs")),
             )
@@ -166,6 +161,7 @@ impl GenesisApp {
                             .child(
                                 Button::new("library-open")
                                     .ghost()
+                                    .cursor_pointer()
                                     .icon(IconName::FolderOpen)
                                     .label("Open PDF")
                                     .on_click(cx.listener(Self::on_open_click)),
@@ -173,6 +169,7 @@ impl GenesisApp {
                             .child(
                                 Button::new("library-sync")
                                     .ghost()
+                                    .when(!syncing, |this| this.cursor_pointer())
                                     .icon(IconName::RefreshCw)
                                     .label(if syncing { "Syncing…" } else { "Sync bucket" })
                                     .loading(syncing)
@@ -182,6 +179,7 @@ impl GenesisApp {
                             .child(
                                 Button::new("library-settings")
                                     .ghost()
+                                    .cursor_pointer()
                                     .icon(IconName::Settings)
                                     .label("Settings")
                                     .on_click(cx.listener(Self::on_settings_click)),
@@ -191,9 +189,13 @@ impl GenesisApp {
                                 this.child(
                                     Button::new("library-about")
                                         .ghost()
+                                        .cursor_pointer()
                                         .icon(IconName::Info)
-                                        .tooltip("About Genesis")
-                                        .accessibility_label("About Genesis")
+                                        .tooltip(format!("About {}", brand::DISPLAY_NAME))
+                                        .accessibility_label(format!(
+                                            "About {}",
+                                            brand::DISPLAY_NAME
+                                        ))
                                         .on_click(cx.listener(Self::on_about_click)),
                                 )
                             }),
@@ -431,12 +433,15 @@ impl GenesisApp {
                     .child(
                         Button::new("empty-open")
                             .primary()
+                            .cursor_pointer()
                             .icon(IconName::FolderOpen)
                             .label("Open a PDF")
                             .on_click(cx.listener(Self::on_open_click)),
                     )
                     .child(
                         Button::new("empty-settings")
+                            .cursor_pointer()
+                            .icon(IconName::Cloud)
                             .label("Connect a bucket")
                             .on_click(cx.listener(Self::on_settings_click)),
                     ),
