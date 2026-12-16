@@ -35,16 +35,16 @@ impl GenesisApp {
             .min_h_0()
             .child(self.library_header(syncing, has_bucket, cx));
 
-        if !self.library_all.is_empty() || !self.library_query.is_empty() {
+        if self.library_view.has_entries() || !self.library_view.query().is_empty() {
             page = page.child(self.library_search_bar());
         }
 
-        if self.library_rows.is_empty() {
+        if self.library_view.rows().is_empty() {
             page = page.child(self.empty_library(cx));
         } else {
-            let (start, end) = self.library_page_bounds();
+            let (start, end) = self.library_view.page_bounds();
             let mut list = div()
-                .id(format!("library-list-{}", self.library_page))
+                .id(format!("library-list-{}", self.library_view.page()))
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -63,12 +63,12 @@ impl GenesisApp {
 
     /// Previous/next controls for the library, ten documents at a time.
     fn library_pagination(&mut self, cx: &mut Context<Self>) -> Div {
-        let pages = self.library_page_count();
+        let pages = self.library_view.page_count();
         if pages <= 1 {
             return div();
         }
-        let (start, end) = self.library_page_bounds();
-        let page = self.library_page;
+        let (start, end) = self.library_view.page_bounds();
+        let page = self.library_view.page();
 
         div()
             .flex()
@@ -86,7 +86,7 @@ impl GenesisApp {
                         "Showing {}–{} of {}",
                         start + 1,
                         end,
-                        self.library_rows.len()
+                        self.library_view.rows().len()
                     )),
             )
             .child(
@@ -212,7 +212,7 @@ impl GenesisApp {
     }
 
     fn library_row(&self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
-        let entry = &self.library_rows[index];
+        let entry = &self.library_view.rows()[index];
         let document = &entry.document;
         let reading = entry.reading;
         let page_count = document.page_count.unwrap_or(0);
@@ -268,7 +268,7 @@ impl GenesisApp {
                     .border_1()
                     .border_color(theme::border())
                     .bg(theme::surface())
-                    .child(match self.thumbnails.get(&document.id) {
+                    .child(match self.library_view.cover(&document.id) {
                         Some(image) => img(ImageSource::Render(image.clone()))
                             .object_fit(ObjectFit::Contain)
                             .w_full()
@@ -368,7 +368,7 @@ impl GenesisApp {
     }
 
     fn empty_library(&mut self, cx: &mut Context<Self>) -> Div {
-        if !self.library_query.trim().is_empty() {
+        if !self.library_view.query().trim().is_empty() {
             return div()
                 .flex()
                 .flex_col()
@@ -383,7 +383,10 @@ impl GenesisApp {
                         .text_size(theme::rem(30.))
                         .line_height(theme::rem(34.))
                         .text_color(theme::ink())
-                        .child(format!("No titles match “{}”.", self.library_query.trim())),
+                        .child(format!(
+                            "No titles match “{}”.",
+                            self.library_view.query().trim()
+                        )),
                 )
                 .child(
                     div()
@@ -447,7 +450,8 @@ impl GenesisApp {
         cx: &mut Context<Self>,
     ) {
         let Some(entry) = self
-            .library_rows
+            .library_view
+            .rows()
             .iter()
             .find(|entry| entry.document.id == document_id)
         else {
@@ -501,7 +505,8 @@ impl GenesisApp {
         cx: &mut Context<Self>,
     ) {
         let Some(entry) = self
-            .library_rows
+            .library_view
+            .rows()
             .iter()
             .find(|entry| entry.document.id == document_id)
         else {
@@ -573,7 +578,8 @@ impl GenesisApp {
         cx: &mut Context<Self>,
     ) {
         let Some(entry) = self
-            .library_rows
+            .library_view
+            .rows()
             .iter()
             .find(|entry| entry.document.id == document_id)
         else {

@@ -1,7 +1,7 @@
 //! The root view and shared application state.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -26,15 +26,16 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::{
     build_info,
     config::BucketConfig,
-    db::{Bookmark, Document, LibraryEntry},
+    db::{Bookmark, Document},
     fonts::FontConfig,
     library::{Library, LibraryEvent, LibraryEvents},
+    library_view::LibraryView,
     page_layout::{DEFAULT_ASPECT, PageLayout},
     pdf::{MAX_RENDER_WIDTH, PdfEvents, PdfRenderer, RenderOutcome, SearchMatch},
     preferences::Preferences,
     text_layer::{TextGlyph, selection_text},
     theme,
-    thumbnails::{ThumbnailEvents, ThumbnailService},
+    thumbnails::ThumbnailEvents,
     toc::TocEntry,
 };
 
@@ -52,9 +53,6 @@ fn clamp_sidebar_width(x: f32, viewport: f32) -> f32 {
     let max = (viewport - READER_PADDING - READER_MIN_WIDTH).max(SIDEBAR_MIN_WIDTH);
     x.clamp(SIDEBAR_MIN_WIDTH, max)
 }
-
-/// Number of library entries shown per page.
-pub(crate) const LIBRARY_PAGE_SIZE: usize = 10;
 
 /// Horizontal padding of the reader's page area (32px on each side).
 pub(crate) const READER_PADDING: f32 = 64.0;
@@ -242,13 +240,9 @@ pub struct GenesisApp {
     pub(crate) library: Library,
     prefs: Preferences,
     pub(crate) renderer: PdfRenderer,
-    /// The filtered library rows currently shown.
-    pub(crate) library_rows: Vec<LibraryEntry>,
-    /// The whole library, before the title search is applied.
-    pub(crate) library_all: Vec<LibraryEntry>,
+    /// Search, paging, and covers for the library screen.
+    pub(crate) library_view: LibraryView,
     pub(crate) library_search: Entity<InputState>,
-    pub(crate) library_query: String,
-    pub(crate) library_page: usize,
     pub(crate) view: View,
     pub(crate) reader: Option<ReaderState>,
     pub(crate) settings: Option<SettingsState>,
@@ -259,9 +253,6 @@ pub struct GenesisApp {
     /// Every installed family, plus the configured one, for the font picker.
     pub(crate) font_families: Vec<SharedString>,
     pub(crate) sync_running: bool,
-    pub(crate) thumbnails: HashMap<String, Arc<RenderImage>>,
-    thumbnail_service: ThumbnailService,
-    requested_thumbnails: HashSet<String>,
     focus_handle: FocusHandle,
     generation: u64,
     status_sequence: u64,
@@ -287,16 +278,11 @@ impl GenesisApp {
             prefs,
             library_events,
         } = services;
-        let library_all = library.entries().unwrap_or_default();
-        let library_rows = library_all.clone();
+        let (library_view, thumbnail_events) = LibraryView::start(library.clone());
         let library_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search titles…"));
         cx.subscribe(&library_search, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.library_query = input.read(cx).value().to_string();
-                this.apply_library_filter();
-                this.library_page = 0;
-                this.prune_thumbnails();
-                this.enqueue_thumbnails();
+                this.library_view.set_query(input.read(cx).value().as_ref());
                 cx.notify();
             }
         })
@@ -305,7 +291,6 @@ impl GenesisApp {
         let font = FontConfig::load(&prefs).unwrap_or_default();
         let font_families = available_font_families(cx, &font.family);
         let (renderer, render_events) = PdfRenderer::start();
-        let (thumbnail_service, thumbnail_events) = ThumbnailService::start();
 
         Self::spawn_render_pump(render_events, window, cx);
         Self::spawn_library_pump(library_events, window, cx);
@@ -321,11 +306,8 @@ impl GenesisApp {
             library,
             prefs,
             renderer,
-            library_rows,
-            library_all,
+            library_view,
             library_search,
-            library_query: String::new(),
-            library_page: 0,
             view: View::Library,
             reader: None,
             settings: None,
@@ -334,9 +316,6 @@ impl GenesisApp {
             font,
             font_families,
             sync_running: false,
-            thumbnails: HashMap::new(),
-            thumbnail_service,
-            requested_thumbnails: HashSet::new(),
             focus_handle: cx.focus_handle(),
             generation: 0,
             status_sequence: 0,
@@ -344,7 +323,6 @@ impl GenesisApp {
         if let Some(path) = initial_pdf {
             app.import_paths(vec![path], window, cx);
         }
-        app.enqueue_thumbnails();
         if app.bucket_config.auto_sync && app.bucket_config.validate().is_ok() {
             app.start_sync(window, cx);
         }
@@ -434,16 +412,9 @@ impl GenesisApp {
                 let updated = this.update_in(cx, |app, _window, cx| {
                     // A thumbnail can finish after its document was removed or
                     // after the library moved to another page.
-                    let (start, end) = app.library_page_bounds();
-                    if !app.library_rows[start..end]
-                        .iter()
-                        .any(|entry| entry.document.id == thumbnail.document_id)
-                    {
-                        return;
+                    if app.library_view.accept_cover(thumbnail) {
+                        cx.notify();
                     }
-                    app.thumbnails
-                        .insert(thumbnail.document_id, thumbnail.image);
-                    cx.notify();
                 });
                 if updated.is_err() {
                     break;
@@ -454,39 +425,11 @@ impl GenesisApp {
     }
 
     pub(crate) fn reload_library(&mut self) {
-        self.library_all = self.library.entries().unwrap_or_default();
-        self.apply_library_filter();
-        self.clamp_library_page();
-        self.prune_thumbnails();
-        self.enqueue_thumbnails();
-    }
-
-    /// Rebuild the visible list from the full library and the current query.
-    fn apply_library_filter(&mut self) {
-        self.library_rows = filter_library(&self.library_all, &self.library_query);
-    }
-
-    pub(crate) fn library_page_count(&self) -> usize {
-        self.library_rows.len().div_ceil(LIBRARY_PAGE_SIZE).max(1)
-    }
-
-    pub(crate) fn library_page_bounds(&self) -> (usize, usize) {
-        let start = (self.library_page * LIBRARY_PAGE_SIZE).min(self.library_rows.len());
-        let end = (start + LIBRARY_PAGE_SIZE).min(self.library_rows.len());
-        (start, end)
-    }
-
-    pub(crate) fn clamp_library_page(&mut self) {
-        self.library_page = self.library_page.min(self.library_page_count() - 1);
+        self.library_view.reload();
     }
 
     pub(crate) fn change_library_page(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let last = self.library_page_count() as isize - 1;
-        let next = (self.library_page as isize + delta).clamp(0, last) as usize;
-        if next != self.library_page {
-            self.library_page = next;
-            self.prune_thumbnails();
-            self.enqueue_thumbnails();
+        if self.library_view.change_page(delta) {
             cx.notify();
         }
     }
@@ -495,8 +438,6 @@ impl GenesisApp {
     pub(crate) fn remove_document_now(&mut self, document: &Document, cx: &mut Context<Self>) {
         match self.library.remove(&document.id) {
             Ok(summary) => {
-                self.thumbnails.remove(&document.id);
-                self.requested_thumbnails.remove(&document.id);
                 self.reload_library();
                 if summary.warnings.is_empty() {
                     self.set_status(
@@ -547,37 +488,6 @@ impl GenesisApp {
                 StatusKind::Error,
                 cx,
             ),
-        }
-    }
-
-    /// Keep only the covers the current library page can show. Only one page
-    /// is visible at a time, so caching every cover in the library would grow
-    /// with the library for no benefit.
-    fn prune_thumbnails(&mut self) {
-        let (start, end) = self.library_page_bounds();
-        let visible: HashSet<String> = self.library_rows[start..end]
-            .iter()
-            .map(|entry| entry.document.id.clone())
-            .collect();
-        self.thumbnails.retain(|id, _| visible.contains(id));
-        self.requested_thumbnails.retain(|id| visible.contains(id));
-    }
-
-    fn enqueue_thumbnails(&mut self) {
-        let (start, end) = self.library_page_bounds();
-        for entry in &self.library_rows[start..end] {
-            let document_id = entry.document.id.clone();
-            if self.thumbnails.contains_key(&document_id)
-                || !self.requested_thumbnails.insert(document_id.clone())
-            {
-                continue;
-            }
-            tracing::debug!(%document_id, "queueing cover thumbnail");
-            self.thumbnail_service.request(
-                &document_id,
-                PathBuf::from(&entry.document.local_path),
-                self.library.cover_path(&document_id),
-            );
         }
     }
 
@@ -1981,18 +1891,6 @@ fn tile_range_for(
     (first.min(tile_count - 1), last.min(tile_count - 1))
 }
 
-fn filter_library(entries: &[LibraryEntry], query: &str) -> Vec<LibraryEntry> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return entries.to_vec();
-    }
-    entries
-        .iter()
-        .filter(|entry| entry.document.title.to_lowercase().contains(&query))
-        .cloned()
-        .collect()
-}
-
 fn file_url_to_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file://")?;
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
@@ -2003,10 +1901,8 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LibraryEntry, READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, file_url_to_path,
-        filter_library, tile_range_for,
+        READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, file_url_to_path, tile_range_for,
     };
-    use crate::db::{Document, ReadingState};
     use crate::page_layout::PageLayout;
     use std::path::PathBuf;
 
@@ -2036,24 +1932,6 @@ mod tests {
         assert_eq!(file_url_to_path("https://example.com/a.pdf"), None);
     }
 
-    fn entry(title: &str) -> LibraryEntry {
-        LibraryEntry {
-            document: Document {
-                id: title.to_lowercase().replace(' ', "-"),
-                title: title.to_string(),
-                file_name: format!("{title}.pdf"),
-                local_path: format!("/tmp/{title}.pdf"),
-                size_bytes: 1,
-                page_count: None,
-                remote_key: None,
-                created_at: 0,
-                updated_at: 0,
-                last_opened_at: None,
-            },
-            reading: ReadingState::default(),
-        }
-    }
-
     #[test]
     fn visible_tile_range_follows_the_scroll_offset() {
         // Ten equal tiles: a 3200px-wide page fifteen times taller than wide.
@@ -2070,21 +1948,5 @@ mod tests {
             tile_range_for(&PageLayout::new(3200, 1.32), 1000.0, 0.0, 200.0),
             (0, 0)
         );
-    }
-
-    #[test]
-    fn library_search_matches_titles_case_insensitively() {
-        let entries = vec![
-            entry("Quantum Computation"),
-            entry("Attention Is All You Need"),
-            entry("The Art of War"),
-        ];
-
-        assert_eq!(filter_library(&entries, "").len(), 3);
-        assert_eq!(filter_library(&entries, "   ").len(), 3);
-        assert_eq!(filter_library(&entries, "quantum").len(), 1);
-        assert_eq!(filter_library(&entries, "ALL").len(), 1);
-        assert_eq!(filter_library(&entries, "art").len(), 1);
-        assert!(filter_library(&entries, "nothing").is_empty());
     }
 }
