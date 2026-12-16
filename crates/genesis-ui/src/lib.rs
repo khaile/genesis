@@ -6,7 +6,6 @@
 
 pub mod app;
 pub mod assets;
-pub mod build_info;
 pub mod components;
 pub mod fonts;
 mod library_view;

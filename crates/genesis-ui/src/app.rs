@@ -23,7 +23,7 @@ use gpui_kit::{
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::{build_info, fonts::FontConfig, library_view::LibraryView, theme};
+use crate::{fonts::FontConfig, library_view::LibraryView, theme};
 use genesis_core::{
     config::BucketConfig,
     db::{Bookmark, Document},
@@ -239,6 +239,8 @@ pub(crate) struct SettingsState {
 pub struct GenesisApp {
     pub(crate) library: Library,
     prefs: Preferences,
+    /// Version and revision shown in About.
+    build: BuildInfo,
     pub(crate) renderer: PdfRenderer,
     /// Search, paging, and covers for the library screen.
     pub(crate) library_view: LibraryView,
@@ -258,11 +260,19 @@ pub struct GenesisApp {
     status_sequence: u64,
 }
 
+/// Version and revision of the running build, supplied by the binary.
+#[derive(Clone, Debug)]
+pub struct BuildInfo {
+    pub version: &'static str,
+    pub commit: &'static str,
+}
+
 /// Everything the composition root hands to a new app window.
 pub struct AppServices {
     pub library: Library,
     pub prefs: Preferences,
     pub library_events: LibraryEvents,
+    pub build: BuildInfo,
 }
 
 impl GenesisApp {
@@ -277,6 +287,7 @@ impl GenesisApp {
             library,
             prefs,
             library_events,
+            build,
         } = services;
         let (library_view, thumbnail_events) = LibraryView::start(library.clone());
         let library_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search titles…"));
@@ -305,6 +316,7 @@ impl GenesisApp {
         let mut app = Self {
             library,
             prefs,
+            build,
             renderer,
             library_view,
             library_search,
@@ -1716,8 +1728,9 @@ impl GenesisApp {
     }
 
     pub(crate) fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.open_dialog(cx, |dialog, _, _| {
-            dialog.w(px(340.)).content(|content, _, _| {
+        let BuildInfo { version, commit } = self.build.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.w(px(340.)).content(move |content, _, _| {
                 content.child(
                     div()
                         .flex()
@@ -1738,11 +1751,7 @@ impl GenesisApp {
                                 .text_size(theme::rem(12.5))
                                 .line_height(theme::rem(19.))
                                 .text_color(theme::muted())
-                                .child(format!(
-                                    "Version {} ({})",
-                                    build_info::VERSION,
-                                    build_info::COMMIT
-                                )),
+                                .child(format!("Version {version} ({commit})")),
                         )
                         .child(
                             div()

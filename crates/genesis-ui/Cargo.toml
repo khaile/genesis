@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "The GPUI application layer for Genesis"
-build = "../../build.rs"
 
 [dependencies]
 anyhow.workspace = true

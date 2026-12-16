@@ -3,8 +3,6 @@ name = "genesis"
 version = "0.1.5"
 edition = "2024"
 license = "MIT"
-# The root build.rs belongs to genesis-ui, not this package.
-build = false
 
 [workspace]
 members = ["crates/genesis-core", "crates/genesis-pdf", "crates/genesis-ui"]

@@ -14,9 +14,11 @@ use genesis_core::{
 };
 
 use genesis_ui::app::{
-    About, AppServices, BackToLibrary, GenesisApp, OpenFile, OpenSettings, Quit, SyncNow,
-    ToggleFullscreen, key_bindings,
+    About, AppServices, BackToLibrary, BuildInfo, GenesisApp, OpenFile, OpenSettings, Quit,
+    SyncNow, ToggleFullscreen, key_bindings,
 };
+
+mod build_info;
 
 fn load_fonts(cx: &mut App) {
     let fonts: Vec<Cow<'static, [u8]>> = vec![
@@ -112,6 +114,10 @@ fn main() {
                             library,
                             prefs,
                             library_events,
+                            build: BuildInfo {
+                                version: build_info::VERSION,
+                                commit: build_info::COMMIT,
+                            },
                         },
                         initial_pdf.clone(),
                         open_rx,
