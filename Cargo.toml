@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 license = "MIT"
 
@@ -48,7 +48,7 @@ vello_cpu = { version = "0.4.0", default-features = false, features = [
 
 [package]
 name = "genesis"
-version = "0.1.5"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 
