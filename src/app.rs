@@ -26,12 +26,11 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::{
     build_info,
     config::BucketConfig,
-    db::{Bookmark, Db, Document, LibraryEntry},
+    db::{Bookmark, Document, LibraryEntry},
     fonts::FontConfig,
-    import::{import_pdf_file, normalize_document_name},
-    paths::AppPaths,
+    library::{Library, LibraryEvent, LibraryEvents},
     pdf::{MAX_RENDER_WIDTH, PdfEvents, PdfRenderer, RenderOutcome, SearchMatch, tile_height_for},
-    sync::{BucketSync, SyncEvent, SyncEvents},
+    preferences::Preferences,
     text_layer::{TextGlyph, selection_text},
     theme,
     thumbnails::{ThumbnailEvents, ThumbnailService},
@@ -240,11 +239,11 @@ pub(crate) struct SettingsState {
 }
 
 pub struct GenesisApp {
-    pub(crate) db: Db,
-    pub(crate) paths: AppPaths,
+    pub(crate) library: Library,
+    prefs: Preferences,
     pub(crate) renderer: PdfRenderer,
-    pub(crate) bucket: BucketSync,
-    pub(crate) library: Vec<LibraryEntry>,
+    /// The filtered library rows currently shown.
+    pub(crate) library_rows: Vec<LibraryEntry>,
     /// The whole library, before the title search is applied.
     pub(crate) library_all: Vec<LibraryEntry>,
     pub(crate) library_search: Entity<InputState>,
@@ -268,17 +267,28 @@ pub struct GenesisApp {
     status_sequence: u64,
 }
 
+/// Everything the composition root hands to a new app window.
+pub struct AppServices {
+    pub library: Library,
+    pub prefs: Preferences,
+    pub library_events: LibraryEvents,
+}
+
 impl GenesisApp {
     pub fn new(
-        paths: AppPaths,
-        db: Db,
+        services: AppServices,
         initial_pdf: Option<PathBuf>,
         open_urls: UnboundedReceiver<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let library_all = db.list_library().unwrap_or_default();
-        let library = library_all.clone();
+        let AppServices {
+            library,
+            prefs,
+            library_events,
+        } = services;
+        let library_all = library.entries().unwrap_or_default();
+        let library_rows = library_all.clone();
         let library_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search titles…"));
         cx.subscribe(&library_search, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -291,15 +301,14 @@ impl GenesisApp {
             }
         })
         .detach();
-        let bucket_config = BucketConfig::load(&db).unwrap_or_default();
-        let font = FontConfig::load(&db).unwrap_or_default();
+        let bucket_config = BucketConfig::load(&prefs).unwrap_or_default();
+        let font = FontConfig::load(&prefs).unwrap_or_default();
         let font_families = available_font_families(cx, &font.family);
         let (renderer, render_events) = PdfRenderer::start();
-        let (bucket, sync_events) = BucketSync::start();
         let (thumbnail_service, thumbnail_events) = ThumbnailService::start();
 
         Self::spawn_render_pump(render_events, window, cx);
-        Self::spawn_sync_pump(sync_events, window, cx);
+        Self::spawn_library_pump(library_events, window, cx);
         Self::spawn_thumbnail_pump(thumbnail_events, window, cx);
         Self::spawn_open_url_pump(open_urls, window, cx);
 
@@ -309,11 +318,10 @@ impl GenesisApp {
         .detach();
 
         let mut app = Self {
-            db,
-            paths,
-            renderer,
-            bucket,
             library,
+            prefs,
+            renderer,
+            library_rows,
             library_all,
             library_search,
             library_query: String::new(),
@@ -380,10 +388,11 @@ impl GenesisApp {
         .detach();
     }
 
-    fn spawn_sync_pump(mut events: SyncEvents, window: &mut Window, cx: &mut Context<Self>) {
+    fn spawn_library_pump(mut events: LibraryEvents, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = events.next().await {
-                let updated = this.update_in(cx, |app, _window, cx| app.handle_sync(event, cx));
+                let updated =
+                    this.update_in(cx, |app, _window, cx| app.handle_library_event(event, cx));
                 if updated.is_err() {
                     break;
                 }
@@ -426,7 +435,7 @@ impl GenesisApp {
                     // A thumbnail can finish after its document was removed or
                     // after the library moved to another page.
                     let (start, end) = app.library_page_bounds();
-                    if !app.library[start..end]
+                    if !app.library_rows[start..end]
                         .iter()
                         .any(|entry| entry.document.id == thumbnail.document_id)
                     {
@@ -445,7 +454,7 @@ impl GenesisApp {
     }
 
     pub(crate) fn reload_library(&mut self) {
-        self.library_all = self.db.list_library().unwrap_or_default();
+        self.library_all = self.library.entries().unwrap_or_default();
         self.apply_library_filter();
         self.clamp_library_page();
         self.prune_thumbnails();
@@ -454,16 +463,16 @@ impl GenesisApp {
 
     /// Rebuild the visible list from the full library and the current query.
     fn apply_library_filter(&mut self) {
-        self.library = filter_library(&self.library_all, &self.library_query);
+        self.library_rows = filter_library(&self.library_all, &self.library_query);
     }
 
     pub(crate) fn library_page_count(&self) -> usize {
-        self.library.len().div_ceil(LIBRARY_PAGE_SIZE).max(1)
+        self.library_rows.len().div_ceil(LIBRARY_PAGE_SIZE).max(1)
     }
 
     pub(crate) fn library_page_bounds(&self) -> (usize, usize) {
-        let start = (self.library_page * LIBRARY_PAGE_SIZE).min(self.library.len());
-        let end = (start + LIBRARY_PAGE_SIZE).min(self.library.len());
+        let start = (self.library_page * LIBRARY_PAGE_SIZE).min(self.library_rows.len());
+        let end = (start + LIBRARY_PAGE_SIZE).min(self.library_rows.len());
         (start, end)
     }
 
@@ -482,144 +491,63 @@ impl GenesisApp {
         }
     }
 
-    /// Delete a document's database row, local PDF and cached cover.
+    /// Remove a document's database row, local PDF and cached cover.
     pub(crate) fn remove_document_now(&mut self, document: &Document, cx: &mut Context<Self>) {
-        let mut warning = None;
-        // Every bucket key this document may occupy: its current key plus both
-        // ends of a rename that has not finished yet.
-        let mut keys: Vec<String> = document.remote_key.clone().into_iter().collect();
-        match self.db.pending_rename(&document.id) {
-            Ok(Some((old_key, new_key))) => {
-                keys.push(old_key);
-                keys.push(new_key);
+        match self.library.remove(&document.id) {
+            Ok(summary) => {
+                self.thumbnails.remove(&document.id);
+                self.requested_thumbnails.remove(&document.id);
+                self.reload_library();
+                if summary.warnings.is_empty() {
+                    self.set_status(
+                        format!("Removed “{}” from the library.", summary.title),
+                        StatusKind::Success,
+                        cx,
+                    );
+                } else {
+                    self.set_status(
+                        format!(
+                            "Removed “{}” from the library, but {}.",
+                            summary.title,
+                            summary.warnings.join("; ")
+                        ),
+                        StatusKind::Error,
+                        cx,
+                    );
+                }
             }
-            Ok(None) => {}
-            Err(error) => {
-                warning = Some(format!("could not read the pending rename: {error}"));
-            }
-        }
-        keys.sort();
-        keys.dedup();
-
-        if let Err(error) = self.db.remove_document(&document.id) {
-            self.set_status(
+            Err(error) => self.set_status(
                 format!("Could not remove “{}”: {error}", document.title),
                 StatusKind::Error,
-                cx,
-            );
-            return;
-        }
-
-        for key in keys {
-            // Mark it before the bucket request: if that fails or the app
-            // quits, the next sync retries the deletion instead of
-            // re-downloading the file.
-            if let Err(error) = self.db.mark_object_deleted(&key) {
-                warning.get_or_insert_with(|| {
-                    format!("could not remember to delete {key} from the bucket: {error}")
-                });
-            }
-            self.bucket
-                .delete(self.bucket_config.clone(), self.db.clone(), key);
-        }
-
-        match std::fs::remove_file(&document.local_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                warning = Some(format!("could not delete {}: {error}", document.local_path));
-            }
-        }
-        let cover = self.paths.covers_dir.join(format!("{}.png", document.id));
-        if let Err(error) = std::fs::remove_file(&cover)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            warning.get_or_insert_with(|| format!("could not delete {}: {error}", cover.display()));
-        }
-
-        self.thumbnails.remove(&document.id);
-        self.requested_thumbnails.remove(&document.id);
-        self.reload_library();
-
-        match warning {
-            Some(warning) => self.set_status(
-                format!(
-                    "Removed “{}” from the library, but {warning}.",
-                    document.title
-                ),
-                StatusKind::Error,
-                cx,
-            ),
-            None => self.set_status(
-                format!("Removed “{}” from the library.", document.title),
-                StatusKind::Success,
                 cx,
             ),
         }
     }
 
     /// Rename a document locally and, when it is synced, in the bucket as well.
-    /// The bucket rename is stored first so a failed request is retried by the
-    /// next sync instead of being lost.
+    /// The library commits the local rename and the bucket move together, so a
+    /// failed request is retried by the next sync instead of being lost.
     pub(crate) fn rename_document_now(
         &mut self,
         document: &Document,
         input: &str,
         cx: &mut Context<Self>,
     ) {
-        let name = normalize_document_name(input);
-        if name.is_empty() {
-            self.set_status("A document name cannot be empty.", StatusKind::Error, cx);
-            return;
-        }
-        // Read the current row: a queued rename or a double submit may have
-        // changed it since the caller captured the document.
-        let current = self.db.get_document(&document.id).ok().flatten();
-        let (title, file_name, remote_key) = match current {
-            Some(current) => (current.title, current.file_name, current.remote_key),
-            None => (
-                document.title.clone(),
-                document.file_name.clone(),
-                document.remote_key.clone(),
-            ),
-        };
-        if name == title && file_name == format!("{name}.pdf") {
-            return;
-        }
-        let file_name = format!("{name}.pdf");
-        if let Err(error) = self.db.rename_document(&document.id, &name, &file_name) {
-            self.set_status(
+        match self.library.rename(&document.id, input) {
+            Ok(renamed) => {
+                self.reload_library();
+                self.set_status(
+                    format!("Renamed to “{}”.", renamed.title),
+                    StatusKind::Success,
+                    cx,
+                );
+            }
+            Err(error) => self.set_status(
                 format!("Could not rename “{}”: {error}", document.title),
                 StatusKind::Error,
                 cx,
-            );
-            return;
+            ),
         }
-
-        if let Some(old_key) = remote_key {
-            let new_key = self.bucket_config.object_key(&file_name);
-            if let Err(error) = self
-                .db
-                .mark_pending_rename(&document.id, &old_key, &new_key)
-            {
-                self.set_status(
-                    format!("Renamed locally, but could not queue the bucket rename: {error}"),
-                    StatusKind::Error,
-                    cx,
-                );
-            } else {
-                self.bucket.rename(
-                    self.bucket_config.clone(),
-                    self.db.clone(),
-                    document.id.clone(),
-                    old_key,
-                    new_key,
-                );
-            }
-        }
-
-        self.reload_library();
-        self.set_status(format!("Renamed to “{name}”."), StatusKind::Success, cx);
     }
 
     /// Keep only the covers the current library page can show. Only one page
@@ -627,7 +555,7 @@ impl GenesisApp {
     /// with the library for no benefit.
     fn prune_thumbnails(&mut self) {
         let (start, end) = self.library_page_bounds();
-        let visible: HashSet<String> = self.library[start..end]
+        let visible: HashSet<String> = self.library_rows[start..end]
             .iter()
             .map(|entry| entry.document.id.clone())
             .collect();
@@ -637,7 +565,7 @@ impl GenesisApp {
 
     fn enqueue_thumbnails(&mut self) {
         let (start, end) = self.library_page_bounds();
-        for entry in &self.library[start..end] {
+        for entry in &self.library_rows[start..end] {
             let document_id = entry.document.id.clone();
             if self.thumbnails.contains_key(&document_id)
                 || !self.requested_thumbnails.insert(document_id.clone())
@@ -648,7 +576,7 @@ impl GenesisApp {
             self.thumbnail_service.request(
                 &document_id,
                 PathBuf::from(&entry.document.local_path),
-                self.paths.covers_dir.clone(),
+                self.library.cover_path(&document_id),
             );
         }
     }
@@ -697,15 +625,15 @@ impl GenesisApp {
             );
             return;
         }
-        let reading = self.db.reading_state(&document.id).unwrap_or_default();
+        let reading = self.library.reading_state(&document.id).unwrap_or_default();
         let page_count = document.page_count.unwrap_or(0);
         let page = if page_count > 0 {
             reading.page.min(page_count.saturating_sub(1))
         } else {
             reading.page
         };
-        let _ = self.db.touch_opened(&document.id);
-        let bookmarks = self.db.bookmarks(&document.id).unwrap_or_default();
+        let _ = self.library.touch_opened(&document.id);
+        let bookmarks = self.library.bookmarks(&document.id).unwrap_or_default();
         self.generation += 1;
         let generation = self.generation;
         self.renderer.open(&document.id, path, generation);
@@ -981,12 +909,15 @@ impl GenesisApp {
         cx.notify();
     }
 
-    fn handle_sync(&mut self, event: SyncEvent, cx: &mut Context<Self>) {
+    fn handle_library_event(&mut self, event: LibraryEvent, cx: &mut Context<Self>) {
         match event {
-            SyncEvent::Status(message) => {
+            LibraryEvent::Status(message) => {
                 self.set_status(message, StatusKind::Info, cx);
             }
-            SyncEvent::Progress { done, total, label } => {
+            LibraryEvent::Problem(message) => {
+                self.set_status(message, StatusKind::Error, cx);
+            }
+            LibraryEvent::Progress { done, total, label } => {
                 self.status_sequence += 1;
                 self.status = Some(Status {
                     text: format!("{label} · {done}/{total}").into(),
@@ -994,48 +925,21 @@ impl GenesisApp {
                 });
                 cx.notify();
             }
-            SyncEvent::Downloaded { title, .. } => {
+            LibraryEvent::Changed => {
                 self.reload_library();
-                self.set_status(format!("Downloaded {title}"), StatusKind::Success, cx);
+                cx.notify();
             }
-            SyncEvent::Uploaded { key, .. } => {
-                self.reload_library();
-                self.set_status(format!("Uploaded {key}"), StatusKind::Success, cx);
-            }
-            SyncEvent::Deleted { key } => {
-                self.set_status(
-                    format!("Deleted {key} from the bucket"),
-                    StatusKind::Success,
-                    cx,
-                );
-            }
-            SyncEvent::Renamed {
-                document_id: _,
-                old_key,
-                new_key,
-            } => {
-                self.reload_library();
-                self.set_status(
-                    format!("Renamed {old_key} to {new_key} in the bucket"),
-                    StatusKind::Success,
-                    cx,
-                );
-            }
-            SyncEvent::Finished {
-                downloaded,
-                uploaded,
-                skipped,
-                failed,
-            } => {
+            LibraryEvent::Finished(summary) => {
                 self.sync_running = false;
                 self.reload_library();
                 let message = format!(
-                    "Sync finished · {downloaded} downloaded · {uploaded} uploaded · \
-                     {skipped} up to date · {failed} failed"
+                    "Sync finished · {} downloaded · {} uploaded · \
+                     {} up to date · {} failed",
+                    summary.downloaded, summary.uploaded, summary.skipped, summary.failed
                 );
                 self.set_status(
                     message,
-                    if failed > 0 {
+                    if summary.failed > 0 {
                         StatusKind::Error
                     } else {
                         StatusKind::Success
@@ -1043,7 +947,8 @@ impl GenesisApp {
                     cx,
                 );
             }
-            SyncEvent::Failed(message) => {
+            LibraryEvent::Failed(message) => {
+                self.sync_running = false;
                 self.set_status(message, StatusKind::Error, cx);
             }
         }
@@ -1173,7 +1078,7 @@ impl GenesisApp {
     pub(crate) fn persist_progress(&mut self) {
         if let Some(reader) = &self.reader {
             let _ = self
-                .db
+                .library
                 .save_reading_state(&reader.document.id, reader.page, reader.zoom);
         }
     }
@@ -1181,7 +1086,7 @@ impl GenesisApp {
     pub(crate) fn back_to_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Leaving Settings without saving drops any font preview.
         if self.settings.is_some() {
-            let saved = FontConfig::load(&self.db).unwrap_or_default();
+            let saved = FontConfig::load(&self.prefs).unwrap_or_default();
             if saved != self.font {
                 self.font = saved;
                 self.apply_font(cx);
@@ -1215,8 +1120,8 @@ impl GenesisApp {
     }
 
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.bucket_config = BucketConfig::load(&self.db).unwrap_or_default();
-        self.font = FontConfig::load(&self.db).unwrap_or_default();
+        self.bucket_config = BucketConfig::load(&self.prefs).unwrap_or_default();
+        self.font = FontConfig::load(&self.prefs).unwrap_or_default();
         self.apply_font(cx);
         let config = self.bucket_config.clone();
 
@@ -1295,12 +1200,13 @@ impl GenesisApp {
     pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
         let config = self.collect_bucket_config(cx);
         let result = config
-            .save(&self.db)
-            .and_then(|()| self.font.save(&self.db));
+            .save(&self.prefs)
+            .and_then(|()| self.font.save(&self.prefs));
         match result {
             Ok(()) => {
-                self.bucket_config = BucketConfig::from_db(&self.db).unwrap_or(config);
-                self.font = FontConfig::load(&self.db).unwrap_or_default();
+                self.bucket_config = BucketConfig::from_preferences(&self.prefs).unwrap_or(config);
+                self.font = FontConfig::load(&self.prefs).unwrap_or_default();
+                self.library.configure(self.bucket_config.clone());
                 self.set_status("Settings saved.", StatusKind::Success, cx);
                 self.view = View::Library;
                 self.settings = None;
@@ -1332,11 +1238,11 @@ impl GenesisApp {
             return;
         }
         self.bucket_config = config.clone();
-        let _ = config.save(&self.db);
+        let _ = config.save(&self.prefs);
+        self.library.configure(config);
         self.sync_running = true;
         self.set_status("Contacting the bucket…", StatusKind::Info, cx);
-        self.bucket
-            .sync(config, self.db.clone(), self.paths.library_dir.clone());
+        self.library.sync();
     }
 
     pub(crate) fn test_connection(&mut self, cx: &mut Context<Self>) {
@@ -1345,8 +1251,9 @@ impl GenesisApp {
             self.set_status(message, StatusKind::Error, cx);
             return;
         }
+        self.library.configure(config);
         self.set_status("Testing the bucket connection…", StatusKind::Info, cx);
-        self.bucket.test_connection(config);
+        self.library.test_connection();
     }
 
     pub(crate) fn pick_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1398,8 +1305,7 @@ impl GenesisApp {
             return;
         }
         for path in pdfs {
-            let library_dir = self.paths.library_dir.clone();
-            let db = self.db.clone();
+            let library = self.library.clone();
             let display_name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
@@ -1407,7 +1313,7 @@ impl GenesisApp {
             cx.spawn_in(window, async move |this, cx| {
                 let result = cx
                     .background_executor()
-                    .spawn(async move { import_pdf_file(&path, &library_dir, &db) })
+                    .spawn(async move { library.import_file(&path) })
                     .await;
                 let _ = this.update_in(cx, |app, window, cx| match result {
                     Ok(document) => {
@@ -1848,7 +1754,7 @@ impl GenesisApp {
         };
         let document_id = reader.document.id.clone();
         let page = reader.page;
-        match self.db.toggle_bookmark(&document_id, page) {
+        match self.library.toggle_bookmark(&document_id, page) {
             Ok(true) => self.set_status(
                 format!("Bookmarked page {}", page + 1),
                 StatusKind::Success,
@@ -1873,7 +1779,7 @@ impl GenesisApp {
             return;
         };
         let document_id = reader.document.id.clone();
-        if let Err(error) = self.db.remove_bookmark(&document_id, page) {
+        if let Err(error) = self.library.remove_bookmark(&document_id, page) {
             self.set_status(
                 format!("Could not remove bookmark: {error}"),
                 StatusKind::Error,
@@ -1888,7 +1794,10 @@ impl GenesisApp {
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
-        reader.bookmarks = self.db.bookmarks(&reader.document.id).unwrap_or_default();
+        reader.bookmarks = self
+            .library
+            .bookmarks(&reader.document.id)
+            .unwrap_or_default();
     }
 
     fn handle_open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {

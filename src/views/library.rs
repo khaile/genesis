@@ -39,7 +39,7 @@ impl GenesisApp {
             page = page.child(self.library_search_bar());
         }
 
-        if self.library.is_empty() {
+        if self.library_rows.is_empty() {
             page = page.child(self.empty_library(cx));
         } else {
             let (start, end) = self.library_page_bounds();
@@ -86,7 +86,7 @@ impl GenesisApp {
                         "Showing {}–{} of {}",
                         start + 1,
                         end,
-                        self.library.len()
+                        self.library_rows.len()
                     )),
             )
             .child(
@@ -212,11 +212,12 @@ impl GenesisApp {
     }
 
     fn library_row(&self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
-        let entry = &self.library[index];
+        let entry = &self.library_rows[index];
         let document = &entry.document;
         let reading = entry.reading;
         let page_count = document.page_count.unwrap_or(0);
         let document_id = document.id.clone();
+        let open_id = document.id.clone();
         let rename_id = document.id.clone();
         let opened = reading.updated_at > 0;
         let progress = if page_count > 0 && opened {
@@ -252,7 +253,7 @@ impl GenesisApp {
                       _: &ClickEvent,
                       window: &mut Window,
                       cx: &mut Context<GenesisApp>| {
-                    this.open_document_at(index, window, cx);
+                    this.open_document_by_id(&open_id, window, cx);
                 },
             ))
             .child(
@@ -439,13 +440,17 @@ impl GenesisApp {
             )
     }
 
-    pub(crate) fn open_document_at(
+    pub(crate) fn open_document_by_id(
         &mut self,
-        index: usize,
+        document_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(entry) = self.library.get(index) else {
+        let Some(entry) = self
+            .library_rows
+            .iter()
+            .find(|entry| entry.document.id == document_id)
+        else {
             return;
         };
         let document = entry.document.clone();
@@ -496,7 +501,7 @@ impl GenesisApp {
         cx: &mut Context<Self>,
     ) {
         let Some(entry) = self
-            .library
+            .library_rows
             .iter()
             .find(|entry| entry.document.id == document_id)
         else {
@@ -568,7 +573,7 @@ impl GenesisApp {
         cx: &mut Context<Self>,
     ) {
         let Some(entry) = self
-            .library
+            .library_rows
             .iter()
             .find(|entry| entry.document.id == document_id)
         else {

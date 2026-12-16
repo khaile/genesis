@@ -7,11 +7,14 @@ use gpui_kit::{
 
 use genesis::{
     app::{
-        About, BackToLibrary, GenesisApp, OpenFile, OpenSettings, Quit, SyncNow, ToggleFullscreen,
-        key_bindings,
+        About, AppServices, BackToLibrary, GenesisApp, OpenFile, OpenSettings, Quit, SyncNow,
+        ToggleFullscreen, key_bindings,
     },
+    config::BucketConfig,
     db::Db,
+    library::{Library, LibraryPaths},
     paths::AppPaths,
+    preferences::Preferences,
 };
 
 fn load_fonts(cx: &mut App) {
@@ -38,6 +41,11 @@ fn main() {
     let (open_tx, open_rx) = tokio::sync::mpsc::unbounded_channel();
     let paths = AppPaths::discover().expect("could not set up application directories");
     let db = Db::open(&paths.db_path).expect("could not open the library database");
+    let prefs = Preferences::new(db.clone());
+    let config = BucketConfig::load(&prefs).unwrap_or_default();
+    let library_paths = LibraryPaths::new(paths.library_dir.clone(), paths.covers_dir.clone());
+    let (library, library_events) =
+        Library::open(db, library_paths, config).expect("could not open the library");
 
     let platform = gpui_kit::application().with_assets(genesis::assets::AppAssets);
     platform.on_open_urls(move |urls| {
@@ -49,7 +57,7 @@ fn main() {
         load_fonts(cx);
         gpui_kit::init(cx);
         genesis::theme::init(cx);
-        let font = genesis::fonts::FontConfig::load(&db).unwrap_or_default();
+        let font = genesis::fonts::FontConfig::load(&prefs).unwrap_or_default();
         genesis::theme::set_font(font.family, font.size, cx);
         cx.bind_keys(key_bindings());
         cx.set_menus([
@@ -94,8 +102,11 @@ fn main() {
             move |window, cx| {
                 cx.new(|cx| {
                     GenesisApp::new(
-                        paths.clone(),
-                        db.clone(),
+                        AppServices {
+                            library,
+                            prefs,
+                            library_events,
+                        },
                         initial_pdf.clone(),
                         open_rx,
                         window,

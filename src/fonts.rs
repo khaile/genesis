@@ -3,7 +3,7 @@
 use anyhow::Result;
 use gpui_kit::SharedString;
 
-use crate::{db::Db, theme};
+use crate::{preferences::Preferences, theme};
 
 const KEY_FAMILY: &str = "ui.font_family";
 const KEY_SIZE: &str = "ui.font_size";
@@ -36,24 +36,24 @@ impl Default for FontConfig {
 impl FontConfig {
     /// Read the stored font settings, falling back to the defaults for
     /// missing or unreadable values.
-    pub fn load(db: &Db) -> Result<Self> {
-        let family = db
-            .setting(KEY_FAMILY)?
+    pub fn load(prefs: &Preferences) -> Result<Self> {
+        let family = prefs
+            .get(KEY_FAMILY)?
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .map(SharedString::from)
             .unwrap_or_else(|| Self::default().family);
-        let size = db
-            .setting(KEY_SIZE)?
+        let size = prefs
+            .get(KEY_SIZE)?
             .and_then(|value| value.trim().parse::<f32>().ok())
             .map(|value| value.clamp(MIN_SIZE, MAX_SIZE))
             .unwrap_or(DEFAULT_SIZE);
         Ok(Self { family, size })
     }
 
-    pub fn save(&self, db: &Db) -> Result<()> {
-        db.set_setting(KEY_FAMILY, self.family.as_ref())?;
-        db.set_setting(KEY_SIZE, &self.size.to_string())?;
+    pub fn save(&self, prefs: &Preferences) -> Result<()> {
+        prefs.set(KEY_FAMILY, self.family.as_ref())?;
+        prefs.set(KEY_SIZE, &self.size.to_string())?;
         Ok(())
     }
 
@@ -78,26 +78,26 @@ mod tests {
     }
 
     #[test]
-    fn font_settings_round_trip_through_the_database() {
-        let db = Db::open_in_memory().unwrap();
+    fn font_settings_round_trip_through_preferences() {
+        let prefs = Preferences::open_in_memory().unwrap();
         let config = FontConfig {
             family: "Instrument Serif".into(),
             size: 14.0,
         };
-        config.save(&db).unwrap();
-        assert_eq!(FontConfig::load(&db).unwrap(), config);
+        config.save(&prefs).unwrap();
+        assert_eq!(FontConfig::load(&prefs).unwrap(), config);
     }
 
     #[test]
     fn missing_or_out_of_range_values_fall_back() {
-        let db = Db::open_in_memory().unwrap();
-        assert_eq!(FontConfig::load(&db).unwrap(), FontConfig::default());
+        let prefs = Preferences::open_in_memory().unwrap();
+        assert_eq!(FontConfig::load(&prefs).unwrap(), FontConfig::default());
 
-        db.set_setting(KEY_SIZE, "200").unwrap();
-        assert_eq!(FontConfig::load(&db).unwrap().size, MAX_SIZE);
+        prefs.set(KEY_SIZE, "200").unwrap();
+        assert_eq!(FontConfig::load(&prefs).unwrap().size, MAX_SIZE);
 
-        db.set_setting(KEY_SIZE, "not a number").unwrap();
-        assert_eq!(FontConfig::load(&db).unwrap().size, DEFAULT_SIZE);
+        prefs.set(KEY_SIZE, "not a number").unwrap();
+        assert_eq!(FontConfig::load(&prefs).unwrap().size, DEFAULT_SIZE);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use crate::db::Db;
+use crate::preferences::Preferences;
 
 const KEY_NAMESPACE: &str = "bucket.namespace";
 const KEY_BUCKET: &str = "bucket.name";
@@ -35,8 +35,8 @@ impl BucketConfig {
     ///
     /// - `HF_BUCKET` (`namespace/bucket`) or `GENESIS_BUCKET`
     /// - `HF_S3_ACCESS_KEY`, `HF_S3_SECRET_KEY`
-    pub fn load(db: &Db) -> Result<Self> {
-        let mut config = Self::from_db(db)?;
+    pub fn load(prefs: &Preferences) -> Result<Self> {
+        let mut config = Self::from_preferences(prefs)?;
 
         if let Ok(value) = std::env::var("HF_BUCKET").or_else(|_| std::env::var("GENESIS_BUCKET"))
             && let Some((namespace, bucket)) = value.split_once('/')
@@ -53,26 +53,26 @@ impl BucketConfig {
         Ok(config)
     }
 
-    pub fn from_db(db: &Db) -> Result<Self> {
+    pub fn from_preferences(prefs: &Preferences) -> Result<Self> {
         Ok(Self {
-            namespace: db.setting(KEY_NAMESPACE)?.unwrap_or_default(),
-            bucket: db.setting(KEY_BUCKET)?.unwrap_or_default(),
-            prefix: db
-                .setting(KEY_PREFIX)?
+            namespace: prefs.get(KEY_NAMESPACE)?.unwrap_or_default(),
+            bucket: prefs.get(KEY_BUCKET)?.unwrap_or_default(),
+            prefix: prefs
+                .get(KEY_PREFIX)?
                 .unwrap_or_else(|| DEFAULT_PREFIX.to_string()),
-            access_key: db.setting(KEY_ACCESS_KEY)?.unwrap_or_default(),
-            secret_key: db.setting(KEY_SECRET_KEY)?.unwrap_or_default(),
-            auto_sync: db.setting(KEY_AUTO_SYNC)?.is_some_and(|value| value == "1"),
+            access_key: prefs.get(KEY_ACCESS_KEY)?.unwrap_or_default(),
+            secret_key: prefs.get(KEY_SECRET_KEY)?.unwrap_or_default(),
+            auto_sync: prefs.get(KEY_AUTO_SYNC)?.is_some_and(|value| value == "1"),
         })
     }
 
-    pub fn save(&self, db: &Db) -> Result<()> {
-        db.set_setting(KEY_NAMESPACE, self.namespace.trim())?;
-        db.set_setting(KEY_BUCKET, self.bucket.trim())?;
-        db.set_setting(KEY_PREFIX, &normalize_prefix(&self.prefix))?;
-        db.set_setting(KEY_ACCESS_KEY, self.access_key.trim())?;
-        db.set_setting(KEY_SECRET_KEY, self.secret_key.trim())?;
-        db.set_setting(KEY_AUTO_SYNC, if self.auto_sync { "1" } else { "0" })?;
+    pub fn save(&self, prefs: &Preferences) -> Result<()> {
+        prefs.set(KEY_NAMESPACE, self.namespace.trim())?;
+        prefs.set(KEY_BUCKET, self.bucket.trim())?;
+        prefs.set(KEY_PREFIX, &normalize_prefix(&self.prefix))?;
+        prefs.set(KEY_ACCESS_KEY, self.access_key.trim())?;
+        prefs.set(KEY_SECRET_KEY, self.secret_key.trim())?;
+        prefs.set(KEY_AUTO_SYNC, if self.auto_sync { "1" } else { "0" })?;
         Ok(())
     }
 
@@ -171,8 +171,8 @@ mod tests {
     }
 
     #[test]
-    fn config_round_trips_through_the_database() {
-        let db = Db::open_in_memory().unwrap();
+    fn config_round_trips_through_preferences() {
+        let prefs = Preferences::open_in_memory().unwrap();
         let config = BucketConfig {
             namespace: "khai".into(),
             bucket: "books".into(),
@@ -181,7 +181,7 @@ mod tests {
             secret_key: "secret".into(),
             auto_sync: true,
         };
-        config.save(&db).unwrap();
-        assert_eq!(BucketConfig::from_db(&db).unwrap(), config);
+        config.save(&prefs).unwrap();
+        assert_eq!(BucketConfig::from_preferences(&prefs).unwrap(), config);
     }
 }
