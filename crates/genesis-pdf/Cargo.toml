@@ -7,6 +7,7 @@ description = "PDF rendering, text layers, and covers for Genesis"
 
 [dependencies]
 anyhow.workspace = true
+genesis-types = { path = "../genesis-types" }
 gpui-kit.workspace = true
 hayro.workspace = true
 image.workspace = true

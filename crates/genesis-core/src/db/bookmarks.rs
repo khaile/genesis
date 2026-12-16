@@ -1,0 +1,64 @@
+//! Bookmark queries.
+
+use super::*;
+
+impl Db {
+    pub fn bookmarks(&self, document_id: &str) -> Result<Vec<Bookmark>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT document_id, page, label, created_at
+             FROM bookmarks WHERE document_id = ?1 ORDER BY page ASC",
+        )?;
+        let rows = stmt.query_map([document_id], |row| {
+            Ok(Bookmark {
+                document_id: row.get(0)?,
+                page: row.get::<_, i64>(1)?.max(0) as u32,
+                label: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn is_bookmarked(&self, document_id: &str, page: u32) -> Result<bool> {
+        let conn = self.lock();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM bookmarks WHERE document_id = ?1 AND page = ?2",
+            params![document_id, page as i64],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Add or remove a bookmark on a page. Returns `true` if it was added.
+    pub fn toggle_bookmark(&self, document_id: &str, page: u32) -> Result<bool> {
+        let conn = self.lock();
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bookmarks WHERE document_id = ?1 AND page = ?2)",
+            params![document_id, page as i64],
+            |row| row.get(0),
+        )?;
+        if exists {
+            conn.execute(
+                "DELETE FROM bookmarks WHERE document_id = ?1 AND page = ?2",
+                params![document_id, page as i64],
+            )?;
+            Ok(false)
+        } else {
+            conn.execute(
+                "INSERT INTO bookmarks (document_id, page, label, created_at)
+                 VALUES (?1, ?2, NULL, ?3)",
+                params![document_id, page as i64, now_unix()],
+            )?;
+            Ok(true)
+        }
+    }
+
+    pub fn remove_bookmark(&self, document_id: &str, page: u32) -> Result<()> {
+        self.lock().execute(
+            "DELETE FROM bookmarks WHERE document_id = ?1 AND page = ?2",
+            params![document_id, page as i64],
+        )?;
+        Ok(())
+    }
+}

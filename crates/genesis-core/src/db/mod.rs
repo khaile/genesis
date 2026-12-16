@@ -1,0 +1,106 @@
+use std::{
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+
+pub use genesis_types::{Bookmark, Document, LibraryEntry, ReadingState};
+
+/// Bookkeeping for one object in the Hugging Face bucket.
+#[derive(Clone, Debug)]
+pub struct SyncRecord {
+    pub object_key: String,
+    pub etag: String,
+    pub size_bytes: u64,
+    pub local_path: Option<String>,
+    pub synced_at: i64,
+}
+
+/// A document that was removed from the database, together with every bucket
+/// key that must be deleted for it.
+#[derive(Clone, Debug)]
+pub(crate) struct RemovedDocument {
+    pub document: Document,
+    pub keys: Vec<String>,
+}
+
+/// SQLite-backed application state.
+///
+/// The connection is guarded by a mutex so background workers (imports, bucket
+/// sync) and the UI can share one handle.
+#[derive(Clone)]
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+}
+
+pub fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+/// Column order shared by every query that builds a [`Document`].
+fn document_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
+    Ok(Document {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        file_name: row.get(2)?,
+        local_path: row.get(3)?,
+        size_bytes: row.get::<_, i64>(4)? as u64,
+        page_count: row.get::<_, Option<i64>>(5)?.map(|n| n.max(0) as u32),
+        remote_key: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+        last_opened_at: row.get(9)?,
+    })
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("opening database {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Self::from_connection(conn)
+    }
+
+    /// Open a private in-memory database, for tests and short-lived tools.
+    pub fn open_in_memory() -> Result<Self> {
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    fn from_connection(mut conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        schema::migrate(&mut conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+mod bookmarks;
+mod documents;
+mod schema;
+mod sync;
+
+#[cfg(test)]
+mod tests;

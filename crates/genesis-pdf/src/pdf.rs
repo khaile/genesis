@@ -26,6 +26,8 @@ use crate::{
     toc::{TocEntry, extract_toc},
 };
 
+pub use genesis_types::SearchMatch;
+
 pub const MAX_RENDER_WIDTH: u32 = 3200;
 /// Pages searched per worker command. Small enough that a page render can
 /// interleave between chunks.
@@ -46,15 +48,6 @@ pub struct PageTile {
     /// Vertical span of this tile within the page, as fractions of its height.
     pub top: f32,
     pub bottom: f32,
-}
-
-/// One occurrence of a search query in a document.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SearchMatch {
-    pub page: u32,
-    /// Inclusive glyph range inside the page's text layer.
-    pub start: usize,
-    pub end: usize,
 }
 
 /// A finished (or failed) piece of PDF work.

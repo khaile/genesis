@@ -2114,6 +2114,7 @@ version = "0.1.6"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
+ "genesis-types",
  "hayro",
  "rusqlite",
  "rust-s3",
@@ -2127,6 +2128,7 @@ name = "genesis-pdf"
 version = "0.1.6"
 dependencies = [
  "anyhow",
+ "genesis-types",
  "gpui-kit",
  "hayro",
  "image",
@@ -2136,6 +2138,10 @@ dependencies = [
  "tracing",
  "vello_cpu",
 ]
+
+[[package]]
+name = "genesis-types"
+version = "0.1.0"
 
 [[package]]
 name = "genesis-ui"

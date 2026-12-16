@@ -16,6 +16,7 @@ use gpui_kit::{
         scroll::ScrollableElement as _,
         spinner::Spinner,
         tab::{Tab, TabBar},
+        tooltip::Tooltip,
     },
     div, fill, point,
     prelude::*,
@@ -23,7 +24,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    app::{GenesisApp, READER_PADDING, SidebarTab},
+    app::{GenesisApp, SidebarTab},
     components::eyebrow,
     theme,
 };
@@ -76,15 +77,11 @@ impl GenesisApp {
         let is_bookmarked = bookmarks.iter().any(|bookmark| bookmark.page == page);
 
         let viewport = f32::from(window.bounds().size.width);
-        let sidebar_width = if show_sidebar {
-            stored_sidebar_width
-        } else {
-            0.0
-        };
+        let page_area_width = self.page_area_width(viewport);
         let placeholder_width = if display_width > 0.0 {
             display_width
         } else {
-            (viewport - READER_PADDING - sidebar_width).max(320.0) * zoom
+            page_area_width * zoom
         };
         let placeholder_height = if display_height > 0.0 {
             display_height
@@ -119,6 +116,7 @@ impl GenesisApp {
                 )
                 .child(
                     Button::new("reader-retry")
+                        .cursor_pointer()
                         .icon(IconName::RefreshCw)
                         .label("Try again")
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -187,6 +185,7 @@ impl GenesisApp {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             Button::new("copy-selection-popup")
+                                .cursor_pointer()
                                 .icon(IconName::Copy)
                                 .tooltip("Copy")
                                 .small()
@@ -236,7 +235,7 @@ impl GenesisApp {
         };
 
         let scroll_handle = reader.scroll_handle.clone();
-        let needs_h_scroll = display_width > (viewport - READER_PADDING - sidebar_width) + 0.5;
+        let needs_h_scroll = display_width > page_area_width + 0.5;
         let page_scroll = div()
             .id(scroll_id)
             .flex_1()
@@ -290,6 +289,7 @@ impl GenesisApp {
                             .child(
                                 Button::new("reader-back")
                                     .ghost()
+                                    .cursor_pointer()
                                     .icon(IconName::ArrowLeft)
                                     .label("Library")
                                     .on_click(cx.listener(Self::on_back_click)),
@@ -316,6 +316,7 @@ impl GenesisApp {
                             .child(
                                 Button::new("contents-toggle")
                                     .ghost()
+                                    .cursor_pointer()
                                     .icon(IconName::PanelLeft)
                                     .label("Contents")
                                     .selected(show_sidebar && sidebar_tab == SidebarTab::Contents)
@@ -327,6 +328,7 @@ impl GenesisApp {
                             .child(
                                 Button::new("bookmark-toggle")
                                     .ghost()
+                                    .cursor_pointer()
                                     .icon(IconName::Bookmark)
                                     .label(if is_bookmarked {
                                         "Bookmarked"
@@ -348,6 +350,7 @@ impl GenesisApp {
                             .child(
                                 Button::new("zoom-out")
                                     .ghost()
+                                    .cursor_pointer()
                                     .icon(IconName::Minus)
                                     .tooltip("Zoom out")
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -365,6 +368,7 @@ impl GenesisApp {
                             .child(
                                 Button::new("zoom-in")
                                     .ghost()
+                                    .cursor_pointer()
                                     .icon(IconName::Plus)
                                     .tooltip("Zoom in")
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -375,7 +379,8 @@ impl GenesisApp {
                                 Button::new("zoom-reset")
                                     .ghost()
                                     .icon(IconName::Maximize)
-                                    .tooltip("Fit page (0)")
+                                    .cursor_pointer()
+                                    .tooltip("Fit page (f)")
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.reset_zoom(window, cx);
                                     })),
@@ -387,6 +392,7 @@ impl GenesisApp {
                                     .icon(IconName::ChevronLeft)
                                     .tooltip("Previous page")
                                     .disabled(page == 0)
+                                    .when(page > 0, |this| this.cursor_pointer())
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.change_page(-1, window, cx);
                                     })),
@@ -409,6 +415,9 @@ impl GenesisApp {
                                     .icon(IconName::ChevronRight)
                                     .tooltip("Next page")
                                     .disabled(page_count == 0 || page + 1 >= page_count)
+                                    .when(page_count > 0 && page + 1 < page_count, |this| {
+                                        this.cursor_pointer()
+                                    })
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.change_page(1, window, cx);
                                     })),
@@ -430,7 +439,7 @@ impl GenesisApp {
                     .child(page_scroll),
             )
             .child(self.status_bar(
-                "← → pages · 0 fit · c contents · b bookmark · m marks · ⌘F find · ⌘C copy · esc library",
+                "← → pages · f fit · c contents · b bookmark · m marks · ⌘F find · ⌘C copy · esc library",
             ))
     }
 
@@ -479,6 +488,7 @@ impl GenesisApp {
                     .icon(IconName::ChevronUp)
                     .tooltip("Previous match (⇧Enter)")
                     .disabled(!has_matches)
+                    .when(has_matches, |this| this.cursor_pointer())
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.step_match(-1, window, cx);
                     })),
@@ -489,6 +499,7 @@ impl GenesisApp {
                     .icon(IconName::ChevronDown)
                     .tooltip("Next match (Enter)")
                     .disabled(!has_matches)
+                    .when(has_matches, |this| this.cursor_pointer())
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.step_match(1, window, cx);
                     })),
@@ -496,6 +507,7 @@ impl GenesisApp {
             .child(
                 Button::new("find-close")
                     .ghost()
+                    .cursor_pointer()
                     .icon(IconName::Close)
                     .tooltip("Close find")
                     .on_click(cx.listener(|this, _, _, cx| this.close_find(cx))),
@@ -522,8 +534,18 @@ impl GenesisApp {
             .segmented()
             .small()
             .selected_index(if contents_active { 0 } else { 1 })
-            .child(Tab::new().label("Contents"))
-            .child(Tab::new().label("Marks"))
+            .child(
+                Tab::new()
+                    .label("Contents")
+                    .cursor_pointer()
+                    .tooltip(|window, cx| Tooltip::new("Document outline").build(window, cx)),
+            )
+            .child(
+                Tab::new()
+                    .label("Marks")
+                    .cursor_pointer()
+                    .tooltip(|window, cx| Tooltip::new("Bookmarked pages").build(window, cx)),
+            )
             .on_click(cx.listener(|this, index: &usize, window, cx| {
                 let tab = if *index == 0 {
                     SidebarTab::Contents
@@ -813,6 +835,7 @@ impl GenesisApp {
                             .rounded(px(3.))
                             .text_size(theme::rem(14.))
                             .text_color(theme::faint())
+                            .cursor_pointer()
                             .hover(|style| style.text_color(theme::danger()))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                                 cx.stop_propagation();

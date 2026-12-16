@@ -8,14 +8,7 @@ use hayro::hayro_syntax::{
     xref::XRef,
 };
 
-/// One entry of the PDF's outline, flattened in document order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TocEntry {
-    pub title: String,
-    pub page: Option<u32>,
-    /// Nesting level, starting at zero.
-    pub depth: u16,
-}
+pub use genesis_types::TocEntry;
 
 const MAX_DEPTH: u16 = 8;
 const MAX_ENTRIES: usize = 5000;
