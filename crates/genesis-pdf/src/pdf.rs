@@ -26,7 +26,7 @@ use crate::{
     toc::{TocEntry, extract_toc},
 };
 
-pub(crate) const MAX_RENDER_WIDTH: u32 = 3200;
+pub const MAX_RENDER_WIDTH: u32 = 3200;
 /// Pages searched per worker command. Small enough that a page render can
 /// interleave between chunks.
 const SEARCH_CHUNK_PAGES: u32 = 4;

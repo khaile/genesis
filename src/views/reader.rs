@@ -25,11 +25,10 @@ use gpui_kit::{
 use crate::{
     app::{GenesisApp, READER_PADDING, SidebarTab},
     components::eyebrow,
-    db::Bookmark,
-    text_layer::TextGlyph,
     theme,
-    toc::TocEntry,
 };
+use genesis_core::db::Bookmark;
+use genesis_pdf::{text_layer::TextGlyph, toc::TocEntry};
 
 impl GenesisApp {
     pub(crate) fn render_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -1109,7 +1108,7 @@ fn active_toc_entry(toc: &[TocEntry], current_page: u32, selected: Option<usize>
 #[cfg(test)]
 mod tests {
     use super::{active_toc_entry, visible_toc_entries};
-    use crate::toc::TocEntry;
+    use genesis_pdf::toc::TocEntry;
     use std::collections::HashSet;
 
     fn entry(title: &str, depth: u16) -> TocEntry {

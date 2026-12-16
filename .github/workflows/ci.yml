@@ -6,6 +6,7 @@ on:
     paths: &rust-paths
       - "**/*.rs"
       - Cargo.toml
+      - crates/**/Cargo.toml
       - Cargo.lock
       - .cargo/**
       - .rustfmt.toml
@@ -64,13 +65,15 @@ jobs:
         with:
           components: clippy
 
+      - uses: taiki-e/install-action@nextest
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests
-        run: cargo test --lib --locked
+        run: cargo nextest run --workspace --locked
 
   archlinux:
     name: Arch Linux
@@ -84,8 +87,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - uses: taiki-e/install-action@nextest
+
       - name: Build
         run: cargo build --locked
 
       - name: Tests
-        run: cargo test --lib --locked
+        run: cargo nextest run --workspace --locked

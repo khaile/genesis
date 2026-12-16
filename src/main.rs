@@ -5,11 +5,11 @@ use gpui_kit::{
     prelude::*, px, size,
 };
 
-use genesis::{
-    app::{
-        About, AppServices, BackToLibrary, GenesisApp, OpenFile, OpenSettings, Quit, SyncNow,
-        ToggleFullscreen, key_bindings,
-    },
+use genesis::app::{
+    About, AppServices, BackToLibrary, GenesisApp, OpenFile, OpenSettings, Quit, SyncNow,
+    ToggleFullscreen, key_bindings,
+};
+use genesis_core::{
     config::BucketConfig,
     db::Db,
     library::{Library, LibraryPaths},

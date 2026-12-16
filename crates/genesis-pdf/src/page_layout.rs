@@ -5,7 +5,7 @@
 //! drift from the pixels the worker produces.
 
 /// Fallback height / width for a page whose dimensions are missing or invalid.
-pub(crate) const DEFAULT_ASPECT: f32 = 1.32;
+pub const DEFAULT_ASPECT: f32 = 1.32;
 
 /// Target maximum bytes for one rendered tile. Tall pages are split into tiles
 /// so a single page bitmap stays bounded.
@@ -15,7 +15,7 @@ const MAX_TILE_BYTES: usize = 32 * 1024 * 1024;
 ///
 /// The default value is the zero layout used before the first render.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct PageLayout {
+pub struct PageLayout {
     aspect: f32,
     height: f32,
     tile_height: f32,
@@ -24,7 +24,7 @@ pub(crate) struct PageLayout {
 
 /// One vertical slice of a laid-out page.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct TileSpan {
+pub struct TileSpan {
     /// Offset from the top of the page, in rendered pixels.
     pub top_px: f32,
     /// Offset of the bottom edge, in rendered pixels.
@@ -39,7 +39,7 @@ impl PageLayout {
     ///
     /// Invalid aspect ratios fall back to [`DEFAULT_ASPECT`], and the page is
     /// always at least wide enough to render one pixel column.
-    pub(crate) fn new(width: u32, aspect: f32) -> Self {
+    pub fn new(width: u32, aspect: f32) -> Self {
         let width = width.max(1);
         let aspect = if aspect.is_finite() && aspect > 0.0 {
             aspect
@@ -58,16 +58,16 @@ impl PageLayout {
     }
 
     /// The page's height / width, with invalid values resolved.
-    pub(crate) fn aspect(&self) -> f32 {
+    pub fn aspect(&self) -> f32 {
         self.aspect
     }
 
-    pub(crate) fn tile_count(&self) -> u32 {
+    pub fn tile_count(&self) -> u32 {
         self.tile_count
     }
 
     /// The span of one tile, or `None` when it is outside the page.
-    pub(crate) fn tile(&self, index: u32) -> Option<TileSpan> {
+    pub fn tile(&self, index: u32) -> Option<TileSpan> {
         if index >= self.tile_count {
             return None;
         }
@@ -82,7 +82,7 @@ impl PageLayout {
     }
 
     /// Every tile's vertical span as a fraction of the page height.
-    pub(crate) fn spans(&self) -> impl Iterator<Item = (f32, f32)> + '_ {
+    pub fn spans(&self) -> impl Iterator<Item = (f32, f32)> + '_ {
         (0..self.tile_count)
             .filter_map(move |index| self.tile(index).map(|span| (span.top, span.bottom)))
     }

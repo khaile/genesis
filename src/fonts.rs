@@ -3,7 +3,8 @@
 use anyhow::Result;
 use gpui_kit::SharedString;
 
-use crate::{preferences::Preferences, theme};
+use crate::theme;
+use genesis_core::preferences::Preferences;
 
 const KEY_FAMILY: &str = "ui.font_family";
 const KEY_SIZE: &str = "ui.font_size";

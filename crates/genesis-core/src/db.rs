@@ -124,7 +124,7 @@ impl Db {
         Self::from_connection(conn)
     }
 
-    #[cfg(test)]
+    /// Open a private in-memory database, for tests and short-lived tools.
     pub fn open_in_memory() -> Result<Self> {
         Self::from_connection(Connection::open_in_memory()?)
     }

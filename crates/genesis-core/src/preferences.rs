@@ -28,7 +28,7 @@ impl Preferences {
         self.db.set_setting(key, value)
     }
 
-    #[cfg(test)]
+    /// Preferences backed by a private in-memory database, for tests.
     pub fn open_in_memory() -> Result<Self> {
         Ok(Self::new(Db::open_in_memory()?))
     }

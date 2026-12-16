@@ -23,19 +23,18 @@ use gpui_kit::{
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::{
-    build_info,
+use crate::{build_info, fonts::FontConfig, library_view::LibraryView, theme};
+use genesis_core::{
     config::BucketConfig,
     db::{Bookmark, Document},
-    fonts::FontConfig,
     library::{Library, LibraryEvent, LibraryEvents},
-    library_view::LibraryView,
+    preferences::Preferences,
+};
+use genesis_pdf::{
     page_layout::{DEFAULT_ASPECT, PageLayout},
     pdf::{MAX_RENDER_WIDTH, PdfEvents, PdfRenderer, RenderOutcome, SearchMatch},
-    preferences::Preferences,
     text_flow::TextFlow,
     text_layer::TextGlyph,
-    theme,
     thumbnails::ThumbnailEvents,
     toc::TocEntry,
 };
@@ -1904,7 +1903,7 @@ mod tests {
     use super::{
         READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, file_url_to_path, tile_range_for,
     };
-    use crate::page_layout::PageLayout;
+    use genesis_pdf::page_layout::PageLayout;
     use std::path::PathBuf;
 
     #[test]

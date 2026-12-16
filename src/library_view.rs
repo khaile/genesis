@@ -12,11 +12,8 @@ use std::{
 
 use gpui_kit::RenderImage;
 
-use crate::{
-    db::LibraryEntry,
-    library::Library,
-    thumbnails::{Thumbnail, ThumbnailEvents, ThumbnailService},
-};
+use genesis_core::{db::LibraryEntry, library::Library};
+use genesis_pdf::thumbnails::{Thumbnail, ThumbnailEvents, ThumbnailService};
 
 /// Documents shown on one library page.
 const PAGE_SIZE: usize = 10;
@@ -208,7 +205,7 @@ mod tests {
 
     use std::{cell::RefCell, rc::Rc};
 
-    use crate::db::{Document, ReadingState};
+    use genesis_core::db::{Document, ReadingState};
 
     #[derive(Default)]
     struct FakeCovers {
