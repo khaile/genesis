@@ -5,6 +5,7 @@
 
 mod import;
 
+pub mod brand;
 pub mod config;
 pub mod db;
 pub mod library;

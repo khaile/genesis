@@ -28,7 +28,7 @@ pub struct FontConfig {
 impl Default for FontConfig {
     fn default() -> Self {
         Self {
-            family: theme::MONO.into(),
+            family: theme::SANS.into(),
             size: DEFAULT_SIZE,
         }
     }
@@ -72,9 +72,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_use_the_bundled_mono_font() {
+    fn defaults_use_the_bundled_sans_font() {
         let config = FontConfig::default();
-        assert_eq!(config.family.as_ref(), theme::MONO);
+        assert_eq!(config.family.as_ref(), theme::SANS);
         assert_eq!(config.size, DEFAULT_SIZE);
     }
 
@@ -82,7 +82,7 @@ mod tests {
     fn font_settings_round_trip_through_preferences() {
         let prefs = Preferences::open_in_memory().unwrap();
         let config = FontConfig {
-            family: "Instrument Serif".into(),
+            family: "Literata".into(),
             size: 14.0,
         };
         config.save(&prefs).unwrap();

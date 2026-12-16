@@ -9,7 +9,16 @@ use gpui_kit::{
 
 icon_assets!(
     ExtraIcons,
-    [Bookmark, BookmarkCheck, Pencil, PlugZap, Search, Trash]
+    [
+        Bookmark,
+        BookmarkCheck,
+        Cloud,
+        CloudDownload,
+        Pencil,
+        PlugZap,
+        Search,
+        Trash
+    ]
 );
 
 /// The application icon, shown in the About dialog.
@@ -53,6 +62,13 @@ mod tests {
         assert!(AppAssets.load("icons/trash.svg").unwrap().is_some());
         assert!(AppAssets.load("icons/pencil.svg").unwrap().is_some());
         assert!(AppAssets.load("icons/search.svg").unwrap().is_some());
+        assert!(AppAssets.load("icons/cloud.svg").unwrap().is_some());
+        assert!(
+            AppAssets
+                .load("icons/cloud-download.svg")
+                .unwrap()
+                .is_some()
+        );
         assert!(AppAssets.load(APP_ICON).unwrap().is_some());
         assert!(
             AppAssets

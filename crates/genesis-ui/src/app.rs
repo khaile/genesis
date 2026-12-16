@@ -17,13 +17,13 @@ use gpui_kit::{
         searchable_list::SearchableVec,
         select::{SelectEvent, SelectState},
     },
-    div, img,
+    div,
     prelude::*,
     px,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::{fonts::FontConfig, library_view::LibraryView, theme};
+use crate::{fonts::FontConfig, library_view::LibraryView, theme, update::UpdateController};
 use genesis_core::{
     config::BucketConfig,
     db::{Bookmark, Document},
@@ -74,6 +74,7 @@ actions!(
         BackToLibrary,
         OpenSettings,
         About,
+        CheckForUpdates,
         OpenFile,
         SyncNow,
         ToggleBookmark,
@@ -85,6 +86,11 @@ actions!(
         Quit
     ]
 );
+
+/// Key context for the reader's single-key shortcuts. `Input` is excluded so
+/// typing in the find bar (for example "c" or space) edits the query instead
+/// of triggering reader actions.
+pub(crate) const READER_CONTEXT: &str = "Reader && !Input";
 
 /// Key bindings for the whole app. The text inputs register their own.
 pub fn key_bindings() -> Vec<KeyBinding> {
@@ -100,25 +106,25 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-s", SyncNow, None),
         KeyBinding::new("escape", BackToLibrary, Some("Reader")),
         KeyBinding::new("escape", BackToLibrary, Some("Settings")),
-        KeyBinding::new("left", PrevPage, Some("Reader")),
-        KeyBinding::new("right", NextPage, Some("Reader")),
-        KeyBinding::new("k", PrevPage, Some("Reader")),
-        KeyBinding::new("j", NextPage, Some("Reader")),
-        KeyBinding::new("space", NextPage, Some("Reader")),
-        KeyBinding::new("shift-space", PrevPage, Some("Reader")),
-        KeyBinding::new("home", FirstPage, Some("Reader")),
-        KeyBinding::new("end", LastPage, Some("Reader")),
-        KeyBinding::new("+", ZoomIn, Some("Reader")),
-        KeyBinding::new("=", ZoomIn, Some("Reader")),
-        KeyBinding::new("-", ZoomOut, Some("Reader")),
-        KeyBinding::new("0", ZoomReset, Some("Reader")),
-        KeyBinding::new("b", ToggleBookmark, Some("Reader")),
-        KeyBinding::new("m", ToggleBookmarksPanel, Some("Reader")),
-        KeyBinding::new("c", ToggleContentsPanel, Some("Reader")),
-        KeyBinding::new("cmd-c", CopySelection, Some("Reader")),
-        KeyBinding::new("ctrl-c", CopySelection, Some("Reader")),
-        KeyBinding::new("cmd-f", Find, Some("Reader")),
-        KeyBinding::new("ctrl-f", Find, Some("Reader")),
+        KeyBinding::new("left", PrevPage, Some(READER_CONTEXT)),
+        KeyBinding::new("right", NextPage, Some(READER_CONTEXT)),
+        KeyBinding::new("k", PrevPage, Some(READER_CONTEXT)),
+        KeyBinding::new("j", NextPage, Some(READER_CONTEXT)),
+        KeyBinding::new("space", NextPage, Some(READER_CONTEXT)),
+        KeyBinding::new("shift-space", PrevPage, Some(READER_CONTEXT)),
+        KeyBinding::new("home", FirstPage, Some(READER_CONTEXT)),
+        KeyBinding::new("end", LastPage, Some(READER_CONTEXT)),
+        KeyBinding::new("+", ZoomIn, Some(READER_CONTEXT)),
+        KeyBinding::new("=", ZoomIn, Some(READER_CONTEXT)),
+        KeyBinding::new("-", ZoomOut, Some(READER_CONTEXT)),
+        KeyBinding::new("0", ZoomReset, Some(READER_CONTEXT)),
+        KeyBinding::new("b", ToggleBookmark, Some(READER_CONTEXT)),
+        KeyBinding::new("m", ToggleBookmarksPanel, Some(READER_CONTEXT)),
+        KeyBinding::new("c", ToggleContentsPanel, Some(READER_CONTEXT)),
+        KeyBinding::new("cmd-c", CopySelection, Some(READER_CONTEXT)),
+        KeyBinding::new("ctrl-c", CopySelection, Some(READER_CONTEXT)),
+        KeyBinding::new("cmd-f", Find, Some(READER_CONTEXT)),
+        KeyBinding::new("ctrl-f", Find, Some(READER_CONTEXT)),
         KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
         KeyBinding::new("f11", ToggleFullscreen, None),
     ]);
@@ -239,8 +245,8 @@ pub(crate) struct SettingsState {
 pub struct GenesisApp {
     pub(crate) library: Library,
     prefs: Preferences,
-    /// Version and revision shown in About.
-    build: BuildInfo,
+    /// Version display and in-place update flow shown in About.
+    pub(crate) update: Entity<UpdateController>,
     pub(crate) renderer: PdfRenderer,
     /// Search, paging, and covers for the library screen.
     pub(crate) library_view: LibraryView,
@@ -301,6 +307,7 @@ impl GenesisApp {
         let bucket_config = BucketConfig::load(&prefs).unwrap_or_default();
         let font = FontConfig::load(&prefs).unwrap_or_default();
         let font_families = available_font_families(cx, &font.family);
+        let update = cx.new(|_| UpdateController::new(build));
         let (renderer, render_events) = PdfRenderer::start();
 
         Self::spawn_render_pump(render_events, window, cx);
@@ -316,7 +323,7 @@ impl GenesisApp {
         let mut app = Self {
             library,
             prefs,
-            build,
+            update,
             renderer,
             library_view,
             library_search,
@@ -1002,13 +1009,18 @@ impl GenesisApp {
                 self.apply_font(cx);
             }
         }
+        let from_reader = self.view == View::Reader;
         self.persist_progress();
         self.view = View::Library;
         self.reader = None;
         // Drop any queued page rasterization for the document being closed.
         self.renderer.viewport("", 0, 0, 1, 0);
         self.settings = None;
-        self.reload_library();
+        if from_reader {
+            self.library_view.reload_at_first_page();
+        } else {
+            self.reload_library();
+        }
         self.reader_focus(window, cx);
         cx.notify();
     }
@@ -1727,41 +1739,23 @@ impl GenesisApp {
         self.show_about(window, cx);
     }
 
+    fn handle_check_for_updates(
+        &mut self,
+        _: &CheckForUpdates,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_about(window, cx);
+        self.update.update(cx, |update, cx| update.check(cx));
+    }
+
     pub(crate) fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let BuildInfo { version, commit } = self.build.clone();
+        let about = self.update.clone();
         window.open_dialog(cx, move |dialog, _, _| {
-            dialog.w(px(340.)).content(move |content, _, _| {
-                content.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_4()
-                        .py_3()
-                        .child(img(crate::assets::APP_ICON).w(px(96.)).h(px(96.)))
-                        .child(
-                            div()
-                                .font_family(theme::SERIF)
-                                .text_size(theme::rem(30.))
-                                .line_height(theme::rem(32.))
-                                .child("Genesis"),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme::rem(12.5))
-                                .line_height(theme::rem(19.))
-                                .text_color(theme::muted())
-                                .child(format!("Version {version} ({commit})")),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme::rem(12.5))
-                                .line_height(theme::rem(19.))
-                                .text_color(theme::faint())
-                                .child("A quiet, local-first PDF reader."),
-                        ),
-                )
-            })
+            let about = about.clone();
+            dialog
+                .w(px(380.))
+                .content(move |content, _, _| content.child(about.clone()))
         });
     }
 
@@ -1831,6 +1825,7 @@ impl Render for GenesisApp {
             .on_action(cx.listener(Self::handle_open_file))
             .on_action(cx.listener(Self::handle_open_settings))
             .on_action(cx.listener(Self::handle_about))
+            .on_action(cx.listener(Self::handle_check_for_updates))
             .on_action(cx.listener(Self::handle_sync_action))
             .on_action(cx.listener(Self::handle_back))
             .on_action(cx.listener(Self::handle_toggle_fullscreen))
@@ -1910,10 +1905,21 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, file_url_to_path, tile_range_for,
+        READER_CONTEXT, READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, file_url_to_path,
+        tile_range_for,
     };
     use genesis_pdf::page_layout::PageLayout;
+    use gpui_kit::{KeyBindingContextPredicate, KeyContext};
     use std::path::PathBuf;
+
+    #[test]
+    fn reader_shortcuts_yield_to_a_focused_text_input() {
+        let predicate = KeyBindingContextPredicate::parse(READER_CONTEXT).unwrap();
+        let reader = KeyContext::parse("Reader").unwrap();
+        let input = KeyContext::parse("Input").unwrap();
+        assert!(predicate.eval(std::slice::from_ref(&reader)));
+        assert!(!predicate.eval(&[reader, input]));
+    }
 
     #[test]
     fn sidebar_width_stays_within_bounds() {

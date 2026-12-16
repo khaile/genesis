@@ -11,6 +11,10 @@ genesis-core = { path = "../genesis-core" }
 genesis-pdf = { path = "../genesis-pdf" }
 gpui-kit.workspace = true
 rfd.workspace = true
+semver.workspace = true
+serde.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+ureq.workspace = true
 urlencoding.workspace = true
