@@ -15,5 +15,5 @@ Domain language for Genesis. Use these terms in code, reviews, and design notes.
 - **Sync worker**: The background worker that retries the sync journal and moves PDFs between the bucket and the library, reporting progress as events.
 - **Page tile**: A vertical slice of a rendered page, bounded so one bitmap stays within the memory budget.
 - **Page layout**: The computed geometry of a page in the reader: available width from the viewport, sidebar, padding and zoom; display size; tile count and spans; visible tile range.
-- **Page text**: The normalized text flow of a page together with glyph positions; the owner of line and word break rules, search matching, selection text, hit-testing, and highlight runs.
+- **Text flow**: The normalized reading-order stream of a page's glyphs, with the source glyph of every character and the kind of every break. It owns the line and word break rules, so find and copy always agree.
 - **Library view**: The library screen's query, current page, visible slice, and cover cache. Rows open documents by id, never by position in a filtered list.

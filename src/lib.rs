@@ -21,6 +21,7 @@ mod page_layout;
 pub mod paths;
 pub mod pdf;
 pub mod preferences;
+pub mod text_flow;
 pub mod text_layer;
 pub mod theme;
 pub mod thumbnails;

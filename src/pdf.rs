@@ -21,7 +21,8 @@ use vello_cpu::{
 
 use crate::{
     page_layout::{DEFAULT_ASPECT, PageLayout},
-    text_layer::{TextGlyph, extract_text, find_matches},
+    text_flow::TextFlow,
+    text_layer::{TextGlyph, extract_text},
     toc::{TocEntry, extract_toc},
 };
 
@@ -565,7 +566,7 @@ impl LoadedDoc {
         let mut matches = Vec::new();
         for page in from_page..end {
             let glyphs = page_text(&self.pdf, page);
-            for (start, glyph_end) in find_matches(&glyphs, query) {
+            for (start, glyph_end) in TextFlow::new(&glyphs).find(query) {
                 matches.push(SearchMatch {
                     page,
                     start,

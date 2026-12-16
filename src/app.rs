@@ -33,7 +33,8 @@ use crate::{
     page_layout::{DEFAULT_ASPECT, PageLayout},
     pdf::{MAX_RENDER_WIDTH, PdfEvents, PdfRenderer, RenderOutcome, SearchMatch},
     preferences::Preferences,
-    text_layer::{TextGlyph, selection_text},
+    text_flow::TextFlow,
+    text_layer::TextGlyph,
     theme,
     thumbnails::ThumbnailEvents,
     toc::TocEntry,
@@ -1443,7 +1444,7 @@ impl GenesisApp {
                 return;
             };
             let (start, end) = selection.range();
-            selection_text(&reader.text, start, end)
+            TextFlow::new(&reader.text).text(start, end)
         };
         if copied.is_empty() {
             return;
