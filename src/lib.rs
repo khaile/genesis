@@ -16,6 +16,7 @@ pub mod db;
 pub mod fonts;
 mod import;
 pub mod library;
+mod page_layout;
 pub mod paths;
 pub mod pdf;
 pub mod preferences;

@@ -20,22 +20,12 @@ use vello_cpu::{
 };
 
 use crate::{
+    page_layout::{DEFAULT_ASPECT, PageLayout},
     text_layer::{TextGlyph, extract_text, find_matches},
     toc::{TocEntry, extract_toc},
 };
 
 pub(crate) const MAX_RENDER_WIDTH: u32 = 3200;
-/// Target maximum bytes for one rendered tile. Tall pages are split into
-/// tiles so a single page bitmap stays bounded.
-const MAX_TILE_BYTES: usize = 32 * 1024 * 1024;
-
-/// Tile height for a given render width: fewer, taller tiles on narrow pages,
-/// where interpreting the page dominates anyway. Clamped to the `u16` height
-/// supported by the rasterizer.
-pub(crate) fn tile_height_for(width: u32) -> u32 {
-    let pixels = MAX_TILE_BYTES / 4 / width.max(1) as usize;
-    (pixels as u32).clamp(4800, u16::MAX as u32)
-}
 /// Pages searched per worker command. Small enough that a page render can
 /// interleave between chunks.
 const SEARCH_CHUNK_PAGES: u32 = 4;
@@ -472,9 +462,13 @@ impl LoadedDoc {
                     .get(index)
                     .map(|page| {
                         let (width, height) = page.render_dimensions();
-                        if width > 0.0 { height / width } else { 1.32 }
+                        if width > 0.0 {
+                            height / width
+                        } else {
+                            DEFAULT_ASPECT
+                        }
                     })
-                    .unwrap_or(1.32)
+                    .unwrap_or(DEFAULT_ASPECT)
             })
             .collect()
     }
@@ -486,19 +480,25 @@ impl LoadedDoc {
         width: u32,
         tile_index: u32,
     ) -> Result<(PageTile, Arc<Vec<TextGlyph>>), String> {
+        let layout = PageLayout::new(width, page_aspect(&self.pdf, page_index)?);
+        let span = layout.tile(tile_index).ok_or_else(|| {
+            format!(
+                "tile {tile_index} does not exist on page {}",
+                page_index + 1
+            )
+        })?;
         let key = (page_index, width, tile_index);
         if let Some(cached) = self.bitmaps.get(&key) {
             let image = cached.image.clone();
             let text = self.texts.get(&page_index).cloned().unwrap_or_default();
             self.touch_bitmap(key);
-            let (top, bottom, count) = tile_span(&self.pdf, page_index, width, tile_index)?;
             return Ok((
                 PageTile {
                     index: tile_index,
-                    count,
+                    count: layout.tile_count(),
                     image,
-                    top,
-                    bottom,
+                    top: span.top,
+                    bottom: span.bottom,
                 },
                 text,
             ));
@@ -516,23 +516,9 @@ impl LoadedDoc {
         let page = pages
             .get(page_index as usize)
             .ok_or_else(|| format!("page {} does not exist", page_index + 1))?;
-        let (page_width, page_height) = page.render_dimensions();
-        if page_width <= 0.0 || page_height <= 0.0 {
-            return Err("page has an empty size".to_string());
-        }
+        let (page_width, _) = page.render_dimensions();
         let scale = width as f32 / page_width;
-        let scaled_height = page_height * scale;
-        let tile_height = tile_height_for(width) as f32;
-        let count = (scaled_height / tile_height).ceil().max(1.0) as u32;
-        if tile_index >= count {
-            return Err(format!(
-                "tile {tile_index} does not exist on page {}",
-                page_index + 1
-            ));
-        }
-        let top = tile_index as f32 * tile_height;
-        let bottom = ((tile_index + 1) as f32 * tile_height).min(scaled_height);
-        let height = (bottom - top).ceil().max(1.0) as u16;
+        let height = (span.bottom_px - span.top_px).ceil().max(1.0) as u16;
 
         let pixmap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             render_page_slice(
@@ -542,7 +528,7 @@ impl LoadedDoc {
                 render_settings,
                 scale,
                 (width as u16, height),
-                top,
+                span.top_px,
             )
         }))
         .map_err(|_| "the PDF renderer panicked on this page".to_string())?;
@@ -562,10 +548,10 @@ impl LoadedDoc {
         Ok((
             PageTile {
                 index: tile_index,
-                count,
+                count: layout.tile_count(),
                 image,
-                top: top / scaled_height,
-                bottom: bottom / scaled_height,
+                top: span.top,
+                bottom: span.bottom,
             },
             text,
         ))
@@ -652,34 +638,17 @@ fn page_text(pdf: &Pdf, page_index: u32) -> Arc<Vec<TextGlyph>> {
         .unwrap_or_default()
 }
 
-/// Vertical span of a tile as fractions of the page height, plus the page's
-/// tile count.
-fn tile_span(
-    pdf: &Pdf,
-    page_index: u32,
-    width: u32,
-    tile_index: u32,
-) -> Result<(f32, f32, u32), String> {
+/// Height / width of one page, rejecting pages with no drawable size.
+fn page_aspect(pdf: &Pdf, page_index: u32) -> Result<f32, String> {
     let pages = pdf.pages();
     let page = pages
         .get(page_index as usize)
         .ok_or_else(|| format!("page {} does not exist", page_index + 1))?;
-    let (page_width, page_height) = page.render_dimensions();
-    if page_width <= 0.0 || page_height <= 0.0 {
+    let (width, height) = page.render_dimensions();
+    if width <= 0.0 || height <= 0.0 {
         return Err("page has an empty size".to_string());
     }
-    let scaled_height = page_height * (width as f32 / page_width);
-    let tile_height = tile_height_for(width) as f32;
-    let count = (scaled_height / tile_height).ceil().max(1.0) as u32;
-    if tile_index >= count {
-        return Err(format!(
-            "tile {tile_index} does not exist on page {}",
-            page_index + 1
-        ));
-    }
-    let top = tile_index as f32 * tile_height;
-    let bottom = ((tile_index + 1) as f32 * tile_height).min(scaled_height);
-    Ok((top / scaled_height, bottom / scaled_height, count))
+    Ok(height / width)
 }
 
 #[cfg(test)]
@@ -731,40 +700,19 @@ mod tests {
     fn renders_a_page_at_the_requested_width() {
         let (mut doc, _dir) = loaded_doc();
         assert_eq!(doc.page_count(), 1);
+        let layout = PageLayout::new(100, 1.5);
+        assert_eq!(layout.tile_count(), 1);
         let (tile, text) = doc.render_tile(0, 100, 0).unwrap();
         assert!(text.is_empty(), "the synthetic page has no text");
-        assert_eq!(tile.count, 1);
+        assert_eq!(tile.count, layout.tile_count());
+        assert_eq!(tile.index, 0);
         let size = tile.image.size(0);
         assert_eq!(size.width.0, 100);
         assert_eq!(size.height.0, 150);
+        let span = layout.tile(0).unwrap();
+        assert_eq!(tile.top, span.top);
+        assert_eq!(tile.bottom, span.bottom);
         assert_eq!((tile.top, tile.bottom), (0.0, 1.0));
-    }
-
-    #[test]
-    fn tall_pages_are_split_by_tile_height() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tall.pdf");
-        std::fs::write(&path, pdf_with_size(200.0, 30000.0)).unwrap();
-        let doc = LoadedDoc::load("tall", &path).unwrap();
-
-        let width = 964;
-        let scaled = 30000.0 * (width as f32 / 200.0);
-        let tile_height = tile_height_for(width) as f32;
-        let count = (scaled / tile_height).ceil() as u32;
-
-        let (top, bottom, reported) = tile_span(&doc.pdf, 0, width, 0).unwrap();
-        assert_eq!(reported, count);
-        assert_eq!(top, 0.0);
-        assert!((bottom - tile_height / scaled).abs() < 1e-6);
-
-        let (last_top, last_bottom, _) = tile_span(&doc.pdf, 0, width, count - 1).unwrap();
-        assert!(last_top < 1.0);
-        assert_eq!(last_bottom, 1.0);
-        assert!(tile_span(&doc.pdf, 0, width, count).is_err());
-
-        // A normal page stays a single tile.
-        let (_, _, tiny_count) = tile_span(&doc.pdf, 0, 100, 0).unwrap();
-        assert_eq!(tiny_count, 1);
     }
 
     #[test]

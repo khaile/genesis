@@ -29,7 +29,8 @@ use crate::{
     db::{Bookmark, Document, LibraryEntry},
     fonts::FontConfig,
     library::{Library, LibraryEvent, LibraryEvents},
-    pdf::{MAX_RENDER_WIDTH, PdfEvents, PdfRenderer, RenderOutcome, SearchMatch, tile_height_for},
+    page_layout::{DEFAULT_ASPECT, PageLayout},
+    pdf::{MAX_RENDER_WIDTH, PdfEvents, PdfRenderer, RenderOutcome, SearchMatch},
     preferences::Preferences,
     text_layer::{TextGlyph, selection_text},
     theme,
@@ -165,9 +166,8 @@ pub(crate) struct ReaderState {
     pub generation: u64,
     /// Rendered tiles, indexed by tile number; `None` is a placeholder.
     pub tiles: Vec<Option<Arc<RenderImage>>>,
-    /// Vertical span of every tile as a fraction of the page height.
-    pub tile_spans: Vec<(f32, f32)>,
-    pub tile_count: u32,
+    /// Geometry of the current page at the requested render width.
+    pub layout: PageLayout,
     pub requested_tiles: HashSet<u32>,
     /// Height / width of every page, learned when the document loads.
     pub aspects: Vec<f32>,
@@ -644,11 +644,10 @@ impl GenesisApp {
             zoom: reading.zoom.clamp(MIN_ZOOM, MAX_ZOOM),
             generation,
             tiles: Vec::new(),
-            tile_spans: Vec::new(),
-            tile_count: 0,
+            layout: PageLayout::default(),
             requested_tiles: HashSet::new(),
             aspects: Vec::new(),
-            page_aspect: 1.32,
+            page_aspect: DEFAULT_ASPECT,
             display_width: 0.0,
             display_height: 0.0,
             requested_width: 0,
@@ -698,28 +697,17 @@ impl GenesisApp {
         let render_width = (logical_width * scale)
             .round()
             .clamp(64.0, MAX_RENDER_WIDTH as f32) as u32;
-        let aspect = reader.page_aspect.max(0.05);
+        let layout = PageLayout::new(render_width, reader.page_aspect);
         reader.requested_logical_width = logical_width;
         reader.display_width = logical_width;
-        reader.display_height = logical_width * aspect;
+        reader.display_height = logical_width * layout.aspect();
 
         if reader.requested_width != render_width {
             reader.requested_width = render_width;
+            reader.layout = layout;
             reader.tiles.clear();
             reader.requested_tiles.clear();
-            reader.tile_spans.clear();
-            let scaled_height = aspect * render_width as f32;
-            let tile_height = tile_height_for(render_width) as f32;
-            let count = (scaled_height / tile_height).ceil().max(1.0) as u32;
-            reader.tile_count = count;
-            reader.tiles.resize(count as usize, None);
-            for index in 0..count {
-                let top = index as f32 * tile_height;
-                let bottom = ((index + 1) as f32 * tile_height).min(scaled_height);
-                reader
-                    .tile_spans
-                    .push((top / scaled_height, bottom / scaled_height));
-            }
+            reader.tiles.resize(layout.tile_count() as usize, None);
             reader.loading = true;
             reader.error = None;
         }
@@ -744,7 +732,7 @@ impl GenesisApp {
                 return;
             };
             let width = reader.requested_width;
-            if width == 0 || reader.tile_count == 0 {
+            if width == 0 || reader.layout.tile_count() == 0 {
                 return;
             }
             let bounds = reader.scroll_handle.bounds();
@@ -829,7 +817,7 @@ impl GenesisApp {
                             .aspects
                             .get(reader.page as usize)
                             .copied()
-                            .unwrap_or(1.32);
+                            .unwrap_or(DEFAULT_ASPECT);
                         reader.toc = toc;
                         reader.collapsed_toc.clear();
                         reader.active_toc = None;
@@ -1951,21 +1939,20 @@ fn available_font_families(cx: &App, current: &SharedString) -> Vec<SharedString
 
 fn visible_tile_range(reader: &ReaderState, viewport_height: f32) -> (u32, u32) {
     tile_range_for(
-        &reader.tile_spans,
+        &reader.layout,
         reader.display_height,
         (-f32::from(reader.scroll_handle.offset().y)).max(0.0),
         viewport_height,
-        reader.tile_count,
     )
 }
 
 fn tile_range_for(
-    tile_spans: &[(f32, f32)],
+    layout: &PageLayout,
     display_height: f32,
     offset: f32,
     viewport_height: f32,
-    tile_count: u32,
 ) -> (u32, u32) {
+    let tile_count = layout.tile_count();
     if tile_count == 0 {
         return (0, 0);
     }
@@ -1975,12 +1962,15 @@ fn tile_range_for(
     let bottom = (top + viewport_height.max(1.0)).min(total);
     let mut first = None;
     let mut last = 0;
-    for (index, (span_top, span_bottom)) in tile_spans.iter().enumerate() {
-        let tile_top = span_top * total;
-        let tile_bottom = span_bottom * total;
+    for index in 0..tile_count {
+        let Some(span) = layout.tile(index) else {
+            continue;
+        };
+        let tile_top = span.top * total;
+        let tile_bottom = span.bottom * total;
         if tile_bottom > top && tile_top < bottom {
-            first.get_or_insert(index as u32);
-            last = index as u32;
+            first.get_or_insert(index);
+            last = index;
         }
     }
     let Some(first) = first else {
@@ -2017,6 +2007,7 @@ mod tests {
         filter_library, tile_range_for,
     };
     use crate::db::{Document, ReadingState};
+    use crate::page_layout::PageLayout;
     use std::path::PathBuf;
 
     #[test]
@@ -2065,17 +2056,20 @@ mod tests {
 
     #[test]
     fn visible_tile_range_follows_the_scroll_offset() {
-        let spans: Vec<(f32, f32)> = (0..10)
-            .map(|index| (index as f32 / 10.0, (index + 1) as f32 / 10.0))
-            .collect();
+        // Ten equal tiles: a 3200px-wide page fifteen times taller than wide.
+        let layout = PageLayout::new(3200, 15.0);
+        assert_eq!(layout.tile_count(), 10);
 
         // At the top, tiles 0 and 1 are visible.
-        assert_eq!(tile_range_for(&spans, 1000.0, 0.0, 200.0, 10), (0, 1));
-        // Halfway down, tiles 4-6 are visible.
-        assert_eq!(tile_range_for(&spans, 1000.0, 536.0, 200.0, 10), (5, 6));
+        assert_eq!(tile_range_for(&layout, 1000.0, 0.0, 200.0), (0, 1));
+        // Halfway down, tiles 5 and 6 are visible.
+        assert_eq!(tile_range_for(&layout, 1000.0, 536.0, 200.0), (5, 6));
         // Beyond the end, fall back to the first tiles.
-        assert_eq!(tile_range_for(&spans, 1000.0, 5000.0, 200.0, 10), (0, 1));
-        assert_eq!(tile_range_for(&spans, 1000.0, 0.0, 200.0, 1), (0, 0));
+        assert_eq!(tile_range_for(&layout, 1000.0, 5000.0, 200.0), (0, 1));
+        assert_eq!(
+            tile_range_for(&PageLayout::new(3200, 1.32), 1000.0, 0.0, 200.0),
+            (0, 0)
+        );
     }
 
     #[test]

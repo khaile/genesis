@@ -42,7 +42,7 @@ impl GenesisApp {
         let page_count = reader.page_count;
         let zoom = reader.zoom;
         let tiles = reader.tiles.clone();
-        let spans = reader.tile_spans.clone();
+        let spans: Vec<(f32, f32)> = reader.layout.spans().collect();
         let text = reader.text.clone();
         let selection = reader.selection.map(|selection| selection.range());
         let selection_head = reader.selection.map(|selection| selection.head);
