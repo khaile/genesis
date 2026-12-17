@@ -135,6 +135,8 @@ pub(crate) struct UpdateController {
     commit: &'static str,
     current: Version,
     status: UpdateStatus,
+    /// Bytes downloaded and the total size, while an update installs.
+    progress: Option<(u64, Option<u64>)>,
 }
 
 impl UpdateController {
@@ -144,6 +146,7 @@ impl UpdateController {
             commit: build.commit,
             current: Version::parse(build.version).unwrap_or_else(|_| Version::new(0, 0, 0)),
             status: UpdateStatus::Idle,
+            progress: None,
         }
     }
 
@@ -155,6 +158,18 @@ impl UpdateController {
     /// Whether an installed update is waiting for a restart.
     pub(crate) fn is_ready_to_restart(&self) -> bool {
         matches!(self.status, UpdateStatus::Ready { .. })
+    }
+
+    /// Whether an update is being downloaded and installed right now.
+    pub(crate) fn is_updating(&self) -> bool {
+        matches!(self.status, UpdateStatus::Updating)
+    }
+
+    /// Download progress as a percentage (0–100), when the total is known.
+    pub(crate) fn progress_percent(&self) -> Option<f32> {
+        let (done, total) = self.progress?;
+        let total = total.filter(|total| *total > 0)?;
+        Some((done.min(total) as f32 / total as f32) * 100.)
     }
 
     /// Release version string, for the About window.
@@ -187,7 +202,14 @@ impl UpdateController {
                 .background_executor()
                 .spawn(async move { check_latest(&current) })
                 .await;
+
             let _ = this.update(cx, |this, cx| {
+                if matches!(this.status, UpdateStatus::Ready { .. }) {
+                    // The user installed an update and restarted the app, but
+                    // the check finished after the restart. Don't overwrite the
+                    // `Ready` state with a new `UpToDate` or `Error`.
+                    return;
+                }
                 this.status = match result {
                     Ok(Some(info)) => UpdateStatus::Available(info),
                     Ok(None) => {
@@ -231,12 +253,26 @@ impl UpdateController {
         self.status = UpdateStatus::Updating;
         cx.notify();
 
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        // Drain download progress into the controller while the install runs.
+        // The channel closes once the install task drops its sender.
+        cx.spawn(async move |this, cx| {
+            while let Some((done, total)) = progress_rx.recv().await {
+                let _ = this.update(&mut *cx, |this, cx| {
+                    this.progress = Some((done, total));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { install_update(&info) })
+                .spawn(async move { install_update(&info, progress_tx) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.progress = None;
                 this.status = match result {
                     Ok(relaunch) => {
                         cx.emit(UpdateEvent::Toast {
@@ -349,8 +385,11 @@ fn check_latest(current: &Version) -> Result<Option<UpdateInfo>> {
     release_update(&release, current)
 }
 
-fn install_update(info: &UpdateInfo) -> Result<Relaunch> {
-    download_and_install(&http_agent(), info)
+/// Progress sink for a download: bytes received and the total, when known.
+type Progress = tokio::sync::mpsc::UnboundedSender<(u64, Option<u64>)>;
+
+fn install_update(info: &UpdateInfo, progress: Progress) -> Result<Relaunch> {
+    download_and_install(&http_agent(), info, progress)
 }
 
 fn release_update(release: &GitHubRelease, current: &Version) -> Result<Option<UpdateInfo>> {
@@ -412,7 +451,11 @@ fn platform_asset_name_for(os: &str, arch: &str, tag: &str) -> Result<String> {
     }
 }
 
-fn download_and_install(agent: &ureq::Agent, info: &UpdateInfo) -> Result<Relaunch> {
+fn download_and_install(
+    agent: &ureq::Agent,
+    info: &UpdateInfo,
+    progress: Progress,
+) -> Result<Relaunch> {
     let workspace = TempWorkspace::new()?;
 
     let checksums = fetch_text(agent, &info.checksums_url)?;
@@ -425,7 +468,10 @@ fn download_and_install(agent: &ureq::Agent, info: &UpdateInfo) -> Result<Relaun
         "downloading {} update",
         brand::DISPLAY_NAME
     );
-    let bytes = fetch_bytes(agent, &info.asset_url)?;
+
+    let bytes = fetch_bytes(agent, &info.asset_url, |done, total| {
+        let _ = progress.send((done, total));
+    })?;
     let actual = sha256_hex(&bytes);
     if actual != expected {
         bail!(
@@ -455,17 +501,46 @@ fn fetch_text(agent: &ureq::Agent, url: &str) -> Result<String> {
         .with_context(|| format!("could not read {url}"))
 }
 
-fn fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>> {
+/// Download a body in chunks, reporting progress as it goes.
+fn fetch_bytes(
+    agent: &ureq::Agent,
+    url: &str,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    /// How many bytes may arrive between progress reports.
+    const REPORT_EVERY: u64 = 256 * 1024;
+
     let mut response = agent
         .get(url)
         .call()
         .map_err(|error| http_error(&format!("could not download {url}"), error))?;
-    response
+    let total = response.body().content_length();
+    let mut reader = response
         .body_mut()
         .with_config()
         .limit(MAX_DOWNLOAD_BYTES)
-        .read_to_vec()
-        .with_context(|| format!("could not finish downloading {url}"))
+        .reader();
+    let mut bytes = Vec::with_capacity(total.unwrap_or(0) as usize);
+    let mut reported = 0;
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let read = reader
+            .read(&mut chunk)
+            .with_context(|| format!("could not finish downloading {url}"))?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        let done = bytes.len() as u64;
+        if done - reported >= REPORT_EVERY {
+            reported = done;
+            on_progress(done, total);
+        }
+    }
+    on_progress(bytes.len() as u64, total);
+    Ok(bytes)
 }
 
 fn checksum_for(checksums: &str, asset_name: &str) -> Option<String> {

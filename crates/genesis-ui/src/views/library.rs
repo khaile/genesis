@@ -10,6 +10,7 @@ use gpui_kit::{
         button::{ButtonVariant, ButtonVariants as _},
         dialog::DialogFooter,
         input::{Input, InputEvent, InputState},
+        progress::ProgressCircle,
         scroll::ScrollableElement as _,
     },
     div, img,
@@ -130,6 +131,7 @@ impl GenesisApp {
 
     fn library_header(&mut self, syncing: bool, has_bucket: bool, cx: &mut Context<Self>) -> Div {
         let has_update = self.update.read(cx).has_update();
+        let updating = self.update.read(cx).is_updating();
         let ready_to_restart = self.update.read(cx).is_ready_to_restart();
         div()
             .flex()
@@ -187,6 +189,30 @@ impl GenesisApp {
                             )
                             // Rightmost: a newer release is ready to download,
                             // or already installed and waiting for a restart.
+                            .when(updating, |this| {
+                                let percent = self.update.read(cx).progress_percent();
+                                let label = match percent {
+                                    Some(value) => format!(
+                                        "{} {}%",
+                                        t!("update.downloading"),
+                                        value.round() as u32
+                                    ),
+                                    None => t!("update.downloading").into_owned(),
+                                };
+                                let button =
+                                    icon_button("library-updating", IconName::Download, label)
+                                        .ghost()
+                                        .loading(true);
+                                let button = match percent {
+                                    Some(value) => button.icon(
+                                        ProgressCircle::new("library-update-progress")
+                                            .value(value)
+                                            .color(theme::accent()),
+                                    ),
+                                    None => button,
+                                };
+                                this.child(button)
+                            })
                             .when(has_update, |this| {
                                 this.child(
                                     icon_button(

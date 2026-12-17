@@ -175,6 +175,7 @@ sync:
   delete_bucket_failed: "Could not delete %{key} from the bucket: %{error}. It will be retried on the next sync."
 update:
   version_line: "Version %{version} (%{commit})"
+  downloading: "Downloading update…"
   up_to_date: "%{brand} is up to date."
   check_failed: "Could not check for updates: %{error}"
   installed: "Version %{version} is installed. Restart to use it."

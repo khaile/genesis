@@ -14,6 +14,7 @@ icon_assets!(
         BookmarkCheck,
         Cloud,
         CloudDownload,
+        Download,
         LocateFixed,
         Pencil,
         PlugZap,
@@ -72,6 +73,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        assert!(AppAssets.load("icons/download.svg").unwrap().is_some());
         assert!(AppAssets.load(APP_ICON).unwrap().is_some());
         assert!(
             AppAssets
