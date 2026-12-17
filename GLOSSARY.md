@@ -9,8 +9,8 @@ Domain language for Genesis. Use these terms in code, reviews, and design notes.
 - **Bookmark**: A saved page in a document.
 - **Contents**: The PDF outline (table of contents).
 - **Cover**: The cached first-page thumbnail for a document.
-- **Bucket**: A Hugging Face Storage Bucket that stores PDFs, accessed through the S3 protocol.
-- **Object store**: The bucket operations the library needs (list, head, get, put, copy, delete). It sits behind a seam with the Hugging Face S3 adapter and an in-memory adapter for tests.
+- **Bucket**: A Hugging Face Storage Bucket that stores PDFs, reached through the S3 protocol or through a local mount of the bucket.
+- **Object store**: The bucket operations the library needs (list, head, get, put, copy, delete). It sits behind a seam with the Hugging Face S3 adapter and a local-mount adapter; the tests drive the S3 adapter against an embedded S3-compatible server.
 - **Bucket sync journal**: Durable local records of pending renames, pending deletions, and synced object metadata. It lets sync retry safely after failure or quit.
 - **Sync worker**: The background worker that retries the sync journal and moves PDFs between the bucket and the library, reporting progress as events.
 - **Page tile**: A vertical slice of a rendered page, bounded so one bitmap stays within the memory budget.

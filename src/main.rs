@@ -35,14 +35,12 @@ const FONTS: &[&[u8]] = &[
 ];
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    let paths = AppPaths::discover().expect("could not set up application directories");
+    init_tracing(&paths.data_dir);
 
     let initial_pdf = std::env::args().nth(1).map(PathBuf::from);
     let (open_tx, open_rx) = tokio::sync::mpsc::unbounded_channel();
 
-    let paths = AppPaths::discover().expect("could not set up application directories");
     let db = Db::open(&paths.db_path).expect("could not open the library database");
     let prefs = Preferences::new(db.clone());
     let config = BucketConfig::load(&prefs).unwrap_or_default();
@@ -71,6 +69,39 @@ fn main() {
         open_main_window(cx, services, initial_pdf, open_rx);
         cx.activate(true);
     });
+}
+
+/// Log to stderr and to `genesis.log` in the data directory, so a problem can
+/// be inspected after the window is gone.
+fn init_tracing(data_dir: &std::path::Path) {
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+    let filter = tracing_subscriber::EnvFilter::builder()
+        .with_default_directive(tracing_subscriber::filter::LevelFilter::INFO.into())
+        .from_env_lossy();
+    let stderr_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data_dir.join("genesis.log"))
+        .ok()
+        .map(std::sync::Mutex::new);
+
+    match log {
+        Some(file) => tracing_subscriber::registry()
+            .with(filter)
+            .with(stderr_layer)
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(file),
+            )
+            .init(),
+        None => tracing_subscriber::registry()
+            .with(filter)
+            .with(stderr_layer)
+            .init(),
+    }
 }
 
 /// Load the bundled fonts, apply the saved theme, and install menus and keys.

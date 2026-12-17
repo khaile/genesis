@@ -3,6 +3,7 @@ name = "genesis-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "The GPUI application layer for Genesis"
 
 [dependencies]

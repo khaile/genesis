@@ -64,6 +64,11 @@ impl GenesisApp {
                     .placeholder("pdfs")
                     .default_value(config.prefix)
             }),
+            mount_path: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Optional: a local mount of the bucket")
+                    .default_value(config.mount_path)
+            }),
             access_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("HFAK…")
@@ -76,6 +81,7 @@ impl GenesisApp {
                     .masked(true)
             }),
             auto_sync: config.auto_sync,
+            use_mount: config.mount,
             font_family,
             _font_family_subscription,
         });
@@ -89,6 +95,8 @@ impl GenesisApp {
                 namespace: settings.namespace.read(cx).value().trim().to_string(),
                 bucket: settings.bucket.read(cx).value().trim().to_string(),
                 prefix: settings.prefix.read(cx).value().trim().to_string(),
+                mount: settings.use_mount,
+                mount_path: settings.mount_path.read(cx).value().trim().to_string(),
                 access_key: settings.access_key.read(cx).value().trim().to_string(),
                 secret_key: settings.secret_key.read(cx).value().trim().to_string(),
                 auto_sync: settings.auto_sync,
@@ -107,6 +115,9 @@ impl GenesisApp {
                 self.bucket_config = BucketConfig::from_preferences(&self.prefs).unwrap_or(config);
                 self.font = FontConfig::load(&self.prefs).unwrap_or_default();
                 self.library.configure(self.bucket_config.clone());
+                // The bucket scope may have changed: re-read the database and
+                // rebuild the library list (rows, covers, page).
+                self.reload_library();
                 self.set_status("Settings saved.", StatusKind::Success, cx);
                 self.view = View::Library;
                 self.settings = None;
@@ -140,6 +151,8 @@ impl GenesisApp {
         self.bucket_config = config.clone();
         let _ = config.save(&self.prefs);
         self.library.configure(config);
+        // The bucket scope may have changed with the unsaved form values.
+        self.reload_library();
         self.sync_running = true;
         self.set_status("Contacting the bucket…", StatusKind::Info, cx);
         self.library.sync();

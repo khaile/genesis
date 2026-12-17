@@ -44,6 +44,27 @@ impl GenesisApp {
         }
     }
 
+    /// Show a document's PDF in the platform file manager.
+    pub(crate) fn show_document_on_disk(&mut self, document_id: &str, cx: &mut Context<Self>) {
+        let document = self
+            .library_view
+            .rows()
+            .iter()
+            .find(|entry| entry.document.id == document_id)
+            .map(|entry| entry.document.clone());
+        let Some(document) = document else {
+            return;
+        };
+        let path = reveal_path(&document, &self.bucket_config);
+        if let Err(error) = reveal_in_file_manager(&path) {
+            self.set_status(
+                format!("Could not show {}: {error}", path.display()),
+                StatusKind::Error,
+                cx,
+            );
+        }
+    }
+
     /// Rename a document locally and, when it is synced, in the bucket as well.
     /// The library commits the local rename and the bucket move together, so a
     /// failed request is retried by the next sync instead of being lost.
@@ -93,11 +114,16 @@ impl GenesisApp {
             LibraryEvent::Finished(summary) => {
                 self.sync_running = false;
                 self.reload_library();
-                let message = format!(
+                let mut message = format!(
                     "Sync finished · {} downloaded · {} uploaded · \
                      {} up to date · {} failed",
                     summary.downloaded, summary.uploaded, summary.skipped, summary.failed
                 );
+                let transfer = summary.transfer_summary();
+                if !transfer.is_empty() {
+                    message.push_str(" · ");
+                    message.push_str(&transfer);
+                }
                 self.set_status(
                     message,
                     if summary.failed > 0 {
@@ -190,5 +216,96 @@ impl GenesisApp {
             })
             .detach();
         }
+    }
+}
+
+/// The file to reveal: the object inside the mounted bucket when it is there,
+/// otherwise the library's local copy.
+fn reveal_path(document: &Document, config: &BucketConfig) -> std::path::PathBuf {
+    if config.is_mounted()
+        && let Some(key) = document.remote_key.as_deref()
+    {
+        let mounted = std::path::Path::new(config.mount_path.trim()).join(key);
+        if mounted.is_file() {
+            return mounted;
+        }
+    }
+    std::path::PathBuf::from(&document.local_path)
+}
+
+/// Reveal a file in the platform file manager.
+fn reveal_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // xdg-open has no "select this file" mode; open its folder instead.
+        let folder = path.parent().unwrap_or(path);
+        std::process::Command::new("xdg-open").arg(folder).spawn()?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "showing files is not supported on this platform",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(remote_key: Option<&str>) -> Document {
+        Document {
+            id: "doc".into(),
+            title: "Book".into(),
+            file_name: "book.pdf".into(),
+            local_path: "/library/doc.pdf".into(),
+            size_bytes: 3,
+            page_count: Some(1),
+            remote_key: remote_key.map(str::to_string),
+            bucket: None,
+            created_at: 0,
+            updated_at: 0,
+            last_opened_at: None,
+        }
+    }
+
+    #[test]
+    fn reveal_prefers_the_mounted_object() {
+        let dir = std::env::temp_dir().join(format!("genesis-reveal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("book.pdf"), b"pdf").unwrap();
+
+        let mounted = BucketConfig {
+            mount: true,
+            mount_path: dir.display().to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            reveal_path(&document(Some("book.pdf")), &mounted),
+            dir.join("book.pdf")
+        );
+        // Not in the mount: fall back to the library copy.
+        assert_eq!(
+            reveal_path(&document(Some("missing.pdf")), &mounted),
+            std::path::PathBuf::from("/library/doc.pdf")
+        );
+        // S3 mode has no local bucket file.
+        assert_eq!(
+            reveal_path(&document(Some("pdfs/book.pdf")), &BucketConfig::default()),
+            std::path::PathBuf::from("/library/doc.pdf")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

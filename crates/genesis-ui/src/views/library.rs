@@ -28,7 +28,7 @@ use crate::{
 impl GenesisApp {
     pub(crate) fn render_library(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
         let syncing = self.sync_running;
-        let has_bucket = !self.bucket_config.bucket.is_empty();
+        let has_bucket = self.bucket_config.has_target();
 
         let mut page = div()
             .flex()
@@ -99,6 +99,7 @@ impl GenesisApp {
                     .child(
                         Button::new("library-previous-page")
                             .ghost()
+                            .cursor_pointer()
                             .icon(IconName::ChevronLeft)
                             .label("Previous")
                             .disabled(page == 0)
@@ -115,6 +116,7 @@ impl GenesisApp {
                     .child(
                         Button::new("library-next-page")
                             .ghost()
+                            .cursor_pointer()
                             .label("Next")
                             .disabled(page + 1 >= pages)
                             .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
@@ -205,7 +207,7 @@ impl GenesisApp {
                             .text_size(theme::rem(11.))
                             .text_color(theme::faint())
                             .child(if has_bucket {
-                                self.bucket_config.bucket_id()
+                                self.bucket_config.location_label()
                             } else {
                                 "No bucket connected".to_string()
                             }),
@@ -221,6 +223,16 @@ impl GenesisApp {
         let document_id = document.id.clone();
         let open_id = document.id.clone();
         let rename_id = document.id.clone();
+        let reveal_id = document.id.clone();
+        // A document shared with another bucket (same PDF, synced there too)
+        // is shown here but belongs to its home bucket; renaming or removing
+        // it must happen from that bucket's view. With no bucket configured the
+        // library is unscoped, so every document is managed from here.
+        let belongs_here = !self.bucket_config.has_target()
+            || document
+                .bucket
+                .as_deref()
+                .is_none_or(|bucket| bucket == self.bucket_config.scope_id());
         let opened = reading.updated_at > 0;
         let progress = if page_count > 0 && opened {
             ((reading.page as f32 + 1.0) / page_count as f32).clamp(0.0, 1.0)
@@ -321,30 +333,45 @@ impl GenesisApp {
                                     .bg(theme::accent()),
                             ),
                     )
+                    .when(belongs_here, |this| {
+                        this.child(
+                            Button::new(format!("rename-{rename_id}"))
+                                .ghost()
+                                .small()
+                                .cursor_pointer()
+                                .icon(IconName::Pencil)
+                                .tooltip("Rename File")
+                                .accessibility_label("Rename File")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.confirm_rename_document(rename_id.clone(), window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(format!("remove-{document_id}"))
+                                .ghost()
+                                .small()
+                                .cursor_pointer()
+                                .icon(IconName::Trash)
+                                .tooltip("Remove from library")
+                                .accessibility_label("Remove from library")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.confirm_remove_document(document_id.clone(), window, cx);
+                                })),
+                        )
+                    })
                     .child(
-                        Button::new(format!("rename-{rename_id}"))
+                        Button::new(format!("reveal-{reveal_id}"))
                             .ghost()
                             .small()
                             .cursor_pointer()
-                            .icon(IconName::Pencil)
-                            .tooltip("Rename File")
-                            .accessibility_label("Rename File")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            .icon(IconName::LocateFixed)
+                            .tooltip("Show file on this device")
+                            .accessibility_label("Show file on this device")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                                 cx.stop_propagation();
-                                this.confirm_rename_document(rename_id.clone(), window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("remove-{document_id}"))
-                            .ghost()
-                            .small()
-                            .cursor_pointer()
-                            .icon(IconName::Trash)
-                            .tooltip("Remove from library")
-                            .accessibility_label("Remove from library")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.confirm_remove_document(document_id.clone(), window, cx);
+                                this.show_document_on_disk(&reveal_id, cx);
                             })),
                     )
                     .child(

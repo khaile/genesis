@@ -3,6 +3,7 @@ name = "genesis-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Documents, library state, and preferences for Genesis"
 
 [dependencies]
@@ -13,7 +14,19 @@ hayro.workspace = true
 rusqlite.workspace = true
 rust-s3.workspace = true
 sha2.workspace = true
+tracing.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+async-trait = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = [
+    "http1",
+    "server",
+    "server-auto",
+    "tokio",
+] }
+s3s = "0.17"
+s3s-fs = "0.17"
 tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }

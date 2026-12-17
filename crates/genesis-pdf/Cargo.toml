@@ -3,6 +3,7 @@ name = "genesis-pdf"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "PDF rendering, text layers, and covers for Genesis"
 
 [dependencies]

@@ -53,6 +53,7 @@ fn document_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
         size_bytes: row.get::<_, i64>(4)? as u64,
         page_count: row.get::<_, Option<i64>>(5)?.map(|n| n.max(0) as u32),
         remote_key: row.get(6)?,
+        bucket: row.get(10)?,
         created_at: row.get(7)?,
         updated_at: row.get(8)?,
         last_opened_at: row.get(9)?,

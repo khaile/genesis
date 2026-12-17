@@ -69,7 +69,7 @@ impl Db {
         let document = tx
             .query_row(
                 "SELECT id, title, file_name, local_path, size_bytes, page_count, remote_key,
-                        created_at, updated_at, last_opened_at
+                        created_at, updated_at, last_opened_at, bucket
                  FROM documents WHERE id = ?1",
                 [id],
                 document_from_row,
@@ -95,11 +95,13 @@ impl Db {
         keys.dedup();
 
         let now = now_unix();
+        let scope = document.bucket.clone().unwrap_or_default();
         for key in &keys {
             tx.execute(
-                "INSERT INTO deleted_objects (object_key, deleted_at) VALUES (?1, ?2)
-                 ON CONFLICT(object_key) DO UPDATE SET deleted_at = excluded.deleted_at",
-                params![key, now],
+                "INSERT INTO deleted_objects (bucket, object_key, deleted_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(bucket, object_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+                params![scope, key, now],
             )?;
         }
         tx.execute("DELETE FROM documents WHERE id = ?1", [id])?;
@@ -116,6 +118,7 @@ impl Db {
     pub(crate) fn finish_rename(
         &self,
         id: &str,
+        scope: &str,
         old_key: &str,
         new_key: &str,
         etag: &str,
@@ -140,16 +143,19 @@ impl Db {
             "UPDATE documents SET remote_key = ?2, updated_at = ?3 WHERE id = ?1",
             params![id, new_key, now],
         )?;
-        tx.execute("DELETE FROM sync_state WHERE object_key = ?1", [old_key])?;
         tx.execute(
-            "INSERT INTO sync_state (object_key, etag, size_bytes, local_path, synced_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(object_key) DO UPDATE SET
+            "DELETE FROM sync_state WHERE bucket = ?1 AND object_key = ?2",
+            params![scope, old_key],
+        )?;
+        tx.execute(
+            "INSERT INTO sync_state (bucket, object_key, etag, size_bytes, local_path, synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(bucket, object_key) DO UPDATE SET
                 etag = excluded.etag,
                 size_bytes = excluded.size_bytes,
                 local_path = excluded.local_path,
                 synced_at = excluded.synced_at",
-            params![new_key, etag, size_bytes as i64, local_path, now],
+            params![scope, new_key, etag, size_bytes as i64, local_path, now],
         )?;
         match pending {
             Some((pending_old, pending_new)) if pending_old == old_key => {
@@ -177,6 +183,7 @@ impl Db {
     pub(crate) fn record_upload(
         &self,
         id: &str,
+        scope: &str,
         object_key: &str,
         etag: &str,
         size_bytes: u64,
@@ -194,14 +201,14 @@ impl Db {
             params![id, object_key, now],
         )?;
         tx.execute(
-            "INSERT INTO sync_state (object_key, etag, size_bytes, local_path, synced_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(object_key) DO UPDATE SET
+            "INSERT INTO sync_state (bucket, object_key, etag, size_bytes, local_path, synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(bucket, object_key) DO UPDATE SET
                 etag = excluded.etag,
                 size_bytes = excluded.size_bytes,
                 local_path = excluded.local_path,
                 synced_at = excluded.synced_at",
-            params![object_key, etag, size_bytes as i64, local_path, now],
+            params![scope, object_key, etag, size_bytes as i64, local_path, now],
         )?;
         tx.commit()?;
         Ok(())
@@ -209,26 +216,31 @@ impl Db {
 
     /// Finish a bucket deletion atomically: drop the retry marker and the sync
     /// record only after the remote object is gone.
-    pub(crate) fn complete_object_deletion(&self, object_key: &str) -> Result<()> {
+    pub(crate) fn complete_object_deletion(&self, scope: &str, object_key: &str) -> Result<()> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         tx.execute(
-            "DELETE FROM deleted_objects WHERE object_key = ?1",
-            [object_key],
+            "DELETE FROM deleted_objects WHERE bucket = ?1 AND object_key = ?2",
+            params![scope, object_key],
         )?;
-        tx.execute("DELETE FROM sync_state WHERE object_key = ?1", [object_key])?;
+        tx.execute(
+            "DELETE FROM sync_state WHERE bucket = ?1 AND object_key = ?2",
+            params![scope, object_key],
+        )?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn sync_record(&self, object_key: &str) -> Result<Option<SyncRecord>> {
+    pub fn sync_record(&self, scope: &str, object_key: &str) -> Result<Option<SyncRecord>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT object_key, etag, size_bytes, local_path, synced_at
-             FROM sync_state WHERE object_key = ?1",
+            "SELECT s.object_key, s.etag, s.size_bytes, s.local_path, s.synced_at
+             FROM sync_state s
+             WHERE s.bucket = ?1 AND s.object_key = ?2
+               AND EXISTS (SELECT 1 FROM documents d WHERE d.local_path = s.local_path)",
         )?;
         Ok(stmt
-            .query_row([object_key], |row| {
+            .query_row(params![scope, object_key], |row| {
                 Ok(SyncRecord {
                     object_key: row.get(0)?,
                     etag: row.get(1)?,
@@ -242,20 +254,22 @@ impl Db {
 
     pub fn record_sync(
         &self,
+        scope: &str,
         object_key: &str,
         etag: &str,
         size_bytes: u64,
         local_path: &Path,
     ) -> Result<()> {
         self.lock().execute(
-            "INSERT INTO sync_state (object_key, etag, size_bytes, local_path, synced_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(object_key) DO UPDATE SET
+            "INSERT INTO sync_state (bucket, object_key, etag, size_bytes, local_path, synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(bucket, object_key) DO UPDATE SET
                 etag = excluded.etag,
                 size_bytes = excluded.size_bytes,
                 local_path = excluded.local_path,
                 synced_at = excluded.synced_at",
             params![
+                scope,
                 object_key,
                 etag,
                 size_bytes as i64,
@@ -267,14 +281,89 @@ impl Db {
     }
 
     /// Objects deleted locally whose bucket deletion has not completed yet.
-    pub fn deleted_objects(&self) -> Result<Vec<String>> {
+    pub fn deleted_objects(&self, scope: &str) -> Result<Vec<String>> {
         let conn = self.lock();
-        let mut stmt =
-            conn.prepare("SELECT object_key FROM deleted_objects ORDER BY deleted_at, object_key")?;
+        let mut stmt = conn.prepare(
+            "SELECT object_key FROM deleted_objects WHERE bucket = ?1
+             ORDER BY deleted_at, object_key",
+        )?;
+        let keys = stmt
+            .query_map([scope], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(keys)
+    }
+
+    /// Sync records and deletion markers that predate bucket scoping.
+    pub(crate) fn unscoped_sync_keys(&self) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT object_key FROM sync_state WHERE bucket = ''")?;
         let keys = stmt
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(keys)
+    }
+
+    pub(crate) fn unscoped_deleted_keys(&self) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT object_key FROM deleted_objects WHERE bucket = ''")?;
+        let keys = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(keys)
+    }
+
+    pub(crate) fn assign_sync_scope(&self, object_key: &str, scope: &str) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let row: Option<(String, i64, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT etag, size_bytes, local_path, synced_at FROM sync_state
+                 WHERE bucket = '' AND object_key = ?1",
+                [object_key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((etag, size_bytes, local_path, synced_at)) = row else {
+            return Ok(());
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO sync_state
+                (bucket, object_key, etag, size_bytes, local_path, synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![scope, object_key, etag, size_bytes, local_path, synced_at],
+        )?;
+        tx.execute(
+            "DELETE FROM sync_state WHERE bucket = '' AND object_key = ?1",
+            [object_key],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn assign_deleted_scope(&self, object_key: &str, scope: &str) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let deleted_at: Option<i64> = tx
+            .query_row(
+                "SELECT deleted_at FROM deleted_objects WHERE bucket = '' AND object_key = ?1",
+                [object_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(deleted_at) = deleted_at else {
+            return Ok(());
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO deleted_objects (bucket, object_key, deleted_at)
+             VALUES (?1, ?2, ?3)",
+            params![scope, object_key, deleted_at],
+        )?;
+        tx.execute(
+            "DELETE FROM deleted_objects WHERE bucket = '' AND object_key = ?1",
+            [object_key],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn clear_pending_rename(&self, document_id: &str) -> Result<()> {
@@ -294,16 +383,18 @@ impl Db {
             .optional()?)
     }
 
-    /// Every unfinished rename, oldest first, as `(document_id, old_key, new_key)`.
-    pub fn pending_renames(&self) -> Result<Vec<(String, String, String)>> {
+    /// Every unfinished rename in one bucket, oldest first, as
+    /// `(document_id, old_key, new_key)`.
+    pub fn pending_renames(&self, scope: &str) -> Result<Vec<(String, String, String)>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT p.document_id, p.old_key, p.new_key
              FROM pending_renames p JOIN documents d ON d.id = p.document_id
+             WHERE d.bucket = ?1
              ORDER BY p.rowid",
         )?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .query_map([scope], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }

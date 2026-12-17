@@ -6,6 +6,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, RwLock, mpsc},
+    time::Duration,
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -19,6 +20,8 @@ use crate::{
 
 mod object_store;
 mod sync;
+#[cfg(test)]
+mod test_s3;
 
 use object_store::Bucket;
 
@@ -64,6 +67,63 @@ pub struct SyncSummary {
     pub uploaded: usize,
     pub skipped: usize,
     pub failed: usize,
+    /// Bytes moved by downloads and uploads.
+    pub bytes: u64,
+    /// Wall time the sync took.
+    pub elapsed: Duration,
+}
+
+impl SyncSummary {
+    /// Bytes moved and time spent, as `"312 MB in 45.2s (6.9 MB/s)"`. Empty
+    /// when nothing was transferred.
+    pub fn transfer_summary(&self) -> String {
+        if self.bytes == 0 || self.elapsed.is_zero() {
+            return String::new();
+        }
+        format!(
+            "{} in {} ({}/s)",
+            format_bytes(self.bytes),
+            format_duration(self.elapsed),
+            format_bytes((self.bytes as f64 / self.elapsed.as_secs_f64()) as u64),
+        )
+    }
+}
+
+/// Decimal byte units, matching how people read disk sizes.
+const BYTES_PER_KB: f64 = 1000.0;
+const SECONDS_PER_MINUTE: f64 = 60.0;
+/// Below this many seconds, show one decimal place.
+const PRECISE_UNDER_SECONDS: f64 = 10.0;
+
+fn format_bytes(bytes: u64) -> String {
+    let bytes = bytes as f64;
+    if bytes >= BYTES_PER_KB * BYTES_PER_KB * BYTES_PER_KB {
+        format!(
+            "{:.1} GB",
+            bytes / (BYTES_PER_KB * BYTES_PER_KB * BYTES_PER_KB)
+        )
+    } else if bytes >= BYTES_PER_KB * BYTES_PER_KB {
+        format!("{:.1} MB", bytes / (BYTES_PER_KB * BYTES_PER_KB))
+    } else if bytes >= BYTES_PER_KB {
+        format!("{:.1} KB", bytes / BYTES_PER_KB)
+    } else {
+        format!("{bytes:.0} B")
+    }
+}
+
+fn format_duration(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs_f64();
+    if seconds >= SECONDS_PER_MINUTE {
+        format!(
+            "{:.0}m {:.0}s",
+            (seconds / SECONDS_PER_MINUTE).floor(),
+            seconds % SECONDS_PER_MINUTE
+        )
+    } else if seconds >= PRECISE_UNDER_SECONDS {
+        format!("{seconds:.0}s")
+    } else {
+        format!("{seconds:.1}s")
+    }
 }
 
 /// What happened when a document was removed.
@@ -79,7 +139,7 @@ enum Command {
     Sync,
     Test,
     Rename { document_id: String },
-    Delete { keys: Vec<String> },
+    Delete { scope: String, keys: Vec<String> },
 }
 
 type EventSink = async_mpsc::UnboundedSender<LibraryEvent>;
@@ -105,6 +165,66 @@ impl Core {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = bucket;
     }
+
+    /// One-time assignment of documents and journal entries to the bucket they
+    /// belong to, so one library can hold several buckets without mixing them.
+    /// Entries that already carry a bucket are left alone.
+    fn assign_bucket_scopes(&self, config: &BucketConfig) {
+        if !config.has_target() {
+            return;
+        }
+        let mount = config.is_mounted().then(|| {
+            (
+                config.mount_scope_id(),
+                PathBuf::from(config.mount_path.trim()),
+            )
+        });
+        let s3 = (!config.namespace.trim().is_empty() && !config.bucket.trim().is_empty())
+            .then(|| config.s3_scope_id());
+        let mount_live = mount.as_ref().is_some_and(|(_, root)| {
+            std::fs::read_dir(root)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false)
+        });
+        let prefix = config.normalized_prefix();
+        let prefix_slash = format!("{prefix}/");
+
+        let scope_for = |key: Option<&str>| -> Option<String> {
+            let Some(key) = key else {
+                // A local-only document will be uploaded to the active target.
+                return Some(config.scope_id());
+            };
+            if mount_live
+                && let Some((mount_scope, root)) = mount.as_ref()
+                && root.join(key).is_file()
+            {
+                return Some(mount_scope.clone());
+            }
+            if !mount_live && !prefix.is_empty() && key.starts_with(&prefix_slash) {
+                return s3.clone();
+            }
+            s3.clone()
+                .or_else(|| mount.as_ref().map(|(scope, _)| scope.clone()))
+        };
+
+        if let Ok(documents) = self.db.documents_without_bucket() {
+            for document in documents {
+                if let Some(scope) = scope_for(document.remote_key.as_deref()) {
+                    let _ = self.db.set_document_bucket(&document.id, &scope);
+                }
+            }
+        }
+        for key in self.db.unscoped_sync_keys().unwrap_or_default() {
+            if let Some(scope) = scope_for(Some(&key)) {
+                let _ = self.db.assign_sync_scope(&key, &scope);
+            }
+        }
+        for key in self.db.unscoped_deleted_keys().unwrap_or_default() {
+            if let Some(scope) = scope_for(Some(&key)) {
+                let _ = self.db.assign_deleted_scope(&key, &scope);
+            }
+        }
+    }
 }
 
 /// Handle used by the app to read and change the library.
@@ -129,23 +249,41 @@ impl Library {
         let core = Arc::new(Core {
             db,
             paths,
-            bucket: RwLock::new(Bucket::s3(config)),
+            bucket: RwLock::new(Bucket::from_config(config.clone())),
         });
+        core.assign_bucket_scopes(&config);
         let (commands, events) = start_worker(core.clone());
         Ok((Self { core, commands }, events))
     }
 
     /// Point the library at the bucket settings currently in Preferences.
     pub fn configure(&self, config: BucketConfig) {
-        self.core.set_bucket(Bucket::s3(config));
+        self.core.set_bucket(Bucket::from_config(config.clone()));
+        self.core.assign_bucket_scopes(&config);
     }
 
+    /// Documents of the active bucket (every document when none is configured).
+    ///
+    /// Entries whose PDF is gone from both the library and the mount are left
+    /// out: there is nothing to open or show a cover for. The rows stay in the
+    /// database so a later sync can restore the files.
     pub fn entries(&self) -> Result<Vec<LibraryEntry>> {
-        self.core.db.list_library()
+        let config = self.core.bucket().config().clone();
+        let scope = config.has_target().then(|| config.scope_id());
+        let mut entries = self.core.db.list_library(scope.as_deref())?;
+        entries.retain(|entry| Path::new(&entry.document.local_path).exists());
+        Ok(entries)
     }
 
     pub fn import_file(&self, path: &Path) -> Result<Document> {
-        import_pdf_file(path, &self.core.paths.library_dir, &self.core.db)
+        let config = self.core.bucket().config().clone();
+        let scope = config.has_target().then(|| config.scope_id());
+        import_pdf_file(
+            path,
+            &self.core.paths.library_dir,
+            &self.core.db,
+            scope.as_deref(),
+        )
     }
 
     /// Rename locally and queue the bucket move. The local row and the sync
@@ -194,7 +332,10 @@ impl Library {
         remove_if_exists(Path::new(&removed.document.local_path), &mut warnings);
         remove_if_exists(&self.cover_path(document_id), &mut warnings);
         if !removed.keys.is_empty() {
-            let _ = self.commands.send(Command::Delete { keys: removed.keys });
+            let _ = self.commands.send(Command::Delete {
+                scope: removed.document.bucket.unwrap_or_default(),
+                keys: removed.keys,
+            });
         }
         Ok(RemovalSummary {
             title: removed.document.title,
@@ -244,16 +385,16 @@ impl Library {
     }
 
     #[cfg(test)]
-    fn open_with_memory_bucket(
+    fn open_with_s3_bucket(
         db: Db,
         paths: LibraryPaths,
-        store: object_store::MemoryStore,
+        store: test_s3::TestS3,
         config: BucketConfig,
     ) -> Self {
         let core = Arc::new(Core {
             db,
             paths,
-            bucket: RwLock::new(Bucket::memory(config, store)),
+            bucket: RwLock::new(Bucket::s3_at(config, store.endpoint())),
         });
         // No worker: tests drive `sync_now` directly and inspect the journal.
         let (commands, _events) = mpsc::channel();
@@ -261,13 +402,35 @@ impl Library {
     }
 
     #[cfg(test)]
+    fn open_with_mounted_bucket(db: Db, paths: LibraryPaths, config: BucketConfig) -> Self {
+        let core = Arc::new(Core {
+            db,
+            paths,
+            bucket: RwLock::new(Bucket::from_config(config)),
+        });
+        let (commands, _events) = mpsc::channel();
+        Self { core, commands }
+    }
+
+    #[cfg(test)]
     pub(crate) fn sync_now(&self) -> Result<SyncSummary> {
         let (events, _events_rx) = async_mpsc::unbounded_channel();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(sync::sync(&self.core, &events))
+        test_runtime().block_on(sync::sync(&self.core, &events))
     }
+}
+
+/// One runtime for every test sync: the S3 client caches its connection pool,
+/// so it must not outlive the runtime that created it between calls.
+#[cfg(test)]
+fn test_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    })
 }
 
 impl LibraryEvents {
@@ -298,7 +461,10 @@ async fn handle_command(core: &Core, command: Command, events: &EventSink) {
     match command {
         Command::Sync => match sync::sync(core, events).await {
             Ok(summary) => emit(events, LibraryEvent::Finished(summary)),
-            Err(error) => emit(events, LibraryEvent::Failed(format!("{error:#}"))),
+            Err(error) => {
+                tracing::error!(%error, "bucket sync failed");
+                emit(events, LibraryEvent::Failed(format!("{error:#}")));
+            }
         },
         Command::Test => {
             if let Err(error) = sync::test_connection(core, events).await {
@@ -340,8 +506,12 @@ async fn handle_command(core: &Core, command: Command, events: &EventSink) {
                 );
             }
         }
-        Command::Delete { keys } => {
+        Command::Delete { scope, keys } => {
             let bucket = core.bucket();
+            if bucket.config().scope_id() != scope {
+                // The markers stay queued for the next sync of that bucket.
+                return;
+            }
             for key in keys {
                 if let Err(error) = sync::delete_object(&bucket, &core.db, &key, events).await {
                     emit(
@@ -408,7 +578,7 @@ mod tests {
     struct Fixture {
         _dir: TempDir,
         library: Library,
-        store: object_store::MemoryStore,
+        store: test_s3::TestS3,
     }
 
     fn fixture() -> Fixture {
@@ -417,16 +587,9 @@ mod tests {
         let covers_dir = dir.path().join("covers");
         std::fs::create_dir_all(&library_dir).unwrap();
         std::fs::create_dir_all(&covers_dir).unwrap();
-        let store = object_store::MemoryStore::default();
-        let config = BucketConfig {
-            namespace: "test".into(),
-            bucket: "books".into(),
-            prefix: "pdfs".into(),
-            access_key: "key".into(),
-            secret_key: "secret".into(),
-            auto_sync: false,
-        };
-        let library = Library::open_with_memory_bucket(
+        let store = test_s3::TestS3::start();
+        let config = store.config();
+        let library = Library::open_with_s3_bucket(
             Db::open_in_memory().unwrap(),
             LibraryPaths::new(library_dir, covers_dir),
             store.clone(),
@@ -562,7 +725,12 @@ mod tests {
         assert!(!local_path.exists());
         assert!(document_by_id(&fixture.library, &document.id).is_none());
         assert_eq!(
-            fixture.library.core.db.deleted_objects().unwrap(),
+            fixture
+                .library
+                .core
+                .db
+                .deleted_objects("s3:test/books")
+                .unwrap(),
             vec!["pdfs/a.pdf".to_string()]
         );
         // The worker has not run, so the object is still in the fake bucket.
@@ -575,7 +743,7 @@ mod tests {
                 .library
                 .core
                 .db
-                .deleted_objects()
+                .deleted_objects("s3:test/books")
                 .unwrap()
                 .is_empty()
         );
@@ -593,7 +761,12 @@ mod tests {
         fixture.library.remove(&document.id).unwrap();
 
         assert_eq!(
-            fixture.library.core.db.deleted_objects().unwrap(),
+            fixture
+                .library
+                .core
+                .db
+                .deleted_objects("s3:test/books")
+                .unwrap(),
             vec!["pdfs/B.pdf".to_string(), "pdfs/a.pdf".to_string()]
         );
 
@@ -674,7 +847,7 @@ mod tests {
         let document = fixture.library.entries().unwrap()[0].document.clone();
         fixture.library.remove(&document.id).unwrap();
 
-        let restarted = Library::open_with_memory_bucket(
+        let restarted = Library::open_with_s3_bucket(
             fixture.library.core.db.clone(),
             fixture.library.core.paths.clone(),
             fixture.store.clone(),
@@ -684,7 +857,14 @@ mod tests {
 
         assert!(fixture.store.keys().is_empty());
         assert_eq!(entry_count(&restarted), 0);
-        assert!(restarted.core.db.deleted_objects().unwrap().is_empty());
+        assert!(
+            restarted
+                .core
+                .db
+                .deleted_objects("s3:test/books")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -712,5 +892,163 @@ mod tests {
             Some(format!("pdfs/book-{}.pdf", &second.id[..8]).as_str())
         );
         assert_eq!(fixture.store.keys().len(), 2);
+    }
+
+    #[test]
+    fn the_library_is_scoped_to_the_active_bucket() {
+        let fixture = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("active.pdf");
+        std::fs::write(&path, sample_pdf("active")).unwrap();
+        let active = fixture.library.import_file(&path).unwrap();
+        assert_eq!(active.bucket.as_deref(), Some("s3:test/books"));
+
+        let mut other = active.clone();
+        other.id = "other-bucket-book".into();
+        other.title = "Other bucket book".into();
+        other.bucket = Some("s3:other/books".into());
+        fixture.library.core.db.upsert_document(&other).unwrap();
+
+        let entries = fixture.library.entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].document.id, active.id);
+        // Everything is still there for a view that does not scope.
+        assert_eq!(fixture.library.core.db.list_library(None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn sync_only_uploads_documents_of_the_active_bucket() {
+        let fixture = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("foreign.pdf");
+        std::fs::write(&path, sample_pdf("foreign")).unwrap();
+        let foreign = import_pdf_file(
+            &path,
+            &fixture.library.core.paths.library_dir,
+            &fixture.library.core.db,
+            Some("s3:other/books"),
+        )
+        .unwrap();
+        assert!(foreign.remote_key.is_none());
+
+        fixture.library.sync_now().unwrap();
+
+        assert!(fixture.store.keys().is_empty());
+        let foreign = fixture
+            .library
+            .core
+            .db
+            .get_document(&foreign.id)
+            .unwrap()
+            .unwrap();
+        assert!(foreign.remote_key.is_none());
+    }
+
+    #[test]
+    fn documents_without_their_file_are_hidden() {
+        let fixture = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.pdf");
+        std::fs::write(&path, sample_pdf("a")).unwrap();
+        let document = fixture.library.import_file(&path).unwrap();
+
+        std::fs::remove_file(&document.local_path).unwrap();
+
+        assert!(fixture.library.entries().unwrap().is_empty());
+        // The row stays so a sync can bring the file back.
+        assert_eq!(fixture.library.core.db.list_library(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn syncing_a_mounted_file_opens_it_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mount");
+        let library_dir = dir.path().join("library");
+        let covers_dir = dir.path().join("covers");
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::create_dir_all(&library_dir).unwrap();
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        let object = mount.join("book.pdf");
+        std::fs::write(&object, sample_pdf("mounted")).unwrap();
+        let library = Library::open_with_mounted_bucket(
+            Db::open_in_memory().unwrap(),
+            LibraryPaths::new(library_dir.clone(), covers_dir),
+            BucketConfig {
+                mount: true,
+                mount_path: mount.display().to_string(),
+                ..Default::default()
+            },
+        );
+
+        library.sync_now().unwrap();
+
+        let entries = library.entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].document.local_path, object.to_string_lossy());
+        // Nothing was copied into the library directory.
+        assert_eq!(std::fs::read_dir(&library_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_mounted_rename_retry_recognizes_its_earlier_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mount");
+        let library_dir = dir.path().join("library");
+        let covers_dir = dir.path().join("covers");
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::create_dir_all(&library_dir).unwrap();
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        std::fs::write(mount.join("a.pdf"), sample_pdf("a")).unwrap();
+        let library = Library::open_with_mounted_bucket(
+            Db::open_in_memory().unwrap(),
+            LibraryPaths::new(library_dir, covers_dir),
+            BucketConfig {
+                mount: true,
+                mount_path: mount.display().to_string(),
+                ..Default::default()
+            },
+        );
+        library.sync_now().unwrap();
+        let document = library.entries().unwrap()[0].document.clone();
+        assert_eq!(document.remote_key.as_deref(), Some("a.pdf"));
+
+        // Simulate a crash after the copy succeeded but before the source was
+        // deleted: both objects exist under the mount, with different mtimes.
+        library
+            .core
+            .db
+            .rename_document_and_queue(&document.id, "B", "B.pdf", Some("B.pdf"))
+            .unwrap();
+        std::fs::copy(mount.join("a.pdf"), mount.join("B.pdf")).unwrap();
+        // Make sure the copy's mtime-derived etag differs from the source's,
+        // the way a real copy at a later time does.
+        std::fs::File::options()
+            .write(true)
+            .open(mount.join("B.pdf"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+
+        library.sync_now().unwrap();
+
+        let after = document_by_id(&library, &document.id).unwrap();
+        assert_eq!(after.remote_key.as_deref(), Some("B.pdf"));
+        let mut names: Vec<String> = std::fs::read_dir(&mount)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["B.pdf".to_string()]);
+    }
+
+    #[test]
+    fn transfer_summary_reports_bytes_time_and_rate() {
+        let summary = SyncSummary {
+            bytes: 2_000_000,
+            elapsed: Duration::from_secs(2),
+            ..Default::default()
+        };
+        assert_eq!(summary.transfer_summary(), "2.0 MB in 2.0s (1.0 MB/s)");
+        assert!(SyncSummary::default().transfer_summary().is_empty());
     }
 }
