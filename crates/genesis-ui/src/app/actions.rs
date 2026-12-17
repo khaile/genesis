@@ -7,7 +7,8 @@ use super::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Bounds, ClickEvent, Context, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size,
+    Bounds, ClickEvent, Context, TitlebarOptions, Window, WindowBounds, WindowKind, WindowOptions,
+    px, size,
 };
 
 use crate::update::{AboutView, CheckNotice};
@@ -196,6 +197,13 @@ impl GenesisApp {
                 appears_transparent: false,
                 traffic_light_position: None,
             }),
+            // Tiling compositors ignore a plain window's requested size, so
+            // on Linux the About window is a dialog, which stays floating.
+            kind: if cfg!(target_os = "macos") {
+                WindowKind::Normal
+            } else {
+                WindowKind::Dialog
+            },
             focus: true,
             is_resizable: false,
             is_minimizable: false,
