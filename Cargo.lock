@@ -2281,7 +2281,7 @@ dependencies = [
 
 [[package]]
 name = "genesis"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "genesis-core",
  "genesis-ui",
@@ -2334,7 +2334,7 @@ version = "0.1.2"
 
 [[package]]
 name = "genesis-ui"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "genesis-core",
