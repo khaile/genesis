@@ -214,6 +214,7 @@ impl GenesisApp {
                                     .child(
                                         Switch::new("use-mount")
                                             .checked(use_mount)
+                                            .cursor_pointer()
                                             .on_change(cx.listener(
                                                 |this, checked, _window, cx| {
                                                     if let Some(settings) =
@@ -318,6 +319,7 @@ impl GenesisApp {
                                     .child(
                                         Switch::new("auto-sync")
                                             .checked(auto_sync)
+                                            .cursor_pointer()
                                             .on_change(cx.listener(
                                                 |this, checked, _window, cx| {
                                                     if let Some(settings) =
