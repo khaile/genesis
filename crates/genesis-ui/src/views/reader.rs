@@ -11,7 +11,7 @@ use gpui_kit::{
     canvas,
     component::{
         Disableable as _, Icon, Selectable as _, Sizable as _,
-        button::{Button, ButtonVariants as _},
+        button::ButtonVariants as _,
         input::Input,
         scroll::ScrollableElement as _,
         spinner::Spinner,
@@ -22,10 +22,14 @@ use gpui_kit::{
     prelude::*,
     px, size, white,
 };
+use rust_i18n::t;
 
 use crate::{
     app::{GenesisApp, SidebarTab},
-    components::eyebrow,
+    components::{
+        ButtonCursorExt, ClickableExt, button, eyebrow, icon_button, serif_heading,
+        sidebar_placeholder, v_divider,
+    },
     theme,
 };
 use genesis_core::db::Bookmark;
@@ -98,13 +102,7 @@ impl GenesisApp {
                 .gap_4()
                 .w_full()
                 .py(px(80.))
-                .child(
-                    div()
-                        .font_family(theme::SERIF)
-                        .text_size(theme::rem(24.))
-                        .text_color(theme::ink())
-                        .child("This page could not be rendered."),
-                )
+                .child(serif_heading(t!("reader.render_failed"), 24., 28.).text_color(theme::ink()))
                 .child(
                     div()
                         .max_w(px(560.))
@@ -115,10 +113,9 @@ impl GenesisApp {
                         .child(error),
                 )
                 .child(
-                    Button::new("reader-retry")
-                        .cursor_pointer()
+                    button("reader-retry")
                         .icon(IconName::RefreshCw)
-                        .label("Try again")
+                        .label(t!("common.try_again"))
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.retry_page_render(window, cx);
                         })),
@@ -184,10 +181,7 @@ impl GenesisApp {
                         // selection under the popup.
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
-                            Button::new("copy-selection-popup")
-                                .cursor_pointer()
-                                .icon(IconName::Copy)
-                                .tooltip("Copy")
+                            icon_button("copy-selection-popup", IconName::Copy, t!("reader.copy"))
                                 .small()
                                 .on_click(cx.listener(Self::on_copy_popup_click)),
                         ),
@@ -201,9 +195,9 @@ impl GenesisApp {
                 .into_any_element()
         } else {
             let label = if loading {
-                format!("Rendering page {}…", page + 1)
+                t!("reader.rendering_page", page = page + 1).into_owned()
             } else {
-                "No page loaded.".to_string()
+                t!("reader.no_page").into_owned()
             };
             div()
                 .flex()
@@ -286,15 +280,8 @@ impl GenesisApp {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(
-                                Button::new("reader-back")
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .icon(IconName::ArrowLeft)
-                                    .label("Library")
-                                    .on_click(cx.listener(Self::on_back_click)),
-                            )
-                            .child(div().h(px(22.)).w(px(1.)).bg(theme::border()))
+                            .child(self.back_button("reader-back", cx))
+                            .child(v_divider())
                             .child(
                                 div()
                                     .flex()
@@ -302,41 +289,32 @@ impl GenesisApp {
                                     .gap(px(2.))
                                     .min_w_0()
                                     .max_w(px(300.))
-                                    .child(
-                                        div()
-                                            .font_family(theme::SERIF)
-                                            .text_size(theme::rem(21.))
-                                            .line_height(theme::rem(23.))
-                                            .truncate()
-                                            .child(title),
-                                    )
+                                    .child(serif_heading(title, 21., 23.).truncate())
                                     .child(eyebrow(file_name).truncate()),
                             )
-                            .child(div().h(px(22.)).w(px(1.)).bg(theme::border()))
+                            .child(v_divider())
                             .child(
-                                Button::new("contents-toggle")
+                                button("contents-toggle")
                                     .ghost()
-                                    .cursor_pointer()
                                     .icon(IconName::PanelLeft)
-                                    .label("Contents")
+                                    .label(t!("reader.contents"))
                                     .selected(show_sidebar && sidebar_tab == SidebarTab::Contents)
-                                    .tooltip("Toggle contents (c)")
+                                    .tooltip(t!("reader.contents_tooltip"))
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.toggle_sidebar(SidebarTab::Contents, window, cx);
                                     })),
                             )
                             .child(
-                                Button::new("bookmark-toggle")
+                                button("bookmark-toggle")
                                     .ghost()
-                                    .cursor_pointer()
                                     .icon(IconName::Bookmark)
                                     .label(if is_bookmarked {
-                                        "Bookmarked"
+                                        t!("reader.bookmarked")
                                     } else {
-                                        "Bookmark"
+                                        t!("reader.bookmark")
                                     })
                                     .selected(is_bookmarked)
-                                    .tooltip("Bookmark this page (b)")
+                                    .tooltip(t!("reader.bookmark_tooltip"))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                                         this.toggle_bookmark(cx);
                                     })),
@@ -348,11 +326,8 @@ impl GenesisApp {
                             .items_center()
                             .gap_1()
                             .child(
-                                Button::new("zoom-out")
+                                icon_button("zoom-out", IconName::Minus, t!("reader.zoom_out"))
                                     .ghost()
-                                    .cursor_pointer()
-                                    .icon(IconName::Minus)
-                                    .tooltip("Zoom out")
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.change_zoom(0.85, window, cx);
                                     })),
@@ -366,36 +341,40 @@ impl GenesisApp {
                                     .child(format!("{}%", (zoom * 100.0).round() as i32)),
                             )
                             .child(
-                                Button::new("zoom-in")
+                                icon_button("zoom-in", IconName::Plus, t!("reader.zoom_in"))
                                     .ghost()
-                                    .cursor_pointer()
-                                    .icon(IconName::Plus)
-                                    .tooltip("Zoom in")
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.change_zoom(1.18, window, cx);
                                     })),
                             )
                             .child(
-                                Button::new("zoom-reset")
-                                    .ghost()
-                                    .icon(IconName::Maximize)
-                                    .cursor_pointer()
-                                    .tooltip("Fit page (f)")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                icon_button(
+                                    "zoom-reset",
+                                    IconName::Maximize,
+                                    t!("reader.fit_page"),
+                                )
+                                .ghost()
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, window, cx| {
                                         this.reset_zoom(window, cx);
-                                    })),
+                                    },
+                                )),
                             )
-                            .child(div().h(px(22.)).w(px(1.)).mx_1().bg(theme::border()))
+                            .child(v_divider().mx_1())
                             .child(
-                                Button::new("page-prev")
-                                    .ghost()
-                                    .icon(IconName::ChevronLeft)
-                                    .tooltip("Previous page")
-                                    .disabled(page == 0)
-                                    .when(page > 0, |this| this.cursor_pointer())
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                icon_button(
+                                    "page-prev",
+                                    IconName::ChevronLeft,
+                                    t!("reader.previous_page"),
+                                )
+                                .ghost()
+                                .disabled(page == 0)
+                                .cursor_if_enabled(page > 0)
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, window, cx| {
                                         this.change_page(-1, window, cx);
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
                                 div()
@@ -410,17 +389,19 @@ impl GenesisApp {
                                     }),
                             )
                             .child(
-                                Button::new("page-next")
-                                    .ghost()
-                                    .icon(IconName::ChevronRight)
-                                    .tooltip("Next page")
-                                    .disabled(page_count == 0 || page + 1 >= page_count)
-                                    .when(page_count > 0 && page + 1 < page_count, |this| {
-                                        this.cursor_pointer()
-                                    })
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                icon_button(
+                                    "page-next",
+                                    IconName::ChevronRight,
+                                    t!("reader.next_page"),
+                                )
+                                .ghost()
+                                .disabled(page_count == 0 || page + 1 >= page_count)
+                                .cursor_if_enabled(page_count > 0 && page + 1 < page_count)
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, window, cx| {
                                         this.change_page(1, window, cx);
-                                    })),
+                                    },
+                                )),
                             ),
                     ),
             )
@@ -438,9 +419,7 @@ impl GenesisApp {
                     .children(sidebar)
                     .child(page_scroll),
             )
-            .child(self.status_bar(
-                "← → pages · f fit · c contents · b bookmark · m marks · ⌘F find · ⌘C copy · esc library",
-            ))
+            .child(self.status_bar(t!("reader.status_hint")))
     }
 
     fn find_bar(&mut self, cx: &mut Context<Self>) -> Div {
@@ -456,14 +435,19 @@ impl GenesisApp {
             String::new()
         } else if total == 0 {
             if searching {
-                "Searching…".to_string()
+                t!("reader.find_searching").into_owned()
             } else {
-                "No matches".to_string()
+                t!("reader.find_no_matches").into_owned()
             }
         } else if searching {
-            format!("{current} of {total}+")
+            t!(
+                "reader.find_count_searching",
+                current = current,
+                total = total
+            )
+            .into_owned()
         } else {
-            format!("{current} of {total}")
+            t!("reader.find_count", current = current, total = total).into_owned()
         };
         let has_matches = total > 0;
         div()
@@ -483,33 +467,30 @@ impl GenesisApp {
                     .child(label),
             )
             .child(
-                Button::new("find-prev")
-                    .ghost()
-                    .icon(IconName::ChevronUp)
-                    .tooltip("Previous match (⇧Enter)")
-                    .disabled(!has_matches)
-                    .when(has_matches, |this| this.cursor_pointer())
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.step_match(-1, window, cx);
-                    })),
+                icon_button(
+                    "find-prev",
+                    IconName::ChevronUp,
+                    t!("reader.previous_match"),
+                )
+                .ghost()
+                .disabled(!has_matches)
+                .cursor_if_enabled(has_matches)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.step_match(-1, window, cx);
+                })),
             )
             .child(
-                Button::new("find-next")
+                icon_button("find-next", IconName::ChevronDown, t!("reader.next_match"))
                     .ghost()
-                    .icon(IconName::ChevronDown)
-                    .tooltip("Next match (Enter)")
                     .disabled(!has_matches)
-                    .when(has_matches, |this| this.cursor_pointer())
+                    .cursor_if_enabled(has_matches)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.step_match(1, window, cx);
                     })),
             )
             .child(
-                Button::new("find-close")
+                icon_button("find-close", IconName::Close, t!("reader.close_find"))
                     .ghost()
-                    .cursor_pointer()
-                    .icon(IconName::Close)
-                    .tooltip("Close find")
                     .on_click(cx.listener(|this, _, _, cx| this.close_find(cx))),
             )
     }
@@ -536,15 +517,20 @@ impl GenesisApp {
             .selected_index(if contents_active { 0 } else { 1 })
             .child(
                 Tab::new()
-                    .label("Contents")
-                    .cursor_pointer()
-                    .tooltip(|window, cx| Tooltip::new("Document outline").build(window, cx)),
+                    .label(t!("reader.contents"))
+                    .clickable()
+                    .tooltip(|window, cx| {
+                        Tooltip::new(t!("reader.contents_outline_tooltip").into_owned())
+                            .build(window, cx)
+                    }),
             )
             .child(
                 Tab::new()
-                    .label("Marks")
-                    .cursor_pointer()
-                    .tooltip(|window, cx| Tooltip::new("Bookmarked pages").build(window, cx)),
+                    .label(t!("reader.marks"))
+                    .clickable()
+                    .tooltip(|window, cx| {
+                        Tooltip::new(t!("reader.marks_tooltip").into_owned()).build(window, cx)
+                    }),
             )
             .on_click(cx.listener(|this, index: &usize, window, cx| {
                 let tab = if *index == 0 {
@@ -617,27 +603,7 @@ impl GenesisApp {
 
     fn contents_list(&self, toc: &[TocEntry], current_page: u32, cx: &mut Context<Self>) -> Div {
         if toc.is_empty() {
-            return div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_2()
-                .px(px(16.))
-                .py(px(28.))
-                .text_center()
-                .child(
-                    div()
-                        .text_size(theme::rem(12.))
-                        .text_color(theme::muted())
-                        .child("This PDF has no table of contents."),
-                )
-                .child(
-                    div()
-                        .text_size(theme::rem(11.))
-                        .line_height(theme::rem(17.))
-                        .text_color(theme::faint())
-                        .child("You can still bookmark pages with b."),
-                );
+            return sidebar_placeholder(t!("reader.no_toc"), t!("reader.no_toc_hint"));
         }
 
         let selected = self.reader.as_ref().and_then(|reader| reader.active_toc);
@@ -673,9 +639,7 @@ impl GenesisApp {
                         .pr(px(8.))
                         .py(px(5.))
                         .rounded(px(4.))
-                        .when(clickable || has_children, |element| {
-                            element.cursor_pointer()
-                        })
+                        .when(clickable || has_children, |element| element.clickable())
                         .hover(|style| style.bg(theme::surface()))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             if let Some(page) = page {
@@ -701,7 +665,7 @@ impl GenesisApp {
                                             .items_center()
                                             .justify_center()
                                             .rounded(px(3.))
-                                            .cursor_pointer()
+                                            .clickable()
                                             .hover(|style| style.bg(theme::canvas()))
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, _window, cx| {
@@ -767,27 +731,7 @@ impl GenesisApp {
 
     fn bookmarks_list(&self, bookmarks: &[Bookmark], cx: &mut Context<Self>) -> Div {
         if bookmarks.is_empty() {
-            return div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_2()
-                .px(px(16.))
-                .py(px(28.))
-                .text_center()
-                .child(
-                    div()
-                        .text_size(theme::rem(12.))
-                        .text_color(theme::muted())
-                        .child("No bookmarks yet."),
-                )
-                .child(
-                    div()
-                        .text_size(theme::rem(11.))
-                        .line_height(theme::rem(17.))
-                        .text_color(theme::faint())
-                        .child("Press b or use the Bookmark button to mark a page."),
-                );
+            return sidebar_placeholder(t!("reader.no_bookmarks"), t!("reader.no_bookmarks_hint"));
         }
 
         div()
@@ -804,7 +748,7 @@ impl GenesisApp {
                     .px(px(10.))
                     .py(px(8.))
                     .rounded(px(4.))
-                    .cursor_pointer()
+                    .clickable()
                     .hover(|style| style.bg(theme::surface()))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.jump_to_page(page, window, cx);
@@ -825,7 +769,7 @@ impl GenesisApp {
                                 div()
                                     .text_size(theme::rem(12.))
                                     .text_color(theme::ink())
-                                    .child(format!("Page {}", page + 1)),
+                                    .child(t!("reader.bookmark_page", page = page + 1)),
                             ),
                     )
                     .child(
@@ -835,7 +779,7 @@ impl GenesisApp {
                             .rounded(px(3.))
                             .text_size(theme::rem(14.))
                             .text_color(theme::faint())
-                            .cursor_pointer()
+                            .clickable()
                             .hover(|style| style.text_color(theme::danger()))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                                 cx.stop_propagation();

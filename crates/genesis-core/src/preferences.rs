@@ -16,14 +16,18 @@ pub struct Preferences {
 }
 
 impl Preferences {
+    /// Wrap a database handle as the preferences store.
+    #[must_use]
     pub fn new(db: Db) -> Self {
         Self { db }
     }
 
+    /// Read a stored preference, or `None` when unset.
     pub fn get(&self, key: &str) -> Result<Option<String>> {
         self.db.setting(key)
     }
 
+    /// Store a preference value, replacing any previous one.
     pub fn set(&self, key: &str, value: &str) -> Result<()> {
         self.db.set_setting(key, value)
     }

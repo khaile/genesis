@@ -1,6 +1,7 @@
 //! Schema migrations, one version at a time.
 
-use super::*;
+use anyhow::Result;
+use rusqlite::Connection;
 
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;

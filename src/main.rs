@@ -1,9 +1,6 @@
 use std::{borrow::Cow, path::PathBuf};
 
-use gpui_kit::{
-    App, Bounds, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds, WindowOptions,
-    prelude::*, px, size,
-};
+use gpui_kit::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use genesis_core::{
@@ -15,12 +12,10 @@ use genesis_core::{
     preferences::Preferences,
 };
 use genesis_ui::{
-    app::{
-        About, AppServices, BackToLibrary, BuildInfo, CheckForUpdates, GenesisApp, OpenFile,
-        OpenSettings, Quit, SyncNow, ToggleFullscreen, key_bindings,
-    },
+    app::{AppServices, BuildInfo, GenesisApp, key_bindings, menus},
     assets::AppAssets,
     fonts::FontConfig,
+    i18n::{LocaleConfig, apply},
     theme,
 };
 
@@ -111,6 +106,9 @@ fn init(cx: &mut App, prefs: &Preferences) {
         tracing::error!(%error, "failed to load application fonts");
     }
 
+    genesis_ui::i18n::init();
+    let locale = LocaleConfig::load(prefs).unwrap_or_default().locale;
+    apply(locale);
     gpui_kit::init(cx);
     theme::init(cx);
 
@@ -118,37 +116,13 @@ fn init(cx: &mut App, prefs: &Preferences) {
     theme::set_font(font.family, font.size, cx);
 
     cx.bind_keys(key_bindings());
-    cx.set_menus(menus());
+    cx.set_menus(menus(locale));
     cx.on_window_closed(|cx, _| {
         if cx.windows().is_empty() {
             cx.quit();
         }
     })
     .detach();
-}
-
-fn menus() -> [Menu; 3] {
-    [
-        Menu::new(brand::DISPLAY_NAME).items([
-            MenuItem::action(format!("About {}", brand::DISPLAY_NAME), About),
-            MenuItem::action("Check for Updates…", CheckForUpdates),
-            MenuItem::separator(),
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
-            MenuItem::separator(),
-            MenuItem::action("Settings…", OpenSettings),
-            MenuItem::separator(),
-            MenuItem::action(format!("Quit {}", brand::DISPLAY_NAME), Quit),
-        ]),
-        Menu::new("File").items([
-            MenuItem::action("Open PDF…", OpenFile),
-            MenuItem::action("Sync Bucket", SyncNow),
-        ]),
-        Menu::new("View").items([
-            MenuItem::action("Back to Library", BackToLibrary),
-            MenuItem::separator(),
-            MenuItem::action("Toggle Full Screen", ToggleFullscreen),
-        ]),
-    ]
 }
 
 fn open_main_window(

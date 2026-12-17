@@ -1,3 +1,5 @@
+//! Application data and cache directories.
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -23,6 +25,7 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
+    /// Locate the app directories for this platform, creating them.
     pub fn discover() -> Result<Self> {
         let data = dirs::data_dir().context("could not determine the data directory")?;
         let cache = dirs::cache_dir().context("could not determine the cache directory")?;

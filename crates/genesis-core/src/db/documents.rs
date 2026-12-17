@@ -1,6 +1,11 @@
 //! Document, reading-state, and settings queries.
 
-use super::*;
+use super::{Db, document_from_row, now_unix};
+use anyhow::Result;
+use genesis_types::{Document, LibraryEntry, ReadingState};
+use rusqlite::OptionalExtension as _;
+use rusqlite::params;
+use std::path::Path;
 
 impl Db {
     /// Library entries, newest activity first. `scope` limits the list to one
@@ -37,6 +42,7 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Fetch one document by id.
     pub fn get_document(&self, id: &str) -> Result<Option<Document>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -96,6 +102,7 @@ impl Db {
         Ok(())
     }
 
+    /// Record a document's page count.
     pub fn set_page_count(&self, id: &str, page_count: u32) -> Result<()> {
         self.lock().execute(
             "UPDATE documents SET page_count = ?2, updated_at = ?3 WHERE id = ?1",
@@ -104,6 +111,7 @@ impl Db {
         Ok(())
     }
 
+    /// Record a document's bucket key (and owning bucket), or clear them.
     pub fn set_remote_key(
         &self,
         id: &str,
@@ -148,6 +156,7 @@ impl Db {
         Ok(())
     }
 
+    /// Stamp a document as opened now.
     pub fn touch_opened(&self, id: &str) -> Result<()> {
         self.lock().execute(
             "UPDATE documents SET last_opened_at = ?2 WHERE id = ?1",
@@ -156,6 +165,7 @@ impl Db {
         Ok(())
     }
 
+    /// Saved reading progress, defaulting to the first page at fit zoom.
     pub fn reading_state(&self, id: &str) -> Result<ReadingState> {
         let conn = self.lock();
         let mut stmt = conn
@@ -172,6 +182,7 @@ impl Db {
             .unwrap_or_default())
     }
 
+    /// Save a document's reading progress.
     pub fn save_reading_state(&self, id: &str, page: u32, zoom: f32) -> Result<()> {
         let now = now_unix();
         self.lock().execute(
@@ -186,12 +197,14 @@ impl Db {
         Ok(())
     }
 
+    /// Read one settings value by key.
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
         let conn = self.lock();
         let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
         Ok(stmt.query_row([key], |row| row.get(0)).optional()?)
     }
 
+    /// Write one settings value by key.
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         self.lock().execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)

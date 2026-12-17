@@ -15,6 +15,7 @@ hayro = "0.10.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 memmap2 = "0.9.12"
 rfd = "0.18.0"
+rust-i18n = "4.2.4"
 rusqlite = { version = "0.44.0", default-features = false, features = [
     "bundled",
 ] }
@@ -46,6 +47,18 @@ vello_cpu = { version = "0.4.0", default-features = false, features = [
     "multithreading",
 ] }
 
+# Lints mapped from the Google Rust style guide (unwrap/expect are allowed in
+# tests via clippy.toml).
+[workspace.lints.clippy]
+ptr_arg = "warn"
+borrowed_box = "warn"
+wrong_self_convention = "warn"
+len_without_is_empty = "warn"
+new_without_default = "warn"
+should_implement_trait = "warn"
+must_use_candidate = "warn"
+unwrap_used = "warn"
+
 [package]
 name = "genesis"
 version.workspace = true
@@ -59,3 +72,6 @@ gpui-kit.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

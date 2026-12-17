@@ -16,6 +16,7 @@ use tokio::{
 use crate::{
     db::{Db, Document},
     import::{import_pdf_bytes, import_pdf_reference},
+    message::Message,
 };
 
 use super::{Core, EventSink, LibraryEvent, SyncSummary, object_store::Bucket};
@@ -60,7 +61,7 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
 
     emit(
         events,
-        LibraryEvent::Status("Retrying pending renames…".into()),
+        LibraryEvent::Status(Message::local("sync.retry_renames", [])),
     );
     for (document_id, old_key, desired_key) in core.db.pending_renames(&scope)? {
         if let Err(error) = rename_object(
@@ -75,14 +76,17 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
         {
             emit(
                 events,
-                LibraryEvent::Problem(format!("Could not rename {old_key} yet: {error:#}")),
+                LibraryEvent::Problem(Message::local(
+                    "sync.retry_renames_failed",
+                    [("key", old_key.clone()), ("error", format!("{error:#}"))],
+                )),
             );
         }
     }
 
     emit(
         events,
-        LibraryEvent::Status("Retrying pending deletions…".into()),
+        LibraryEvent::Status(Message::local("sync.retry_deletions", [])),
     );
     // A local removal is remembered in the database, so it survives a failed
     // bucket request. Retry it here and never re-download those objects while
@@ -94,8 +98,9 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
             Err(error) => {
                 emit(
                     events,
-                    LibraryEvent::Problem(format!(
-                        "Could not delete {key} from the bucket yet: {error:#}"
+                    LibraryEvent::Problem(Message::local(
+                        "sync.retry_deletions_failed",
+                        [("key", key.clone()), ("error", format!("{error:#}"))],
                     )),
                 );
                 undeleted.insert(key);
@@ -105,7 +110,7 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
 
     emit(
         events,
-        LibraryEvent::Status("Listing bucket objects…".into()),
+        LibraryEvent::Status(Message::local("sync.listing", [])),
     );
     let prefix = bucket.config().effective_prefix();
     let list_prefix = if prefix.is_empty() {
@@ -124,7 +129,10 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
     }
     emit(
         events,
-        LibraryEvent::Status(format!("Found {} PDF(s) in the bucket.", objects.len())),
+        LibraryEvent::Status(Message::local(
+            "sync.found",
+            [("count", objects.len().to_string())],
+        )),
     );
 
     let entries = core.db.list_library(Some(&scope))?;
@@ -185,7 +193,7 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
             LibraryEvent::Progress {
                 done,
                 total,
-                label: format!("Downloading {label}"),
+                label: Message::local("sync.downloading", [("name", label.clone())]),
             },
         );
         let permit = transfer_permit(&permits, object.size).await;
@@ -204,7 +212,10 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
                     bytes: document.size_bytes,
                     elapsed: started.elapsed(),
                 },
-                Err(error) => TransferOutcome::Failed(format!("{label}: {error:#}")),
+                Err(error) => TransferOutcome::Failed(Message::local(
+                    "sync.transfer_failed",
+                    [("name", label.clone()), ("error", format!("{error:#}"))],
+                )),
             }
         });
         collect_finished(&mut transfers, &mut summary, events, TransferKind::Download);
@@ -228,7 +239,7 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
             LibraryEvent::Progress {
                 done,
                 total,
-                label: format!("Uploading {}", document.file_name),
+                label: Message::local("sync.uploading", [("name", document.file_name.clone())]),
             },
         );
         let permit = transfer_permit(&permits, document.size_bytes).await;
@@ -244,7 +255,13 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
                     bytes,
                     elapsed: started.elapsed(),
                 },
-                Err(error) => TransferOutcome::Failed(format!("{}: {error:#}", document.file_name)),
+                Err(error) => TransferOutcome::Failed(Message::local(
+                    "sync.transfer_failed",
+                    [
+                        ("name", document.file_name.clone()),
+                        ("error", format!("{error:#}")),
+                    ],
+                )),
             }
         });
         collect_finished(&mut transfers, &mut summary, events, TransferKind::Upload);
@@ -266,14 +283,14 @@ async fn transfer_permit(permits: &Arc<Semaphore>, size: u64) -> tokio::sync::Ow
         .expect("the transfer semaphore is never closed")
 }
 
-/// A finished transfer: success, or the problem to show the user.
+/// A finished transfer: success, or the locale-keyed problem to show the user.
 enum TransferOutcome {
     Done {
         label: String,
         bytes: u64,
         elapsed: Duration,
     },
-    Failed(String),
+    Failed(Message),
 }
 
 /// Which counter a finished transfer belongs to.
@@ -334,7 +351,10 @@ fn collect_one(
             summary.failed += 1;
             emit(
                 events,
-                LibraryEvent::Problem(format!("transfer task failed: {error}")),
+                LibraryEvent::Problem(Message::local(
+                    "sync.task_failed",
+                    [("error", error.to_string())],
+                )),
             );
         }
     }
@@ -348,19 +368,21 @@ pub(super) async fn test_connection(core: &Core, events: &EventSink) -> Result<(
         .map_err(|message| anyhow!(message))?;
     emit(
         events,
-        LibraryEvent::Status(format!(
-            "Connecting to {}…",
-            bucket.config().location_label()
+        LibraryEvent::Status(Message::local(
+            "sync.connecting",
+            [("location", bucket.config().location_label())],
         )),
     );
     let prefix = bucket.config().effective_prefix();
     let objects = bucket.list(&prefix).await?;
     emit(
         events,
-        LibraryEvent::Status(format!(
-            "Connected to {}. Listing returned {} object(s).",
-            bucket.config().location_label(),
-            objects.len()
+        LibraryEvent::Status(Message::local(
+            "sync.connected",
+            [
+                ("location", bucket.config().location_label()),
+                ("count", objects.len().to_string()),
+            ],
         )),
     );
     Ok(())
@@ -376,14 +398,14 @@ pub(super) async fn delete_object(
 ) -> Result<()> {
     emit(
         events,
-        LibraryEvent::Status(format!("Deleting {key} from the bucket…")),
+        LibraryEvent::Status(Message::local("sync.deleting", [("key", key.to_string())])),
     );
     bucket.delete(key).await?;
     db.complete_object_deletion(&bucket.config().scope_id(), key)?;
     emit(events, LibraryEvent::Changed);
     emit(
         events,
-        LibraryEvent::Status(format!("Deleted {key} from the bucket.")),
+        LibraryEvent::Status(Message::local("sync.deleted", [("key", key.to_string())])),
     );
     Ok(())
 }
@@ -426,7 +448,10 @@ pub(super) async fn rename_object(
         if !already_copied {
             emit(
                 events,
-                LibraryEvent::Status(format!("Renaming {old_key} to {new_key}…")),
+                LibraryEvent::Status(Message::local(
+                    "sync.renaming",
+                    [("old", old_key.to_string()), ("new", new_key.clone())],
+                )),
             );
             bucket.copy(old_key, &new_key).await?;
         }
@@ -451,7 +476,10 @@ pub(super) async fn rename_object(
     )?;
     emit(
         events,
-        LibraryEvent::Status(format!("Renamed {old_key} to {new_key} in the bucket.")),
+        LibraryEvent::Status(Message::local(
+            "sync.renamed",
+            [("old", old_key.to_string()), ("new", new_key.to_string())],
+        )),
     );
     emit(events, LibraryEvent::Changed);
     Ok(())

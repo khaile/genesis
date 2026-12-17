@@ -30,6 +30,8 @@ pub struct TextFlow {
 }
 
 impl TextFlow {
+    /// Build the flow for one page's glyphs in reading order.
+    #[must_use]
     pub fn new(glyphs: &[TextGlyph]) -> Self {
         let mut flow = Self {
             chars: Vec::new(),
@@ -85,6 +87,7 @@ impl TextFlow {
     ///
     /// Whitespace in the query is collapsed, so "hello   world" matches across
     /// an implied space or line break.
+    #[must_use]
     pub fn find(&self, query: &str) -> Vec<(usize, usize)> {
         let query: Vec<char> = query
             .to_lowercase()
@@ -129,6 +132,7 @@ impl TextFlow {
     }
 
     /// The text between two glyph indices, with line and word breaks.
+    #[must_use]
     pub fn text(&self, start: usize, end: usize) -> String {
         let (start, end) = if start <= end {
             (start, end)

@@ -1,8 +1,14 @@
 //! Bookmark queries.
 
-use super::*;
+use super::now_unix;
+use anyhow::Result;
+
+use super::Db;
+use genesis_types::Bookmark;
+use rusqlite::params;
 
 impl Db {
+    /// All bookmarks of a document, ordered by page.
     pub fn bookmarks(&self, document_id: &str) -> Result<Vec<Bookmark>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -20,6 +26,7 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Whether `page` of a document is bookmarked.
     pub fn is_bookmarked(&self, document_id: &str, page: u32) -> Result<bool> {
         let conn = self.lock();
         let count: i64 = conn.query_row(
@@ -54,6 +61,7 @@ impl Db {
         }
     }
 
+    /// Remove any bookmark on a page.
     pub fn remove_bookmark(&self, document_id: &str, page: u32) -> Result<()> {
         self.lock().execute(
             "DELETE FROM bookmarks WHERE document_id = ?1 AND page = ?2",

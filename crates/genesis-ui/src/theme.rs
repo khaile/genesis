@@ -14,73 +14,92 @@ pub const BASE_REM: f32 = 16.0;
 
 /// A design size in pixels, expressed in rems so it follows the interface
 /// font size chosen in Settings.
+#[must_use]
 pub fn rem(design_px: f32) -> Rems {
     rems(design_px / BASE_REM)
 }
 
+/// Regular text weight.
 pub const WEIGHT_REGULAR: FontWeight = FontWeight::NORMAL;
+/// Medium text weight.
 pub const WEIGHT_MEDIUM: FontWeight = FontWeight::MEDIUM;
+/// Semibold text weight.
 pub const WEIGHT_SEMIBOLD: FontWeight = FontWeight::SEMIBOLD;
 
 /// Main window background.
+#[must_use]
 pub fn paper() -> Rgba {
     rgb(0xf5f2ea)
 }
 
 /// Slightly lighter surface for cards and inputs.
+#[must_use]
 pub fn surface() -> Rgba {
     rgb(0xfbf9f3)
 }
 
 /// Recessed reading canvas behind a page.
+#[must_use]
 pub fn canvas() -> Rgba {
     rgb(0xe7e1d5)
 }
 
 /// Primary text.
+#[must_use]
 pub fn ink() -> Rgba {
     rgb(0x201e19)
 }
 
 /// Secondary text.
+#[must_use]
 pub fn muted() -> Hsla {
     hsla(42.0 / 360.0, 0.08, 0.28, 0.62)
 }
 
 /// Tertiary text, hints and metadata.
+#[must_use]
 pub fn faint() -> Hsla {
     hsla(42.0 / 360.0, 0.08, 0.28, 0.38)
 }
 
 /// The single accent used for primary actions and focus.
+#[must_use]
 pub fn accent() -> Rgba {
     rgb(0xb44a2b)
 }
 
 /// Accent at low alpha, for selections and tints.
+#[must_use]
 pub fn accent_soft(alpha: f32) -> Hsla {
     hsla(14.0 / 360.0, 0.62, 0.44, alpha)
 }
 
 /// Hairline borders.
+#[must_use]
 pub fn border() -> Hsla {
     hsla(42.0 / 360.0, 0.1, 0.2, 0.14)
 }
 
 /// Stronger border for focused inputs.
+#[must_use]
 pub fn border_strong() -> Hsla {
     hsla(14.0 / 360.0, 0.62, 0.44, 0.65)
 }
 
+/// Confirmation green.
+#[must_use]
 pub fn success() -> Rgba {
     rgb(0x3f6b52)
 }
 
+/// Destructive-action red.
+#[must_use]
 pub fn danger() -> Rgba {
     rgb(0xa3342a)
 }
 
 /// Subtle elevation for white cards.
+#[must_use]
 pub fn card_shadow() -> Hsla {
     hsla(42.0 / 360.0, 0.12, 0.12, 0.12)
 }

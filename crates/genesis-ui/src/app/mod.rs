@@ -13,32 +13,38 @@ use std::{
 };
 
 use gpui_kit::{
-    App, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable as _,
-    KeyBinding, RenderImage, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Subscription,
-    Window, actions,
+    AnyWindowHandle, App, Context, Entity, FocusHandle, KeyBinding, Menu, MenuItem, RenderImage,
+    ScrollHandle, SharedString, Subscription, SystemMenuType, Window, actions,
     component::{
-        IndexPath, WindowExt as _,
+        GlobalState,
         input::{InputEvent, InputState},
+        menu::AppMenuBar,
         searchable_list::SearchableVec,
-        select::{SelectEvent, SelectState},
+        select::SelectState,
     },
     div,
     prelude::*,
     px,
 };
+use rust_i18n::t;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::{fonts::FontConfig, library_view::LibraryView, theme, update::UpdateController};
+use crate::{
+    fonts::FontConfig,
+    i18n::{Locale, LocaleConfig},
+    library_view::LibraryView,
+    theme,
+    update::{CheckNotice, UpdateController, UpdateEvent, load_auto_check},
+};
 use genesis_core::{
     config::BucketConfig,
     db::{Bookmark, Document},
-    library::{Library, LibraryEvent, LibraryEvents},
+    library::{Library, LibraryEvents},
     preferences::Preferences,
 };
 use genesis_pdf::{
-    page_layout::{DEFAULT_ASPECT, PageLayout},
-    pdf::{MAX_RENDER_WIDTH, PdfEvents, PdfRenderer, RenderOutcome, SearchMatch},
-    text_flow::TextFlow,
+    page_layout::PageLayout,
+    pdf::{PdfEvents, PdfRenderer, SearchMatch},
     text_layer::TextGlyph,
     thumbnails::ThumbnailEvents,
     toc::TocEntry,
@@ -66,28 +72,51 @@ pub(crate) const READER_PADDING: f32 = 64.0;
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 4.0;
 
+/// How often an enabled auto check looks for a newer release.
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
 actions!(
     genesis,
     [
+        /// Go to the next reader page.
         NextPage,
+        /// Go to the previous reader page.
         PrevPage,
+        /// Go to the first reader page.
         FirstPage,
+        /// Go to the last reader page.
         LastPage,
+        /// Zoom the reader page in.
         ZoomIn,
+        /// Zoom the reader page out.
         ZoomOut,
+        /// Reset reader zoom to fit the width.
         ZoomReset,
+        /// Return to the library view.
         BackToLibrary,
+        /// Open Settings.
         OpenSettings,
+        /// Show the About dialog.
         About,
+        /// Check for updates and show the About dialog.
         CheckForUpdates,
+        /// Open the PDF file picker.
         OpenFile,
+        /// Sync the configured bucket now.
         SyncNow,
+        /// Toggle a bookmark on the current page.
         ToggleBookmark,
+        /// Toggle the bookmarks sidebar panel.
         ToggleBookmarksPanel,
+        /// Toggle the contents sidebar panel.
         ToggleContentsPanel,
+        /// Copy the current text selection.
         CopySelection,
+        /// Open the find bar.
         Find,
+        /// Toggle full-screen mode.
         ToggleFullscreen,
+        /// Quit the application.
         Quit
     ]
 );
@@ -98,6 +127,7 @@ actions!(
 pub(crate) const READER_CONTEXT: &str = "Reader && !Input";
 
 /// Key bindings for the whole app. The text inputs register their own.
+#[must_use]
 pub fn key_bindings() -> Vec<KeyBinding> {
     let mut bindings = Vec::new();
     bindings.extend([
@@ -153,6 +183,15 @@ pub(crate) enum StatusKind {
 #[derive(Clone, Debug)]
 pub(crate) struct Status {
     pub text: SharedString,
+    pub kind: StatusKind,
+}
+
+/// A transient message shown in the top-right corner of the window.
+#[derive(Clone, Debug)]
+pub(crate) struct Toast {
+    /// Text to show.
+    pub message: SharedString,
+    /// Tone of the message.
     pub kind: StatusKind,
 }
 
@@ -248,8 +287,11 @@ pub(crate) struct SettingsState {
     pub font_family: Entity<SelectState<SearchableVec<SharedString>>>,
     /// Keeps the font-family select wired to the app while Settings is open.
     pub _font_family_subscription: Subscription,
+    /// Check for updates automatically (edited here, applied on save).
+    pub auto_check_updates: bool,
 }
 
+/// Root view and all shared application state.
 pub struct GenesisApp {
     pub(crate) library: Library,
     prefs: Preferences,
@@ -263,33 +305,49 @@ pub struct GenesisApp {
     pub(crate) reader: Option<ReaderState>,
     pub(crate) settings: Option<SettingsState>,
     pub(crate) status: Option<Status>,
+    /// The toast currently shown, if any.
+    pub(crate) toast: Option<Toast>,
     pub(crate) bucket_config: BucketConfig,
     /// The interface font currently applied (possibly a Settings preview).
     pub(crate) font: FontConfig,
     /// Every installed family, plus the configured one, for the font picker.
     pub(crate) font_families: Vec<SharedString>,
+    /// Whether to check for updates at launch (see [`load_auto_check`]).
+    pub(crate) auto_check_updates: bool,
+    /// The open About window, focused instead of opening another.
+    pub(crate) about_window: Option<AnyWindowHandle>,
+    /// The in-window menu bar, where the platform has no global one (Linux).
+    pub(crate) menu_bar: Option<Entity<AppMenuBar>>,
     pub(crate) sync_running: bool,
     focus_handle: FocusHandle,
     generation: u64,
     status_sequence: u64,
+    toast_sequence: u64,
 }
 
 /// Version and revision of the running build, supplied by the binary.
 #[derive(Clone, Debug)]
 pub struct BuildInfo {
+    /// Release version string.
     pub version: &'static str,
+    /// Short commit hash the binary was built from.
     pub commit: &'static str,
 }
 
 /// Everything the composition root hands to a new app window.
 pub struct AppServices {
+    /// Document library handle.
     pub library: Library,
+    /// Durable preferences handle.
     pub prefs: Preferences,
+    /// Stream of library worker events.
     pub library_events: LibraryEvents,
+    /// Build identity for the About dialog.
     pub build: BuildInfo,
 }
 
 impl GenesisApp {
+    /// Build the app from its services, opening `initial_pdf` when given.
     pub fn new(
         services: AppServices,
         initial_pdf: Option<PathBuf>,
@@ -303,8 +361,11 @@ impl GenesisApp {
             library_events,
             build,
         } = services;
+        let locale = LocaleConfig::load(&prefs).unwrap_or_default().locale;
+        crate::i18n::apply(locale);
         let (library_view, thumbnail_events) = LibraryView::start(library.clone());
-        let library_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search titles…"));
+        let library_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("library.search_placeholder")));
         cx.subscribe(&library_search, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.library_view.set_query(input.read(cx).value().as_ref());
@@ -316,6 +377,23 @@ impl GenesisApp {
         let font = FontConfig::load(&prefs).unwrap_or_default();
         let font_families = available_font_families(cx, &font.family);
         let update = cx.new(|_| UpdateController::new(build));
+        // Outside macOS the platform keeps the menus to itself, so the
+        // window draws them: hand them to the menu bar component.
+        let menu_bar = (!cfg!(target_os = "macos")).then(|| {
+            if let Some(menus) = cx.get_menus() {
+                GlobalState::global_mut(cx).set_app_menus(menus);
+            }
+            AppMenuBar::new(cx)
+        });
+        let auto_check_updates = load_auto_check(&prefs);
+        // The header's update icon follows the controller's status.
+        cx.observe(&update, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&update, |this, _, event: &UpdateEvent, cx| match event {
+            UpdateEvent::Toast { message, kind } => {
+                this.show_toast(message.clone(), *kind, cx);
+            }
+        })
+        .detach();
         let (renderer, render_events) = PdfRenderer::start();
 
         Self::spawn_render_pump(render_events, window, cx);
@@ -339,13 +417,18 @@ impl GenesisApp {
             reader: None,
             settings: None,
             status: None,
+            toast: None,
             bucket_config,
             font,
             font_families,
+            auto_check_updates,
+            about_window: None,
+            menu_bar,
             sync_running: false,
             focus_handle: cx.focus_handle(),
             generation: 0,
             status_sequence: 0,
+            toast_sequence: 0,
         };
         if let Some(path) = initial_pdf {
             app.import_paths(vec![path], window, cx);
@@ -354,7 +437,29 @@ impl GenesisApp {
             app.start_sync(window, cx);
         }
         app.spawn_auto_sync(window, cx);
+        app.spawn_auto_update_check(window, cx);
         app
+    }
+
+    /// Check for updates at launch and then once per hour, for as long as
+    /// auto check is on. The loop keeps running while the setting is off (it
+    /// just skips the check), so toggling it in Settings needs no restart.
+    fn spawn_auto_update_check(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let updated = this.update_in(cx, |app, _window, cx| {
+                    if app.auto_check_updates {
+                        app.update
+                            .update(cx, |update, cx| update.check(CheckNotice::Silent, cx));
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(UPDATE_CHECK_INTERVAL).await;
+            }
+        })
+        .detach();
     }
 
     /// Re-run the bucket sync every few minutes while auto sync is on.
@@ -479,6 +584,36 @@ impl GenesisApp {
         .detach();
         cx.notify();
     }
+
+    /// Show a toast in the top-right corner, replacing the previous one. It
+    /// hides itself after a few seconds, or when its close button is clicked.
+    pub(crate) fn show_toast(
+        &mut self,
+        message: impl Into<SharedString>,
+        kind: StatusKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            kind,
+        });
+        self.toast_sequence += 1;
+        let sequence = self.toast_sequence;
+        let timeout = if kind == StatusKind::Error { 12 } else { 6 };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(timeout))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.toast_sequence == sequence {
+                    app.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
 }
 
 impl Render for GenesisApp {
@@ -499,7 +634,10 @@ impl Render for GenesisApp {
             View::Settings => "Settings",
         };
 
+        let toast = self.toast_layer();
+
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -530,8 +668,53 @@ impl Render for GenesisApp {
             .on_action(cx.listener(Self::handle_back))
             .on_action(cx.listener(Self::handle_toggle_fullscreen))
             .on_action(cx.listener(Self::handle_quit))
+            .children(self.menu_bar.as_ref().map(|menu_bar| {
+                div()
+                    .h(px(32.))
+                    .w_full()
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .bg(theme::paper())
+                    .child(menu_bar.clone())
+            }))
             .child(content)
+            .children(toast)
     }
+}
+
+/// The native menu bar, in `locale`. Menus are built once at startup and
+/// rebuilt if the language ever changes at runtime.
+#[must_use]
+pub fn menus(locale: Locale) -> [Menu; 3] {
+    use genesis_core::brand;
+    let code = locale.code();
+    let about = t!("menu.about", locale = code, brand = brand::DISPLAY_NAME);
+    let quit = t!("menu.quit", locale = code, brand = brand::DISPLAY_NAME);
+    [
+        Menu::new(brand::DISPLAY_NAME).items([
+            MenuItem::action(about, About),
+            MenuItem::action(t!("menu.check_updates", locale = code), CheckForUpdates),
+            MenuItem::separator(),
+            MenuItem::os_submenu(t!("menu.services", locale = code), SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action(t!("menu.settings", locale = code), OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action(quit, Quit),
+        ]),
+        Menu::new(t!("menu.file", locale = code)).items([
+            MenuItem::action(t!("menu.open_pdf", locale = code), OpenFile),
+            MenuItem::action(t!("menu.sync_bucket", locale = code), SyncNow),
+        ]),
+        Menu::new(t!("menu.view", locale = code)).items([
+            MenuItem::action(t!("menu.back_to_library", locale = code), BackToLibrary),
+            MenuItem::separator(),
+            MenuItem::action(
+                t!("menu.toggle_fullscreen", locale = code),
+                ToggleFullscreen,
+            ),
+        ]),
+    ]
 }
 
 /// Installed font families, sorted, with the configured family kept even if

@@ -1,3 +1,5 @@
+//! SQLite storage for the library, preferences, and sync journal.
+
 use std::{
     path::Path,
     sync::{Arc, Mutex, MutexGuard},
@@ -5,17 +7,22 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::Connection;
 
 pub use genesis_types::{Bookmark, Document, LibraryEntry, ReadingState};
 
 /// Bookkeeping for one object in the Hugging Face bucket.
 #[derive(Clone, Debug)]
 pub struct SyncRecord {
+    /// Bucket object key.
     pub object_key: String,
+    /// Object etag at sync time, for change detection.
     pub etag: String,
+    /// Object size in bytes.
     pub size_bytes: u64,
+    /// Local file the object was synced to, when downloaded.
     pub local_path: Option<String>,
+    /// When the sync was recorded, as a Unix timestamp.
     pub synced_at: i64,
 }
 
@@ -36,6 +43,8 @@ pub struct Db {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// Current time as a Unix timestamp (seconds).
+#[must_use]
 pub fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -61,6 +70,8 @@ fn document_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
 }
 
 impl Db {
+    /// Open the database at `path`, creating parent directories and applying
+    /// migrations as needed.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -92,9 +103,12 @@ impl Db {
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
+        // A poisoned lock means a previous holder panicked mid-operation; the
+        // connection state can't be trusted, so fail loudly instead of
+        // reaching into the guard.
         self.conn
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .expect("database lock poisoned by a panicked operation")
     }
 }
 

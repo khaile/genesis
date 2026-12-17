@@ -6,7 +6,7 @@ use gpui_kit::{
     component::{
         Disableable as _,
         alert::Alert,
-        button::{Button, ButtonVariants as _},
+        button::ButtonVariants as _,
         form::{Field, Form},
         input::Input,
         scroll::ScrollableElement as _,
@@ -17,11 +17,13 @@ use gpui_kit::{
     prelude::*,
     px,
 };
+use rust_i18n::t;
 
 use genesis_core::brand;
 
 use crate::{
     app::GenesisApp,
+    components::{ButtonCursorExt, ClickableExt, button, h_divider, icon_button, v_divider},
     fonts::{MAX_SIZE, MIN_SIZE, SIZE_STEP},
     theme,
 };
@@ -38,6 +40,7 @@ impl GenesisApp {
             secret_key,
             auto_sync,
             font_family,
+            auto_check_updates,
         ) = match self.settings.as_ref() {
             Some(settings) => (
                 settings.namespace.clone(),
@@ -49,6 +52,7 @@ impl GenesisApp {
                 settings.secret_key.clone(),
                 settings.auto_sync,
                 settings.font_family.clone(),
+                settings.auto_check_updates,
             ),
             None => return div(),
         };
@@ -70,19 +74,13 @@ impl GenesisApp {
                     .px(px(20.))
                     .border_b_1()
                     .border_color(theme::border())
-                    .child(
-                        Button::new("settings-back")
-                            .ghost()
-                            .icon(IconName::ArrowLeft)
-                            .label("Library")
-                            .on_click(cx.listener(Self::on_back_click)),
-                    )
-                    .child(div().h(px(22.)).w(px(1.)).bg(theme::border()))
+                    .child(self.back_button("settings-back", cx))
+                    .child(v_divider())
                     .child(
                         div()
                             .font_family(theme::SERIF)
                             .text_size(theme::rem(21.))
-                            .child("Settings"),
+                            .child(t!("settings.title")),
                     ),
             )
             .child(
@@ -101,46 +99,51 @@ impl GenesisApp {
                             .px(px(32.))
                             .py(px(36.))
                             .child(section_intro(
-                                "Make it yours",
-                                "Choose the interface font and text size. Headings keep the \
-                                 display serif.",
+                                t!("settings.appearance_title"),
+                                t!("settings.appearance_body"),
                             ))
                             .child(
                                 Form::new()
                                     .columns(2)
                                     .child(
                                         Field::new()
-                                            .label("Font family")
+                                            .label(t!("settings.font_family").into_owned())
                                             .description(
-                                                "Any family installed on this machine.",
+                                                t!("settings.font_family_desc").into_owned(),
                                             )
-                                            .child(Select::new(&font_family).w_full()),
+                                            .child(Select::new(&font_family).w_full().clickable()),
                                     )
                                     .child(
                                         Field::new()
-                                            .label("Font size")
-                                            .description(format!(
-                                                "{MIN_SIZE:.0}–{MAX_SIZE:.0} px. Scales text and \
-                                                 controls across the app."
-                                            ))
+                                            .label(t!("settings.font_size").into_owned())
+                                            .description(
+                                                t!(
+                                                    "settings.font_size_desc",
+                                                    min = MIN_SIZE as i32,
+                                                    max = MAX_SIZE as i32
+                                                )
+                                                .into_owned(),
+                                            )
                                             .child(
                                                 div()
                                                     .flex()
                                                     .items_center()
                                                     .gap_2()
                                                     .child(
-                                                        Button::new("font-size-decrease")
-                                                            .ghost()
-                                                            .icon(IconName::Minus)
-                                                            .tooltip("Smaller text")
-                                                            .disabled(font_size <= MIN_SIZE)
-                                                            .on_click(cx.listener(
-                                                                |this, _: &ClickEvent, _window, cx| {
-                                                                    this.change_font_size(
-                                                                        -SIZE_STEP, cx,
-                                                                    );
-                                                                },
-                                                            )),
+                                                        icon_button(
+                                                            "font-size-decrease",
+                                                            IconName::Minus,
+                                                            t!("settings.smaller_text"),
+                                                        )
+                                                        .ghost()
+                                                        .disabled(font_size <= MIN_SIZE)
+                                                        .on_click(cx.listener(
+                                                            |this, _: &ClickEvent, _window, cx| {
+                                                                this.change_font_size(
+                                                                    -SIZE_STEP, cx,
+                                                                );
+                                                            },
+                                                        )),
                                                     )
                                                     .child(
                                                         div()
@@ -151,30 +154,28 @@ impl GenesisApp {
                                                             .child(format!("{font_size:.0} px")),
                                                     )
                                                     .child(
-                                                        Button::new("font-size-increase")
-                                                            .ghost()
-                                                            .icon(IconName::Plus)
-                                                            .tooltip("Larger text")
-                                                            .disabled(font_size >= MAX_SIZE)
-                                                            .on_click(cx.listener(
-                                                                |this, _: &ClickEvent, _window, cx| {
-                                                                    this.change_font_size(
-                                                                        SIZE_STEP, cx,
-                                                                    );
-                                                                },
-                                                            )),
+                                                        icon_button(
+                                                            "font-size-increase",
+                                                            IconName::Plus,
+                                                            t!("settings.larger_text"),
+                                                        )
+                                                        .ghost()
+                                                        .disabled(font_size >= MAX_SIZE)
+                                                        .on_click(cx.listener(
+                                                            |this, _: &ClickEvent, _window, cx| {
+                                                                this.change_font_size(
+                                                                    SIZE_STEP, cx,
+                                                                );
+                                                            },
+                                                        )),
                                                     ),
                                             ),
                                     ),
                             )
-                            .child(div().h(px(1.)).w_full().bg(theme::border()))
+                            .child(h_divider())
                             .child(section_intro(
-                                "Bring your library along",
-                                format!(
-                                    "{} syncs PDFs with your Storage Bucket. Choose the S3 \
-                                     API, or a folder where the bucket is already mounted.",
-                                    brand::DISPLAY_NAME
-                                ),
+                                t!("settings.sync_title"),
+                                t!("settings.sync_body", brand = brand::DISPLAY_NAME),
                             ))
                             .child(
                                 div()
@@ -197,29 +198,23 @@ impl GenesisApp {
                                             .child(
                                                 div()
                                                     .text_size(theme::rem(13.))
-                                                    .child("Sync through a local mount"),
+                                                    .child(t!("settings.mount_title")),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(theme::rem(11.5))
                                                     .line_height(theme::rem(18.))
                                                     .text_color(theme::muted())
-                                                    .child(
-                                                        "Read and write the bucket through a \
-                                                         folder mounted on this machine \
-                                                         (hf-mount) instead of the S3 API.",
-                                                    ),
+                                                    .child(t!("settings.mount_body")),
                                             ),
                                     )
                                     .child(
                                         Switch::new("use-mount")
                                             .checked(use_mount)
-                                            .cursor_pointer()
+                                            .clickable()
                                             .on_change(cx.listener(
                                                 |this, checked, _window, cx| {
-                                                    if let Some(settings) =
-                                                        this.settings.as_mut()
-                                                    {
+                                                    if let Some(settings) = this.settings.as_mut() {
                                                         settings.use_mount = *checked;
                                                     }
                                                     cx.notify();
@@ -230,13 +225,8 @@ impl GenesisApp {
                             .child(if use_mount {
                                 Form::new().columns(2).child(
                                     Field::new()
-                                        .label("Mounted folder")
-                                        .description(
-                                            "Where the bucket is mounted. Sync reads \
-                                             and writes this folder directly, and documents \
-                                             open in place instead of being copied into the \
-                                             library.",
-                                        )
+                                        .label(t!("settings.mount_folder").into_owned())
+                                        .description(t!("settings.mount_folder_desc").into_owned())
                                         .col_span(2)
                                         .child(Input::new(&mount_path)),
                                 )
@@ -245,38 +235,36 @@ impl GenesisApp {
                                     .columns(2)
                                     .child(
                                         Field::new()
-                                            .label("Namespace")
-                                            .description("Your Hugging Face user or organization.")
+                                            .label(t!("settings.namespace").into_owned())
+                                            .description(t!("settings.namespace_desc").into_owned())
                                             .child(Input::new(&namespace)),
                                     )
                                     .child(
                                         Field::new()
-                                            .label("Bucket")
-                                            .description("The bucket name, without the namespace.")
+                                            .label(t!("settings.bucket").into_owned())
+                                            .description(t!("settings.bucket_desc").into_owned())
                                             .child(Input::new(&bucket)),
                                     )
                                     .child(
                                         Field::new()
-                                            .label("Folder prefix")
-                                            .description(
-                                                "PDFs are listed under this folder. Defaults to “pdfs”.",
-                                            )
+                                            .label(t!("settings.prefix").into_owned())
+                                            .description(t!("settings.prefix_desc").into_owned())
                                             .col_span(2)
                                             .child(Input::new(&prefix)),
                                     )
                                     .child(
                                         Field::new()
-                                            .label("S3 access key")
+                                            .label(t!("settings.access_key").into_owned())
                                             .description(
-                                                "Starts with HFAK. Generated from a Hugging Face token.",
+                                                t!("settings.access_key_desc").into_owned(),
                                             )
                                             .child(Input::new(&access_key)),
                                     )
                                     .child(
                                         Field::new()
-                                            .label("S3 secret key")
+                                            .label(t!("settings.secret_key").into_owned())
                                             .description(
-                                                "Shown only once when the credentials are generated.",
+                                                t!("settings.secret_key_desc").into_owned(),
                                             )
                                             .child(Input::new(&secret_key).mask_toggle()),
                                     )
@@ -302,29 +290,26 @@ impl GenesisApp {
                                             .child(
                                                 div()
                                                     .text_size(theme::rem(13.))
-                                                    .child("Sync automatically"),
+                                                    .child(t!("settings.auto_sync_title")),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(theme::rem(11.5))
                                                     .line_height(theme::rem(18.))
                                                     .text_color(theme::muted())
-                                                    .child(format!(
-                                                        "Pull and upload changes when {} \
-                                                         starts and every 5 minutes.",
-                                                        brand::DISPLAY_NAME
+                                                    .child(t!(
+                                                        "settings.auto_sync_body",
+                                                        brand = brand::DISPLAY_NAME
                                                     )),
                                             ),
                                     )
                                     .child(
                                         Switch::new("auto-sync")
                                             .checked(auto_sync)
-                                            .cursor_pointer()
+                                            .clickable()
                                             .on_change(cx.listener(
                                                 |this, checked, _window, cx| {
-                                                    if let Some(settings) =
-                                                        this.settings.as_mut()
-                                                    {
+                                                    if let Some(settings) = this.settings.as_mut() {
                                                         settings.auto_sync = *checked;
                                                     }
                                                     cx.notify();
@@ -334,13 +319,58 @@ impl GenesisApp {
                             )
                             .child(Alert::info(
                                 "bucket-help",
-                                "Generate credentials at huggingface.co → Settings → Access \
-                                 Tokens → “Generate S3 credentials”. The endpoint is \
-                                 https://<namespace>.s3.hf.co. Turn on “Sync through a local mount” to use a \
-                                 mounted folder instead. Environment variables HF_BUCKET, \
-                                 HF_S3_ACCESS_KEY, HF_S3_SECRET_KEY and HF_MOUNT override these \
-                                 fields.",
-                            )),
+                                t!("settings.bucket_help").into_owned(),
+                            ))
+                            .child(h_divider())
+                            .child(section_intro(
+                                t!("settings.updates_title"),
+                                t!("settings.updates_body"),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_6()
+                                    .p_4()
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(theme::border())
+                                    .bg(theme::surface())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(theme::rem(13.))
+                                                    .child(t!("settings.auto_check_updates")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(theme::rem(11.5))
+                                                    .line_height(theme::rem(18.))
+                                                    .text_color(theme::muted())
+                                                    .child(t!("settings.auto_check_updates_desc")),
+                                            ),
+                                    )
+                                    .child(
+                                        Switch::new("auto-check-updates")
+                                            .checked(auto_check_updates)
+                                            .clickable()
+                                            .on_change(cx.listener(
+                                                |this, checked, _window, cx| {
+                                                    if let Some(settings) = this.settings.as_mut() {
+                                                        settings.auto_check_updates = *checked;
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    ),
+                            ),
                     ),
             )
             .child(
@@ -357,7 +387,7 @@ impl GenesisApp {
                         div()
                             .text_size(theme::rem(11.5))
                             .text_color(theme::faint())
-                            .child("Settings are stored in the local database."),
+                            .child(t!("settings.stored_note")),
                     )
                     .child(
                         div()
@@ -365,60 +395,53 @@ impl GenesisApp {
                             .items_center()
                             .gap_3()
                             .child(
-                                Button::new("settings-test")
+                                button("settings-test")
                                     .icon(IconName::PlugZap)
-                                    .cursor_pointer()
-                                    .label("Test connection")
-                                    .on_click(cx.listener(
-                                        |this, _: &ClickEvent, _window, cx| {
-                                            this.test_connection(cx);
-                                        },
-                                    )),
+                                    .label(t!("settings.test_connection").into_owned())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                        this.test_connection(cx);
+                                    })),
                             )
                             .child(
-                                Button::new("settings-sync")
+                                button("settings-sync")
                                     .icon(IconName::RefreshCw)
-                                    .cursor_pointer()
-                                    .label(if syncing { "Syncing…" } else { "Sync now" })
+                                    .cursor_if_enabled(!syncing)
+                                    .label(if syncing {
+                                        t!("common.syncing")
+                                    } else {
+                                        t!("settings.sync_now")
+                                    })
                                     .loading(syncing)
                                     .disabled(syncing)
-                                    .on_click(cx.listener(
-                                        |this, _: &ClickEvent, window, cx| {
-                                            this.start_sync(window, cx);
-                                        },
-                                    )),
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.start_sync(window, cx);
+                                    })),
                             )
                             .child(
-                                Button::new("settings-save")
+                                button("settings-save")
                                     .primary()
                                     .icon(IconName::Check)
-                                    .cursor_pointer()
-                                    .label("Save")
-                                    .on_click(cx.listener(
-                                        |this, _: &ClickEvent, _window, cx| {
-                                            this.save_settings(cx);
-                                        },
-                                    )),
+                                    .label(t!("common.save").into_owned())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                        this.save_settings(cx);
+                                    })),
                             ),
                     ),
             )
-            .child(self.status_bar("esc back · ⌘S sync · ⌘O open a PDF"))
+            .child(self.status_bar(t!("settings.status_hint")))
     }
 }
 
 /// A serif section title with a short explanation underneath.
-fn section_intro(title: &'static str, description: impl Into<gpui_kit::SharedString>) -> Div {
+fn section_intro(
+    title: impl Into<gpui_kit::SharedString>,
+    description: impl Into<gpui_kit::SharedString>,
+) -> Div {
     div()
         .flex()
         .flex_col()
         .gap_2()
-        .child(
-            div()
-                .font_family(theme::SERIF)
-                .text_size(theme::rem(30.))
-                .line_height(theme::rem(32.))
-                .child(title),
-        )
+        .child(crate::components::serif_heading(title, 30., 32.))
         .child(
             div()
                 .text_size(theme::rem(12.5))

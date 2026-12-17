@@ -8,21 +8,37 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use genesis_core::brand;
+use genesis_core::{brand, preferences::Preferences};
 use gpui_kit::{
-    ClickEvent, Context, IntoElement, ParentElement, Render, SharedString, Styled, Window,
-    assets::IconName,
-    component::{
-        Disableable as _,
-        button::{Button, ButtonVariants as _},
-    },
-    div, img, px,
+    Context, EventEmitter, IntoElement, ParentElement, Render, SharedString, Styled, Window, div,
+    img, px,
 };
+use rust_i18n::t;
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::{app::BuildInfo, theme};
+use crate::app::{BuildInfo, StatusKind};
+use crate::theme;
+
+/// Preference key for "check for updates automatically".
+const KEY_AUTO_CHECK: &str = "update.auto_check";
+
+/// Whether updates are checked automatically (at launch and hourly).
+/// Defaults to on.
+pub(crate) fn load_auto_check(prefs: &Preferences) -> bool {
+    prefs
+        .get(KEY_AUTO_CHECK)
+        .ok()
+        .flatten()
+        .map(|value| value != "0")
+        .unwrap_or(true)
+}
+
+/// Persist the auto-check choice (`"1"` / `"0"`, like other boolean prefs).
+pub(crate) fn save_auto_check(prefs: &Preferences, enabled: bool) -> Result<()> {
+    prefs.set(KEY_AUTO_CHECK, if enabled { "1" } else { "0" })
+}
 
 fn release_api_url() -> String {
     format!(
@@ -79,21 +95,41 @@ impl Relaunch {
     }
 }
 
+/// Something the update flow asks the app to surface.
+#[derive(Clone, Debug)]
+pub(crate) enum UpdateEvent {
+    /// Show a transient toast with this text and tone.
+    Toast {
+        /// Text to display.
+        message: SharedString,
+        /// Tone of the toast (info, success, error).
+        kind: StatusKind,
+    },
+}
+
+impl EventEmitter<UpdateEvent> for UpdateController {}
+
+/// Whether a check's outcome should be shown as a toast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckNotice {
+    /// Report quietly; background checks must not toast every hour.
+    Silent,
+    /// Toast "up to date" and errors, for checks the user asked for.
+    Toast,
+}
+
 #[derive(Clone, Debug)]
 enum UpdateStatus {
     Idle,
     Checking,
     UpToDate,
     Available(UpdateInfo),
-    Updating(Version),
-    Ready {
-        version: Version,
-        relaunch: Relaunch,
-    },
-    Error(String),
+    Updating,
+    Ready { relaunch: Relaunch },
+    Error,
 }
 
-/// About dialog content and the in-app update flow.
+/// The in-app update flow: check, install, and restart.
 pub(crate) struct UpdateController {
     version: &'static str,
     commit: &'static str,
@@ -111,13 +147,34 @@ impl UpdateController {
         }
     }
 
-    /// Check GitHub for a release newer than this build. An installed update
-    /// stays in `Ready` until the app restarts, so re-checking must not offer
-    /// to install the same version again.
-    pub(crate) fn check(&mut self, cx: &mut Context<Self>) {
+    /// Whether a newer release was found and can be installed.
+    pub(crate) fn has_update(&self) -> bool {
+        matches!(self.status, UpdateStatus::Available(_))
+    }
+
+    /// Whether an installed update is waiting for a restart.
+    pub(crate) fn is_ready_to_restart(&self) -> bool {
+        matches!(self.status, UpdateStatus::Ready { .. })
+    }
+
+    /// Release version string, for the About window.
+    pub(crate) fn version(&self) -> &'static str {
+        self.version
+    }
+
+    /// Source commit hash, for the About window.
+    pub(crate) fn commit(&self) -> &'static str {
+        self.commit
+    }
+
+    /// Check GitHub for a release newer than this build. `notice` decides
+    /// whether the outcome is toasted (the user asked) or quiet (background).
+    /// An installed update stays in `Ready` until the app restarts, so
+    /// re-checking must not offer to install the same version again.
+    pub(crate) fn check(&mut self, notice: CheckNotice, cx: &mut Context<Self>) {
         if matches!(
             self.status,
-            UpdateStatus::Checking | UpdateStatus::Updating(_) | UpdateStatus::Ready { .. }
+            UpdateStatus::Checking | UpdateStatus::Updating | UpdateStatus::Ready { .. }
         ) {
             return;
         }
@@ -133,8 +190,30 @@ impl UpdateController {
             let _ = this.update(cx, |this, cx| {
                 this.status = match result {
                     Ok(Some(info)) => UpdateStatus::Available(info),
-                    Ok(None) => UpdateStatus::UpToDate,
-                    Err(error) => UpdateStatus::Error(format!("{error:#}")),
+                    Ok(None) => {
+                        if notice == CheckNotice::Toast {
+                            cx.emit(UpdateEvent::Toast {
+                                message: t!("update.up_to_date", brand = brand::DISPLAY_NAME)
+                                    .into_owned()
+                                    .into(),
+                                kind: StatusKind::Info,
+                            });
+                        }
+                        UpdateStatus::UpToDate
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        tracing::warn!(%message, "update check failed");
+                        if notice == CheckNotice::Toast {
+                            cx.emit(UpdateEvent::Toast {
+                                message: t!("update.check_failed", error = message)
+                                    .into_owned()
+                                    .into(),
+                                kind: StatusKind::Error,
+                            });
+                        }
+                        UpdateStatus::Error
+                    }
                 };
                 cx.notify();
             });
@@ -143,13 +222,13 @@ impl UpdateController {
     }
 
     /// Download, verify, and install the available update in place.
-    fn install(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn install(&mut self, cx: &mut Context<Self>) {
         let UpdateStatus::Available(info) = &self.status else {
             return;
         };
         let info = info.clone();
         let version = info.version.clone();
-        self.status = UpdateStatus::Updating(version.clone());
+        self.status = UpdateStatus::Updating;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -159,8 +238,26 @@ impl UpdateController {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.status = match result {
-                    Ok(relaunch) => UpdateStatus::Ready { version, relaunch },
-                    Err(error) => UpdateStatus::Error(format!("{error:#}")),
+                    Ok(relaunch) => {
+                        cx.emit(UpdateEvent::Toast {
+                            message: t!("update.installed", version = version.to_string())
+                                .into_owned()
+                                .into(),
+                            kind: StatusKind::Success,
+                        });
+                        UpdateStatus::Ready { relaunch }
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        tracing::warn!(%message, "update install failed");
+                        cx.emit(UpdateEvent::Toast {
+                            message: t!("update.install_failed", error = message)
+                                .into_owned()
+                                .into(),
+                            kind: StatusKind::Error,
+                        });
+                        UpdateStatus::Error
+                    }
                 };
                 cx.notify();
             });
@@ -169,190 +266,26 @@ impl UpdateController {
     }
 
     /// Start the freshly installed build and quit this process.
-    fn restart(&mut self, cx: &mut Context<Self>) {
-        let UpdateStatus::Ready { relaunch, .. } = &self.status else {
+    pub(crate) fn restart(&mut self, cx: &mut Context<Self>) {
+        let UpdateStatus::Ready { relaunch } = &self.status else {
             return;
         };
         let relaunch = relaunch.clone();
         match relaunch.launch() {
             Ok(()) => cx.quit(),
             Err(error) => {
-                self.status = UpdateStatus::Error(format!("{error:#}"));
+                let message = format!("{error:#}");
+                tracing::warn!(%message, "update restart failed");
+                cx.emit(UpdateEvent::Toast {
+                    message: t!("update.restart_failed", error = message)
+                        .into_owned()
+                        .into(),
+                    kind: StatusKind::Error,
+                });
+                self.status = UpdateStatus::Error;
                 cx.notify();
             }
         }
-    }
-
-    fn on_check_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.check(cx);
-    }
-
-    fn on_install_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.install(cx);
-    }
-
-    fn on_restart_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.restart(cx);
-    }
-}
-
-impl Render for UpdateController {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut column = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_4()
-            .w_full()
-            .py_3()
-            .child(img(crate::assets::APP_ICON).w(px(96.)).h(px(96.)))
-            .child(
-                div()
-                    .font_family(theme::SERIF)
-                    .text_size(theme::rem(30.))
-                    .line_height(theme::rem(32.))
-                    .child(brand::DISPLAY_NAME),
-            )
-            .child(
-                div()
-                    .text_size(theme::rem(12.5))
-                    .line_height(theme::rem(19.))
-                    .text_color(theme::muted())
-                    .child(format!("Version {} ({})", self.version, self.commit)),
-            )
-            .child(
-                div()
-                    .text_size(theme::rem(12.5))
-                    .line_height(theme::rem(19.))
-                    .text_color(theme::faint())
-                    .child("A quiet, local-first PDF reader."),
-            );
-
-        let status_text = |text: SharedString, color| {
-            div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .text_center()
-                .text_size(theme::rem(12.5))
-                .line_height(theme::rem(19.))
-                .text_color(color)
-                .child(text)
-        };
-
-        match &self.status {
-            UpdateStatus::Idle => {
-                column = column.child(
-                    Button::new("update-check")
-                        .icon(IconName::RefreshCw)
-                        .label("Check for Updates")
-                        .on_click(cx.listener(Self::on_check_click)),
-                );
-            }
-            UpdateStatus::Checking => {
-                column = column.child(
-                    Button::new("update-checking")
-                        .loading(true)
-                        .label("Checking for updates…")
-                        .disabled(true),
-                );
-            }
-            UpdateStatus::UpToDate => {
-                column = column.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_3()
-                        .child(status_text(
-                            format!("{} is up to date.", brand::DISPLAY_NAME).into(),
-                            theme::muted(),
-                        ))
-                        .child(
-                            Button::new("update-check-again")
-                                .icon(IconName::RefreshCw)
-                                .label("Check Again")
-                                .on_click(cx.listener(Self::on_check_click)),
-                        ),
-                );
-            }
-            UpdateStatus::Available(info) => {
-                column = column.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_3()
-                        .child(status_text(
-                            format!("Version {} is available.", info.version).into(),
-                            theme::ink().into(),
-                        ))
-                        .child(
-                            Button::new("update-install")
-                                .primary()
-                                .icon(IconName::CloudDownload)
-                                .label(format!("Update to {}", info.version))
-                                .on_click(cx.listener(Self::on_install_click)),
-                        ),
-                );
-            }
-            UpdateStatus::Updating(version) => {
-                column = column.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_3()
-                        .child(status_text(
-                            format!("Downloading and installing {version}…").into(),
-                            theme::muted(),
-                        ))
-                        .child(
-                            Button::new("update-installing")
-                                .loading(true)
-                                .label("Updating…")
-                                .disabled(true),
-                        ),
-                );
-            }
-            UpdateStatus::Ready { version, .. } => {
-                column = column.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_3()
-                        .child(status_text(
-                            format!("Version {version} is installed. Restart to use it.").into(),
-                            theme::ink().into(),
-                        ))
-                        .child(
-                            Button::new("update-restart")
-                                .primary()
-                                .icon(IconName::RefreshCw)
-                                .label("Restart Now")
-                                .on_click(cx.listener(Self::on_restart_click)),
-                        ),
-                );
-            }
-            UpdateStatus::Error(message) => {
-                column = column.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_3()
-                        .child(status_text(message.clone().into(), theme::danger().into()))
-                        .child(
-                            Button::new("update-retry")
-                                .icon(IconName::RefreshCw)
-                                .label("Try Again")
-                                .on_click(cx.listener(Self::on_check_click)),
-                        ),
-                );
-            }
-        }
-        column
     }
 }
 
@@ -828,6 +761,50 @@ fn install_payload(_extracted: &Path) -> Result<Relaunch> {
     bail!("in-place updates are supported on macOS and Linux")
 }
 
+/// Root view of the About window: the app icon, name, and version.
+pub(crate) struct AboutView {
+    version: &'static str,
+    commit: &'static str,
+}
+
+impl AboutView {
+    pub(crate) fn new(version: &'static str, commit: &'static str) -> Self {
+        Self { version, commit }
+    }
+}
+
+impl Render for AboutView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .bg(theme::paper())
+            .child(img(crate::assets::APP_ICON).w(px(96.)).h(px(96.)))
+            .child(
+                div()
+                    .font_family(theme::SERIF)
+                    .text_size(theme::rem(30.))
+                    .line_height(theme::rem(32.))
+                    .child(brand::DISPLAY_NAME),
+            )
+            .child(
+                div()
+                    .text_size(theme::rem(12.5))
+                    .line_height(theme::rem(19.))
+                    .text_color(theme::muted())
+                    .child(t!(
+                        "update.version_line",
+                        version = self.version,
+                        commit = self.commit
+                    )),
+            )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -966,5 +943,33 @@ mod tests {
         )));
         assert!(!is_cargo_build(Path::new("/home/me/.local/bin/genesis")));
         assert!(!is_cargo_build(Path::new("/opt/genesis/bin/genesis")));
+    }
+
+    #[test]
+    fn auto_check_is_on_by_default_and_round_trips() {
+        let prefs = Preferences::open_in_memory().unwrap();
+        assert!(load_auto_check(&prefs));
+        save_auto_check(&prefs, false).unwrap();
+        assert!(!load_auto_check(&prefs));
+        save_auto_check(&prefs, true).unwrap();
+        assert!(load_auto_check(&prefs));
+    }
+
+    #[test]
+    fn only_an_available_update_is_flagged() {
+        let mut controller = UpdateController::new(BuildInfo {
+            version: "0.1.0",
+            commit: "test",
+        });
+        assert!(!controller.has_update());
+        controller.status = UpdateStatus::Available(UpdateInfo {
+            version: Version::new(9, 9, 9),
+            asset_name: "app.zip".into(),
+            asset_url: "https://example.com/app.zip".into(),
+            checksums_url: "https://example.com/SHA256SUMS".into(),
+        });
+        assert!(controller.has_update());
+        controller.status = UpdateStatus::UpToDate;
+        assert!(!controller.has_update());
     }
 }

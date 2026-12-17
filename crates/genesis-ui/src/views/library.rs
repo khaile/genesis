@@ -7,7 +7,7 @@ use gpui_kit::{
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _, WindowExt as _,
-        button::{Button, ButtonVariant, ButtonVariants as _},
+        button::{ButtonVariant, ButtonVariants as _},
         dialog::DialogFooter,
         input::{Input, InputEvent, InputState},
         scroll::ScrollableElement as _,
@@ -16,12 +16,13 @@ use gpui_kit::{
     prelude::*,
     px, relative,
 };
+use rust_i18n::t;
 
 use genesis_core::brand;
 
 use crate::{
     app::{GenesisApp, View},
-    components::eyebrow,
+    components::{ButtonCursorExt, ClickableExt, button, eyebrow, icon_button, serif_heading},
     theme,
 };
 
@@ -60,10 +61,10 @@ impl GenesisApp {
             page = page.child(list).child(self.library_pagination(cx));
         }
 
-        page.child(self.status_bar("⌘O open · ⌘S sync · ⌘, settings · drop a PDF anywhere"))
+        page.child(self.status_bar(t!("library.status_hint")))
     }
 
-    /// Previous/next controls for the library, ten documents at a time.
+    /// Previous/next controls for the library, one page of documents at a time.
     fn library_pagination(&mut self, cx: &mut Context<Self>) -> Div {
         let pages = self.library_view.page_count();
         if pages <= 1 {
@@ -84,11 +85,11 @@ impl GenesisApp {
                 div()
                     .text_size(theme::rem(11.5))
                     .text_color(theme::faint())
-                    .child(format!(
-                        "Showing {}–{} of {}",
-                        start + 1,
-                        end,
-                        self.library_view.rows().len()
+                    .child(t!(
+                        "library.showing",
+                        start = start + 1,
+                        end = end,
+                        total = self.library_view.rows().len()
                     )),
             )
             .child(
@@ -97,12 +98,12 @@ impl GenesisApp {
                     .items_center()
                     .gap_3()
                     .child(
-                        Button::new("library-previous-page")
+                        button("library-previous-page")
                             .ghost()
-                            .cursor_pointer()
                             .icon(IconName::ChevronLeft)
-                            .label("Previous")
+                            .label(t!("common.previous"))
                             .disabled(page == 0)
+                            .cursor_if_enabled(page > 0)
                             .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                                 this.change_library_page(-1, cx);
                             })),
@@ -111,14 +112,14 @@ impl GenesisApp {
                         div()
                             .text_size(theme::rem(11.5))
                             .text_color(theme::muted())
-                            .child(format!("Page {} of {pages}", page + 1)),
+                            .child(t!("library.page_of", page = page + 1, pages = pages)),
                     )
                     .child(
-                        Button::new("library-next-page")
+                        button("library-next-page")
                             .ghost()
-                            .cursor_pointer()
-                            .label("Next")
+                            .label(t!("common.next"))
                             .disabled(page + 1 >= pages)
+                            .cursor_if_enabled(page + 1 < pages)
                             .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                                 this.change_library_page(1, cx);
                             }))
@@ -128,6 +129,8 @@ impl GenesisApp {
     }
 
     fn library_header(&mut self, syncing: bool, has_bucket: bool, cx: &mut Context<Self>) -> Div {
+        let has_update = self.update.read(cx).has_update();
+        let ready_to_restart = self.update.read(cx).is_ready_to_restart();
         div()
             .flex()
             .items_end()
@@ -140,14 +143,8 @@ impl GenesisApp {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(
-                        div()
-                            .font_family(theme::SERIF)
-                            .text_size(theme::rem(42.))
-                            .line_height(theme::rem(44.))
-                            .child(brand::DISPLAY_NAME),
-                    )
-                    .child(eyebrow("A quiet place to read PDFs")),
+                    .child(serif_heading(brand::DISPLAY_NAME, 42., 44.))
+                    .child(eyebrow(t!("library.tagline"))),
             )
             .child(
                 div()
@@ -161,44 +158,67 @@ impl GenesisApp {
                             .items_center()
                             .gap_2()
                             .child(
-                                Button::new("library-open")
+                                button("library-open")
                                     .ghost()
-                                    .cursor_pointer()
                                     .icon(IconName::FolderOpen)
-                                    .label("Open PDF")
+                                    .label(t!("library.open_pdf"))
                                     .on_click(cx.listener(Self::on_open_click)),
                             )
                             .child(
-                                Button::new("library-sync")
+                                button("library-sync")
                                     .ghost()
-                                    .when(!syncing, |this| this.cursor_pointer())
+                                    .cursor_if_enabled(!syncing)
                                     .icon(IconName::RefreshCw)
-                                    .label(if syncing { "Syncing…" } else { "Sync bucket" })
+                                    .label(if syncing {
+                                        t!("common.syncing")
+                                    } else {
+                                        t!("library.sync_bucket")
+                                    })
                                     .loading(syncing)
                                     .disabled(syncing)
                                     .on_click(cx.listener(Self::on_sync_click)),
                             )
                             .child(
-                                Button::new("library-settings")
+                                button("library-settings")
                                     .ghost()
-                                    .cursor_pointer()
                                     .icon(IconName::Settings)
-                                    .label("Settings")
+                                    .label(t!("library.settings"))
                                     .on_click(cx.listener(Self::on_settings_click)),
                             )
                             // The menu bar is macOS-only, so Linux keeps a button.
                             .when(!cfg!(target_os = "macos"), |this| {
                                 this.child(
-                                    Button::new("library-about")
-                                        .ghost()
-                                        .cursor_pointer()
-                                        .icon(IconName::Info)
-                                        .tooltip(format!("About {}", brand::DISPLAY_NAME))
-                                        .accessibility_label(format!(
-                                            "About {}",
-                                            brand::DISPLAY_NAME
-                                        ))
-                                        .on_click(cx.listener(Self::on_about_click)),
+                                    icon_button(
+                                        "library-about",
+                                        IconName::Info,
+                                        t!("library.about", brand = brand::DISPLAY_NAME),
+                                    )
+                                    .ghost()
+                                    .on_click(cx.listener(Self::on_about_click)),
+                                )
+                            })
+                            // Rightmost: a newer release is ready to download,
+                            // or already installed and waiting for a restart.
+                            .when(has_update, |this| {
+                                this.child(
+                                    icon_button(
+                                        "library-update",
+                                        IconName::Download,
+                                        t!("library.update_available"),
+                                    )
+                                    .ghost()
+                                    .on_click(cx.listener(Self::on_update_click)),
+                                )
+                            })
+                            .when(ready_to_restart, |this| {
+                                this.child(
+                                    icon_button(
+                                        "library-restart",
+                                        IconName::RefreshCw,
+                                        t!("update.restart_available"),
+                                    )
+                                    .ghost()
+                                    .on_click(cx.listener(Self::on_restart_click)),
                                 )
                             }),
                     )
@@ -209,7 +229,7 @@ impl GenesisApp {
                             .child(if has_bucket {
                                 self.bucket_config.location_label()
                             } else {
-                                "No bucket connected".to_string()
+                                t!("library.no_bucket").into_owned()
                             }),
                     ),
             )
@@ -241,13 +261,13 @@ impl GenesisApp {
         };
         let meta = match (page_count, opened) {
             (count, true) if count > 0 => {
-                format!("Page {} of {count}", reading.page + 1)
+                t!("library.meta_page", page = reading.page + 1, count = count).into_owned()
             }
-            (count, _) if count > 0 => format!("{count} pages"),
-            _ => "Not opened yet".to_string(),
+            (count, _) if count > 0 => t!("library.meta_pages", count = count).into_owned(),
+            _ => t!("library.meta_not_opened").into_owned(),
         };
         let meta = if document.remote_key.is_some() {
-            format!("{meta} · synced")
+            t!("library.meta_synced", meta = meta).into_owned()
         } else {
             meta
         };
@@ -260,7 +280,7 @@ impl GenesisApp {
             .px(px(4.))
             .border_b_1()
             .border_color(theme::border())
-            .cursor_pointer()
+            .clickable()
             .hover(|style| style.bg(theme::surface()))
             .on_click(cx.listener(
                 move |this: &mut GenesisApp,
@@ -335,44 +355,50 @@ impl GenesisApp {
                     )
                     .when(belongs_here, |this| {
                         this.child(
-                            Button::new(format!("rename-{rename_id}"))
-                                .ghost()
-                                .small()
-                                .cursor_pointer()
-                                .icon(IconName::Pencil)
-                                .tooltip("Rename File")
-                                .accessibility_label("Rename File")
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            icon_button(
+                                format!("rename-{rename_id}"),
+                                IconName::Pencil,
+                                t!("library.rename_file"),
+                            )
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
                                     cx.stop_propagation();
                                     this.confirm_rename_document(rename_id.clone(), window, cx);
-                                })),
+                                },
+                            )),
                         )
                         .child(
-                            Button::new(format!("remove-{document_id}"))
-                                .ghost()
-                                .small()
-                                .cursor_pointer()
-                                .icon(IconName::Trash)
-                                .tooltip("Remove from library")
-                                .accessibility_label("Remove from library")
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            icon_button(
+                                format!("remove-{document_id}"),
+                                IconName::Trash,
+                                t!("library.remove_from_library"),
+                            )
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
                                     cx.stop_propagation();
                                     this.confirm_remove_document(document_id.clone(), window, cx);
-                                })),
+                                },
+                            )),
                         )
                     })
                     .child(
-                        Button::new(format!("reveal-{reveal_id}"))
-                            .ghost()
-                            .small()
-                            .cursor_pointer()
-                            .icon(IconName::LocateFixed)
-                            .tooltip("Show file on this device")
-                            .accessibility_label("Show file on this device")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        icon_button(
+                            format!("reveal-{reveal_id}"),
+                            IconName::LocateFixed,
+                            t!("library.show_on_device"),
+                        )
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _window, cx| {
                                 cx.stop_propagation();
                                 this.show_document_on_disk(&reveal_id, cx);
-                            })),
+                            },
+                        )),
                     )
                     .child(
                         Icon::new(IconName::ChevronRight)
@@ -407,21 +433,21 @@ impl GenesisApp {
                 .gap_3()
                 .px(px(48.))
                 .child(
-                    div()
-                        .font_family(theme::SERIF)
-                        .text_size(theme::rem(30.))
-                        .line_height(theme::rem(34.))
-                        .text_color(theme::ink())
-                        .child(format!(
-                            "No titles match “{}”.",
-                            self.library_view.query().trim()
-                        )),
+                    serif_heading(
+                        t!(
+                            "library.no_match_title",
+                            query = self.library_view.query().trim()
+                        ),
+                        30.,
+                        34.,
+                    )
+                    .text_color(theme::ink()),
                 )
                 .child(
                     div()
                         .text_size(theme::rem(13.5))
                         .text_color(theme::muted())
-                        .child("Try a shorter search or clear the field."),
+                        .child(t!("library.no_match_hint")),
                 );
         }
         div()
@@ -432,14 +458,7 @@ impl GenesisApp {
             .justify_center()
             .gap_5()
             .px(px(48.))
-            .child(
-                div()
-                    .font_family(theme::SERIF)
-                    .text_size(theme::rem(34.))
-                    .line_height(theme::rem(38.))
-                    .text_color(theme::ink())
-                    .child("Your reading room is empty."),
-            )
+            .child(serif_heading(t!("library.empty_title"), 34., 38.).text_color(theme::ink()))
             .child(
                 div()
                     .max_w(px(420.))
@@ -447,10 +466,7 @@ impl GenesisApp {
                     .text_size(theme::rem(13.5))
                     .line_height(theme::rem(21.))
                     .text_color(theme::muted())
-                    .child(
-                        "Open a PDF from your computer, or connect a Hugging Face bucket to \
-                         bring your library along.",
-                    ),
+                    .child(t!("library.empty_body")),
             )
             .child(
                 div()
@@ -458,18 +474,16 @@ impl GenesisApp {
                     .items_center()
                     .gap_3()
                     .child(
-                        Button::new("empty-open")
+                        button("empty-open")
                             .primary()
-                            .cursor_pointer()
                             .icon(IconName::FolderOpen)
-                            .label("Open a PDF")
+                            .label(t!("library.open_a_pdf"))
                             .on_click(cx.listener(Self::on_open_click)),
                     )
                     .child(
-                        Button::new("empty-settings")
-                            .cursor_pointer()
+                        button("empty-settings")
                             .icon(IconName::Cloud)
-                            .label("Connect a bucket")
+                            .label(t!("library.connect_bucket"))
                             .on_click(cx.listener(Self::on_settings_click)),
                     ),
             )
@@ -575,13 +589,13 @@ impl GenesisApp {
             let save_document = document.clone();
             let save_app = app.clone();
             dialog
-                .title("Rename File")
+                .title(t!("library.rename_file"))
                 .close_button(false)
                 .child(Input::new(&input))
                 .footer(
                     DialogFooter::new().child(
-                        Button::new("rename-save")
-                            .label("Save")
+                        button("rename-save")
+                            .label(t!("common.save"))
                             .icon(IconName::Check)
                             .primary()
                             .on_click(move |_, window, cx| {
@@ -627,15 +641,15 @@ impl GenesisApp {
             let document = document.clone();
             let title = title.clone();
             let description = if synced {
-                format!("“{title}” will be deleted from this device and from your bucket.")
+                t!("library.remove_synced_body", title = title.clone()).into_owned()
             } else {
-                format!("“{title}” will be permanently deleted from this device.")
+                t!("library.remove_local_body", title = title.clone()).into_owned()
             };
             alert
-                .title("Remove from library?")
+                .title(t!("library.remove_title"))
                 .description(description)
                 .confirm()
-                .ok_text("Remove")
+                .ok_text(t!("common.remove"))
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, _, cx| {
                     let document = document.clone();

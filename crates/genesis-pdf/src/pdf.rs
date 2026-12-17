@@ -1,3 +1,5 @@
+//! The PDF rendering worker: page rasterization, search, and document loading.
+
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -28,6 +30,7 @@ use crate::{
 
 pub use genesis_types::SearchMatch;
 
+/// Widest page rasterization the worker will produce, in pixels.
 pub const MAX_RENDER_WIDTH: u32 = 3200;
 /// Pages searched per worker command. Small enough that a page render can
 /// interleave between chunks.
@@ -42,47 +45,76 @@ const BITMAP_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// One vertical slice of a rendered page, at full display width.
 #[derive(Clone)]
 pub struct PageTile {
+    /// Zero-based index of this slice within the page.
     pub index: u32,
+    /// Total slices the page is split into.
     pub count: u32,
+    /// The rasterized slice.
     pub image: Arc<RenderImage>,
     /// Vertical span of this tile within the page, as fractions of its height.
+    /// Top edge as a fraction of the page height.
     pub top: f32,
+    /// Bottom edge as a fraction of the page height.
     pub bottom: f32,
 }
 
 /// A finished (or failed) piece of PDF work.
 #[derive(Clone)]
 pub enum RenderOutcome {
+    /// A document finished loading.
     Loaded {
+        /// Document this outcome belongs to.
         doc_id: String,
+        /// Request generation the outcome answers.
         generation: u64,
+        /// Total pages in the document.
         page_count: u32,
+        /// The document outline, when it has one.
         toc: Vec<TocEntry>,
         /// Height / width of every page, in page order.
         aspects: Vec<f32>,
     },
+    /// One tile finished rasterizing.
     Rendered {
+        /// Document this outcome belongs to.
         doc_id: String,
+        /// Request generation the outcome answers.
         generation: u64,
+        /// Zero-based page that was rendered.
         page: u32,
+        /// Render width the tile was produced at.
         width: u32,
+        /// The rasterized slice.
         tile: PageTile,
+        /// Selectable text layer for the page.
         text: Arc<Vec<TextGlyph>>,
+        /// Worker time spent on this tile, in milliseconds.
         elapsed_ms: u64,
     },
+    /// One chunk of a document search finished.
     Searched {
+        /// Document this outcome belongs to.
         doc_id: String,
+        /// Request generation the outcome answers.
         generation: u64,
+        /// Id of the search session this chunk belongs to.
         search_id: u64,
+        /// Query the chunk searched for.
         query: String,
+        /// Matches found in this chunk.
         matches: Vec<SearchMatch>,
         /// Page to continue from, or `None` when the document is covered.
         next_page: Option<u32>,
     },
+    /// Loading or rendering failed.
     Failed {
+        /// Document this outcome belongs to.
         doc_id: String,
+        /// Request generation the outcome answers.
         generation: u64,
+        /// Page that failed, when the failure is page-scoped.
         page: Option<u32>,
+        /// Human-readable failure detail.
         message: String,
     },
 }
@@ -134,6 +166,7 @@ impl PdfRenderer {
     /// Start the rendering thread and return the command handle plus the event
     /// stream. Rendering happens on a dedicated thread because [`Pdf`] is not
     /// `Send` and because rasterization is CPU-heavy.
+    #[must_use]
     pub fn start() -> (Self, PdfEvents) {
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = async_mpsc::unbounded_channel();
@@ -144,6 +177,7 @@ impl PdfRenderer {
         (Self { tx: command_tx }, PdfEvents { rx: event_rx })
     }
 
+    /// Load a document and report its shape via `Loaded`.
     pub fn open(&self, doc_id: &str, path: PathBuf, generation: u64) {
         let _ = self.tx.send(Command::Open {
             doc_id: doc_id.to_string(),
@@ -152,6 +186,7 @@ impl PdfRenderer {
         });
     }
 
+    /// Rasterize one tile of one page at `width` pixels.
     pub fn render(&self, doc_id: &str, generation: u64, page: u32, width: u32, tile: u32) {
         let _ = self.tx.send(Command::Render {
             doc_id: doc_id.to_string(),
@@ -195,6 +230,7 @@ impl PdfRenderer {
 }
 
 impl PdfEvents {
+    /// Wait for the next render outcome, or `None` when the stream ends.
     pub async fn next(&mut self) -> Option<RenderOutcome> {
         self.rx.recv().await
     }
@@ -216,8 +252,7 @@ fn worker_loop(
                 generation,
             } => {
                 wanted = None;
-                if current.as_ref().is_some_and(|doc| doc.doc_id == doc_id) {
-                    let doc = current.as_ref().unwrap();
+                if let Some(doc) = current.as_ref().filter(|doc| doc.doc_id == doc_id) {
                     let _ = events.send(RenderOutcome::Loaded {
                         doc_id,
                         generation,

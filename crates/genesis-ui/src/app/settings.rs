@@ -1,6 +1,18 @@
 //! Settings, bucket configuration, and sync controls.
 
-use super::*;
+use super::{GenesisApp, SettingsState, StatusKind, View};
+use crate::fonts::FontConfig;
+use crate::theme;
+use crate::update::CheckNotice;
+use genesis_core::config::BucketConfig;
+use gpui_kit::component::IndexPath;
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::select::{SelectEvent, SelectState};
+use gpui_kit::{App, Context, SharedString, Window};
+
+use gpui_kit::prelude::*;
+use rust_i18n::t;
 
 impl GenesisApp {
     /// Push the current interface font into the GPUI Kit theme. The root view
@@ -51,32 +63,32 @@ impl GenesisApp {
         self.settings = Some(SettingsState {
             namespace: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("your-name or org")
+                    .placeholder(t!("settings.namespace_placeholder"))
                     .default_value(config.namespace)
             }),
             bucket: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("my-bucket")
+                    .placeholder(t!("settings.bucket_placeholder"))
                     .default_value(config.bucket)
             }),
             prefix: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("pdfs")
+                    .placeholder(t!("settings.prefix_placeholder"))
                     .default_value(config.prefix)
             }),
             mount_path: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Optional: a local mount of the bucket")
+                    .placeholder(t!("settings.mount_placeholder"))
                     .default_value(config.mount_path)
             }),
             access_key: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("HFAK…")
+                    .placeholder(t!("settings.access_key_placeholder"))
                     .default_value(config.access_key)
             }),
             secret_key: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("S3 secret key")
+                    .placeholder(t!("settings.secret_key_placeholder"))
                     .default_value(config.secret_key)
                     .masked(true)
             }),
@@ -84,6 +96,7 @@ impl GenesisApp {
             use_mount: config.mount,
             font_family,
             _font_family_subscription,
+            auto_check_updates: self.auto_check_updates,
         });
         self.view = View::Settings;
         cx.notify();
@@ -107,24 +120,37 @@ impl GenesisApp {
 
     pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
         let config = self.collect_bucket_config(cx);
+        let auto_check = self
+            .settings
+            .as_ref()
+            .map(|settings| settings.auto_check_updates)
+            .unwrap_or(self.auto_check_updates);
         let result = config
             .save(&self.prefs)
-            .and_then(|()| self.font.save(&self.prefs));
+            .and_then(|()| self.font.save(&self.prefs))
+            .and_then(|()| crate::update::save_auto_check(&self.prefs, auto_check));
         match result {
             Ok(()) => {
                 self.bucket_config = BucketConfig::from_preferences(&self.prefs).unwrap_or(config);
                 self.font = FontConfig::load(&self.prefs).unwrap_or_default();
+                self.auto_check_updates = auto_check;
+                if auto_check {
+                    // A fresh check so the header icon reflects the setting
+                    // right away (no-op while one is already running).
+                    self.update
+                        .update(cx, |update, cx| update.check(CheckNotice::Silent, cx));
+                }
                 self.library.configure(self.bucket_config.clone());
                 // The bucket scope may have changed: re-read the database and
                 // rebuild the library list (rows, covers, page).
                 self.reload_library();
-                self.set_status("Settings saved.", StatusKind::Success, cx);
+                self.set_status(t!("status.settings_saved"), StatusKind::Success, cx);
                 self.view = View::Library;
                 self.settings = None;
             }
             Err(error) => {
                 self.set_status(
-                    format!("Could not save settings: {error}"),
+                    t!("status.settings_save_failed", error = error.to_string()),
                     StatusKind::Error,
                     cx,
                 );
@@ -139,7 +165,7 @@ impl GenesisApp {
         }
         let config = self.collect_bucket_config(cx);
         if let Err(message) = config.validate() {
-            self.set_status(message, StatusKind::Error, cx);
+            self.set_status(self.message_text(&message), StatusKind::Error, cx);
             if self.settings.is_none() {
                 self.open_settings(window, cx);
             } else {
@@ -154,18 +180,18 @@ impl GenesisApp {
         // The bucket scope may have changed with the unsaved form values.
         self.reload_library();
         self.sync_running = true;
-        self.set_status("Contacting the bucket…", StatusKind::Info, cx);
+        self.set_status(t!("status.sync_contacting"), StatusKind::Info, cx);
         self.library.sync();
     }
 
     pub(crate) fn test_connection(&mut self, cx: &mut Context<Self>) {
         let config = self.collect_bucket_config(cx);
         if let Err(message) = config.validate() {
-            self.set_status(message, StatusKind::Error, cx);
+            self.set_status(self.message_text(&message), StatusKind::Error, cx);
             return;
         }
         self.library.configure(config);
-        self.set_status("Testing the bucket connection…", StatusKind::Info, cx);
+        self.set_status(t!("status.sync_testing"), StatusKind::Info, cx);
         self.library.test_connection();
     }
 }
