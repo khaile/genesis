@@ -12,6 +12,10 @@ pub struct Document {
     pub page_count: Option<u32>,
     /// Object key in the Hugging Face bucket, when the file is synced.
     pub remote_key: Option<String>,
+    /// Bucket this document belongs to (`s3:<namespace>/<bucket>` or
+    /// `mount:<folder>`), so one library can hold several buckets without
+    /// mixing them. `None` for documents imported before any bucket was set.
+    pub bucket: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub last_opened_at: Option<i64>,

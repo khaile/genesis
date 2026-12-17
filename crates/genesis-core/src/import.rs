@@ -1,20 +1,28 @@
 //! Bringing PDFs into the local library.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use anyhow::{Context, Result, anyhow};
 
 use crate::db::{Db, Document, now_unix};
 
 /// Import a PDF from anywhere on disk into the managed library.
-pub fn import_pdf_file(path: &Path, library_dir: &Path, db: &Db) -> Result<Document> {
+pub fn import_pdf_file(
+    path: &Path,
+    library_dir: &Path,
+    db: &Db,
+    bucket: Option<&str>,
+) -> Result<Document> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("file name is not valid UTF-8"))?
         .to_string();
-    import_pdf_bytes(bytes, &file_name, library_dir, db, None)
+    import_pdf_bytes(bytes, &file_name, library_dir, db, None, bucket)
 }
 
 /// Store PDF bytes in the library and register the document in the database.
@@ -27,25 +35,63 @@ pub fn import_pdf_bytes(
     library_dir: &Path,
     db: &Db,
     remote_key: Option<String>,
+    bucket: Option<&str>,
 ) -> Result<Document> {
     let id = sha256_hex(&bytes);
     let target: PathBuf = library_dir.join(format!("{id}.pdf"));
     if !target.exists() {
-        let temporary = library_dir.join(format!(".{id}.pdf.part"));
+        let temporary = library_dir.join(format!(
+            ".{id}.{}.{}.pdf.part",
+            std::process::id(),
+            NEXT_STAGING.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::write(&temporary, &bytes)
             .with_context(|| format!("writing {}", temporary.display()))?;
         std::fs::rename(&temporary, &target)
             .with_context(|| format!("moving into {}", target.display()))?;
     }
+    register_document(id, &target, bytes, file_name, db, remote_key, bucket)
+}
 
+/// Register a PDF that already lives at `local_path` - a file inside a mounted
+/// bucket - without copying it into the library. The mount is the storage, so
+/// the document opens in place.
+pub fn import_pdf_reference(
+    bytes: Vec<u8>,
+    local_path: &Path,
+    file_name: &str,
+    db: &Db,
+    remote_key: Option<String>,
+    bucket: Option<&str>,
+) -> Result<Document> {
+    let id = sha256_hex(&bytes);
+    register_document(id, local_path, bytes, file_name, db, remote_key, bucket)
+}
+
+fn register_document(
+    id: String,
+    local_path: &Path,
+    bytes: Vec<u8>,
+    file_name: &str,
+    db: &Db,
+    remote_key: Option<String>,
+    bucket: Option<&str>,
+) -> Result<Document> {
     // Re-importing an existing document must not overwrite the title (or
     // reading state) derived from its original file name with the hash name.
     if let Some(mut existing) = db.get_document(&id)? {
         if existing.remote_key.is_none()
             && let Some(key) = remote_key
         {
-            db.set_remote_key(&id, Some(&key))?;
+            db.set_remote_key(&id, Some(&key), bucket)?;
             existing.remote_key = Some(key);
+            existing.bucket = bucket.map(str::to_string);
+        }
+        // The old copy may have been removed: point the document at the file
+        // we just found (or wrote) so it can be opened and synced again.
+        if !Path::new(&existing.local_path).exists() {
+            db.set_local_path(&id, local_path)?;
+            existing.local_path = local_path.to_string_lossy().to_string();
         }
         return Ok(existing);
     }
@@ -59,10 +105,11 @@ pub fn import_pdf_bytes(
         id,
         title: title_from_file_name(file_name),
         file_name: file_name.to_string(),
-        local_path: target.to_string_lossy().to_string(),
+        local_path: local_path.to_string_lossy().to_string(),
         size_bytes,
         page_count,
         remote_key,
+        bucket: bucket.map(str::to_string),
         created_at: now,
         updated_at: now,
         last_opened_at: None,
@@ -70,6 +117,10 @@ pub fn import_pdf_bytes(
     db.upsert_document(&document)?;
     Ok(document)
 }
+
+/// Distinguishes staging files written for the same content at the same time:
+/// two bucket objects with identical bytes can import concurrently.
+static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -165,13 +216,13 @@ mod tests {
         let path = dir.path().join("sample.pdf");
         std::fs::write(&path, tiny_pdf()).unwrap();
 
-        let first = import_pdf_file(&path, dir.path(), &db).unwrap();
-        let second = import_pdf_file(&path, dir.path(), &db).unwrap();
+        let first = import_pdf_file(&path, dir.path(), &db, None).unwrap();
+        let second = import_pdf_file(&path, dir.path(), &db, None).unwrap();
 
         assert_eq!(first.id, second.id);
         assert_eq!(first.page_count, Some(1));
         assert!(Path::new(&first.local_path).exists());
-        assert_eq!(db.list_library().unwrap().len(), 1);
+        assert_eq!(db.list_library(None).unwrap().len(), 1);
     }
 
     #[test]
@@ -186,13 +237,63 @@ mod tests {
             dir.path(),
             &db,
             None,
+            None,
         )
         .unwrap();
-        let second = import_pdf_bytes(bytes, "4f2a9c1e.pdf", dir.path(), &db, None).unwrap();
+        let second = import_pdf_bytes(bytes, "4f2a9c1e.pdf", dir.path(), &db, None, None).unwrap();
 
         assert_eq!(first.id, second.id);
         assert_eq!(second.title, "attention is all you need");
-        assert_eq!(db.list_library().unwrap().len(), 1);
+        assert_eq!(db.list_library(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_mounted_file_is_registered_in_place() {
+        let db = Db::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mount");
+        std::fs::create_dir_all(&mount).unwrap();
+        let path = mount.join("book.pdf");
+        let bytes = tiny_pdf();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let document = import_pdf_reference(
+            bytes,
+            &path,
+            "book.pdf",
+            &db,
+            Some("book.pdf".into()),
+            Some("mount:/mnt"),
+        )
+        .unwrap();
+
+        assert_eq!(document.local_path, path.to_string_lossy());
+        assert_eq!(document.remote_key.as_deref(), Some("book.pdf"));
+        assert_eq!(document.bucket.as_deref(), Some("mount:/mnt"));
+        assert_eq!(db.list_library(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reimport_repairs_a_missing_local_file() {
+        let db = Db::open_in_memory().unwrap();
+        let first_dir = tempfile::tempdir().unwrap();
+        let second_dir = tempfile::tempdir().unwrap();
+        let bytes = tiny_pdf();
+        let first =
+            import_pdf_bytes(bytes.clone(), "a.pdf", first_dir.path(), &db, None, None).unwrap();
+        std::fs::remove_file(&first.local_path).unwrap();
+
+        let second = import_pdf_bytes(bytes, "a.pdf", second_dir.path(), &db, None, None).unwrap();
+
+        assert_eq!(second.id, first.id);
+        assert_eq!(
+            second.local_path,
+            second_dir
+                .path()
+                .join(format!("{}.pdf", first.id))
+                .to_string_lossy()
+        );
+        assert!(Path::new(&second.local_path).exists());
     }
 
     #[test]

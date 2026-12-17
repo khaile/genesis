@@ -87,5 +87,45 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    if version < 5 {
+        let tx = conn.transaction()?;
+        // One library can hold documents from several buckets. `bucket` is the
+        // scope id (`s3:<namespace>/<bucket>` or `mount:<folder>`); the journal
+        // tables carry it too so retries never touch another bucket's objects.
+        tx.execute_batch(
+            "ALTER TABLE documents ADD COLUMN bucket TEXT;
+            CREATE INDEX IF NOT EXISTS documents_bucket ON documents (bucket);
+
+            CREATE TABLE sync_state_v5 (
+                bucket TEXT NOT NULL,
+                object_key TEXT NOT NULL,
+                etag TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                local_path TEXT,
+                synced_at INTEGER NOT NULL,
+                PRIMARY KEY (bucket, object_key)
+            );
+            INSERT INTO sync_state_v5
+                (bucket, object_key, etag, size_bytes, local_path, synced_at)
+                SELECT '', object_key, etag, size_bytes, local_path, synced_at
+                FROM sync_state;
+            DROP TABLE sync_state;
+            ALTER TABLE sync_state_v5 RENAME TO sync_state;
+
+            CREATE TABLE deleted_objects_v5 (
+                bucket TEXT NOT NULL,
+                object_key TEXT NOT NULL,
+                deleted_at INTEGER NOT NULL,
+                PRIMARY KEY (bucket, object_key)
+            );
+            INSERT INTO deleted_objects_v5 (bucket, object_key, deleted_at)
+                SELECT '', object_key, deleted_at FROM deleted_objects;
+            DROP TABLE deleted_objects;
+            ALTER TABLE deleted_objects_v5 RENAME TO deleted_objects;
+
+            PRAGMA user_version = 5;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }

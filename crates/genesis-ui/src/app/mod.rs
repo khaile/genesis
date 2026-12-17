@@ -239,9 +239,12 @@ pub(crate) struct SettingsState {
     pub namespace: Entity<InputState>,
     pub bucket: Entity<InputState>,
     pub prefix: Entity<InputState>,
+    pub mount_path: Entity<InputState>,
     pub access_key: Entity<InputState>,
     pub secret_key: Entity<InputState>,
     pub auto_sync: bool,
+    /// Sync through the mounted folder instead of the S3 API.
+    pub use_mount: bool,
     pub font_family: Entity<SelectState<SearchableVec<SharedString>>>,
     /// Keeps the font-family select wired to the app while Settings is open.
     pub _font_family_subscription: Subscription,

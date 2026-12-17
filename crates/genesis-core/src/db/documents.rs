@@ -3,23 +3,34 @@
 use super::*;
 
 impl Db {
-    pub fn list_library(&self) -> Result<Vec<LibraryEntry>> {
+    /// Library entries, newest activity first. `scope` limits the list to one
+    /// bucket: documents that live there, plus documents whose file is also
+    /// present there through a sync record (the same PDF can be in several
+    /// buckets, but the library keeps one row per content). `None` returns
+    /// every document.
+    pub fn list_library(&self, scope: Option<&str>) -> Result<Vec<LibraryEntry>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT d.id, d.title, d.file_name, d.local_path, d.size_bytes, d.page_count,
-                    d.remote_key, d.created_at, d.updated_at, d.last_opened_at,
+                    d.remote_key, d.created_at, d.updated_at, d.last_opened_at, d.bucket,
                     COALESCE(r.page, 0), COALESCE(r.zoom, 1.0), COALESCE(r.updated_at, 0)
              FROM documents d
              LEFT JOIN reading_state r ON r.document_id = d.id
+             WHERE ?1 IS NULL
+                OR d.bucket = ?1
+                OR EXISTS (
+                    SELECT 1 FROM sync_state s
+                    WHERE s.bucket = ?1 AND s.local_path = d.local_path
+                )
              ORDER BY COALESCE(d.last_opened_at, 0) DESC, d.title COLLATE NOCASE ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map([scope], |row| {
             Ok(LibraryEntry {
                 document: document_from_row(row)?,
                 reading: ReadingState {
-                    page: row.get::<_, i64>(10)?.max(0) as u32,
-                    zoom: row.get(11)?,
-                    updated_at: row.get(12)?,
+                    page: row.get::<_, i64>(11)?.max(0) as u32,
+                    zoom: row.get(12)?,
+                    updated_at: row.get(13)?,
                 },
             })
         })?;
@@ -30,20 +41,24 @@ impl Db {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT id, title, file_name, local_path, size_bytes, page_count, remote_key,
-                    created_at, updated_at, last_opened_at
+                    created_at, updated_at, last_opened_at, bucket
              FROM documents WHERE id = ?1",
         )?;
         Ok(stmt.query_row([id], document_from_row).optional()?)
     }
 
-    pub fn find_document_by_remote_key(&self, key: &str) -> Result<Option<Document>> {
+    /// The document holding `key` in one bucket. Keys are only unique inside a
+    /// bucket, so the scope is part of the lookup.
+    pub fn find_document_by_remote_key(&self, key: &str, scope: &str) -> Result<Option<Document>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT id, title, file_name, local_path, size_bytes, page_count, remote_key,
-                    created_at, updated_at, last_opened_at
-             FROM documents WHERE remote_key = ?1",
+                    created_at, updated_at, last_opened_at, bucket
+             FROM documents WHERE remote_key = ?1 AND bucket = ?2",
         )?;
-        Ok(stmt.query_row([key], document_from_row).optional()?)
+        Ok(stmt
+            .query_row(params![key, scope], document_from_row)
+            .optional()?)
     }
 
     /// Insert a document, or refresh the metadata of an existing one while
@@ -53,8 +68,8 @@ impl Db {
         conn.execute(
             "INSERT INTO documents
                 (id, title, file_name, local_path, size_bytes, page_count, remote_key,
-                 created_at, updated_at, last_opened_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 created_at, updated_at, last_opened_at, bucket)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 file_name = excluded.file_name,
@@ -62,6 +77,7 @@ impl Db {
                 size_bytes = excluded.size_bytes,
                 page_count = COALESCE(excluded.page_count, documents.page_count),
                 remote_key = COALESCE(excluded.remote_key, documents.remote_key),
+                bucket = COALESCE(excluded.bucket, documents.bucket),
                 updated_at = excluded.updated_at",
             params![
                 doc.id,
@@ -74,6 +90,7 @@ impl Db {
                 doc.created_at,
                 doc.updated_at,
                 doc.last_opened_at,
+                doc.bucket,
             ],
         )?;
         Ok(())
@@ -87,10 +104,46 @@ impl Db {
         Ok(())
     }
 
-    pub fn set_remote_key(&self, id: &str, remote_key: Option<&str>) -> Result<()> {
+    pub fn set_remote_key(
+        &self,
+        id: &str,
+        remote_key: Option<&str>,
+        bucket: Option<&str>,
+    ) -> Result<()> {
         self.lock().execute(
-            "UPDATE documents SET remote_key = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, remote_key, now_unix()],
+            "UPDATE documents SET remote_key = ?2, bucket = COALESCE(?3, bucket), updated_at = ?4
+             WHERE id = ?1",
+            params![id, remote_key, bucket, now_unix()],
+        )?;
+        Ok(())
+    }
+
+    /// Point a document at a local file that exists again (for example after
+    /// the old copy was removed but the same PDF is still on a mount).
+    pub fn set_local_path(&self, id: &str, local_path: &Path) -> Result<()> {
+        self.lock().execute(
+            "UPDATE documents SET local_path = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, local_path.to_string_lossy(), now_unix()],
+        )?;
+        Ok(())
+    }
+
+    /// Documents that predate bucket scoping, so they can be assigned once.
+    pub(crate) fn documents_without_bucket(&self) -> Result<Vec<Document>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, file_name, local_path, size_bytes, page_count, remote_key,
+                    created_at, updated_at, last_opened_at, bucket
+             FROM documents WHERE bucket IS NULL",
+        )?;
+        let rows = stmt.query_map([], document_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub(crate) fn set_document_bucket(&self, id: &str, scope: &str) -> Result<()> {
+        self.lock().execute(
+            "UPDATE documents SET bucket = ?2 WHERE id = ?1 AND bucket IS NULL",
+            params![id, scope],
         )?;
         Ok(())
     }
