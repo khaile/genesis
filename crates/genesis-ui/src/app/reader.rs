@@ -1,6 +1,26 @@
 //! Reader state transitions: page layout, rendering, selection, find, and the sidebar.
 
-use super::*;
+use super::{
+    FindState, GenesisApp, MAX_ZOOM, MIN_ZOOM, READER_MIN_WIDTH, READER_PADDING, ReaderState,
+    SIDEBAR_WIDTH, Selection, SidebarTab, StatusKind, View, clamp_sidebar_width,
+};
+use crate::fonts::FontConfig;
+use genesis_core::db::Document;
+use genesis_pdf::page_layout::{DEFAULT_ASPECT, PageLayout};
+use genesis_pdf::pdf::{MAX_RENDER_WIDTH, RenderOutcome, SearchMatch};
+use genesis_pdf::text_flow::TextFlow;
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::{
+    ClickEvent, ClipboardItem, Context, ScrollDelta, ScrollEvent, ScrollHandle, Window, px,
+};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::Focusable as _;
+use gpui_kit::prelude::*;
+use rust_i18n::t;
 
 impl GenesisApp {
     pub(crate) fn open_document(
@@ -12,7 +32,7 @@ impl GenesisApp {
         let path = PathBuf::from(&document.local_path);
         if !path.exists() {
             self.set_status(
-                format!("File is missing: {}", document.local_path),
+                t!("status.file_missing", path = document.local_path.clone()),
                 StatusKind::Error,
                 cx,
             );
@@ -492,7 +512,8 @@ impl GenesisApp {
             return;
         };
         if reader.find.is_none() {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in document…"));
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder(t!("reader.find_placeholder")));
             cx.subscribe_in(
                 &input,
                 window,
@@ -646,7 +667,7 @@ impl GenesisApp {
         }
         cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
         self.set_status(
-            format!("Copied {} characters", copied.chars().count()),
+            t!("status.copied", count = copied.chars().count()),
             StatusKind::Success,
             cx,
         );
@@ -795,17 +816,17 @@ impl GenesisApp {
         let page = reader.page;
         match self.library.toggle_bookmark(&document_id, page) {
             Ok(true) => self.set_status(
-                format!("Bookmarked page {}", page + 1),
+                t!("status.bookmarked", page = page + 1),
                 StatusKind::Success,
                 cx,
             ),
             Ok(false) => self.set_status(
-                format!("Removed bookmark on page {}", page + 1),
+                t!("status.bookmark_removed", page = page + 1),
                 StatusKind::Info,
                 cx,
             ),
             Err(error) => self.set_status(
-                format!("Could not update bookmark: {error}"),
+                t!("status.bookmark_update_failed", error = error.to_string()),
                 StatusKind::Error,
                 cx,
             ),
@@ -820,7 +841,7 @@ impl GenesisApp {
         let document_id = reader.document.id.clone();
         if let Err(error) = self.library.remove_bookmark(&document_id, page) {
             self.set_status(
-                format!("Could not remove bookmark: {error}"),
+                t!("status.bookmark_remove_failed", error = error.to_string()),
                 StatusKind::Error,
                 cx,
             );

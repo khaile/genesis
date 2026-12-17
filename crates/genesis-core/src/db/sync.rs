@@ -1,6 +1,10 @@
 //! Sync journal queries: bucket renames, deletions, and object metadata.
 
-use super::*;
+use super::{Db, RemovedDocument, SyncRecord, document_from_row, now_unix};
+use anyhow::Result;
+use rusqlite::OptionalExtension as _;
+use rusqlite::params;
+use std::path::Path;
 
 impl Db {
     /// Rename a document and, when it is synced, record the bucket move in the
@@ -231,6 +235,7 @@ impl Db {
         Ok(())
     }
 
+    /// The recorded sync state for one object in a bucket scope.
     pub fn sync_record(&self, scope: &str, object_key: &str) -> Result<Option<SyncRecord>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -252,6 +257,7 @@ impl Db {
             .optional()?)
     }
 
+    /// Record that an object was downloaded and where it lives locally.
     pub fn record_sync(
         &self,
         scope: &str,
@@ -366,6 +372,7 @@ impl Db {
         Ok(())
     }
 
+    /// Drop a document's queued bucket rename.
     pub fn clear_pending_rename(&self, document_id: &str) -> Result<()> {
         self.lock().execute(
             "DELETE FROM pending_renames WHERE document_id = ?1",
@@ -374,6 +381,7 @@ impl Db {
         Ok(())
     }
 
+    /// A document's queued rename as `(old key, new key)`, if any.
     pub fn pending_rename(&self, document_id: &str) -> Result<Option<(String, String)>> {
         let conn = self.lock();
         let mut stmt =

@@ -3,7 +3,9 @@
 /// One entry of the PDF's outline, flattened in document order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TocEntry {
+    /// Heading text.
     pub title: String,
+    /// Zero-based destination page, when the entry links to one.
     pub page: Option<u32>,
     /// Nesting level, starting at zero.
     pub depth: u16,
@@ -20,10 +22,14 @@ pub struct TextGlyph {
 }
 
 impl TextGlyph {
+    /// Whether the normalized point `(x, y)` falls inside this glyph.
+    #[must_use]
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.rect[0] && x <= self.rect[2] && y >= self.rect[1] && y <= self.rect[3]
     }
 
+    /// The glyph's center in normalized coordinates.
+    #[must_use]
     pub fn center(&self) -> (f32, f32) {
         (
             (self.rect[0] + self.rect[2]) / 2.0,
@@ -35,8 +41,10 @@ impl TextGlyph {
 /// One occurrence of a search query in a document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchMatch {
+    /// Zero-based page the match is on.
     pub page: u32,
     /// Inclusive glyph range inside the page's text layer.
     pub start: usize,
+    /// Inclusive glyph range inside the page's text layer.
     pub end: usize,
 }

@@ -16,6 +16,7 @@ use crate::{
     config::BucketConfig,
     db::{Bookmark, Db, Document, LibraryEntry, ReadingState},
     import::{import_pdf_file, normalize_document_name},
+    message::Message,
 };
 
 mod object_store;
@@ -33,6 +34,8 @@ pub struct LibraryPaths {
 }
 
 impl LibraryPaths {
+    /// Build from the PDFs directory and the cover-thumbnail directory.
+    #[must_use]
     pub fn new(library_dir: PathBuf, covers_dir: PathBuf) -> Self {
         Self {
             library_dir,
@@ -44,28 +47,37 @@ impl LibraryPaths {
 /// Progress and change notifications from the library worker.
 #[derive(Clone, Debug)]
 pub enum LibraryEvent {
-    /// A human-readable progress message.
-    Status(String),
+    /// A human-readable progress message, keyed for the UI's locale.
+    Status(Message),
     /// A non-fatal problem; the operation may still succeed or be retried.
-    Problem(String),
+    Problem(Message),
+    /// One file in a multi-file transfer finished or started.
     Progress {
+        /// Files handled so far, including the current one.
         done: usize,
+        /// Files in this transfer phase.
         total: usize,
-        label: String,
+        /// What is happening to the current file.
+        label: Message,
     },
     /// The library contents changed; reload entries.
     Changed,
+    /// A sync completed; carries its counts.
     Finished(SyncSummary),
     /// A sync could not run at all.
-    Failed(String),
+    Failed(Message),
 }
 
 /// Counts from one bucket sync.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SyncSummary {
+    /// Objects downloaded from the bucket.
     pub downloaded: usize,
+    /// Objects uploaded to the bucket.
     pub uploaded: usize,
+    /// Objects already in sync.
     pub skipped: usize,
+    /// Transfers that failed.
     pub failed: usize,
     /// Bytes moved by downloads and uploads.
     pub bytes: u64,
@@ -76,6 +88,7 @@ pub struct SyncSummary {
 impl SyncSummary {
     /// Bytes moved and time spent, as `"312 MB in 45.2s (6.9 MB/s)"`. Empty
     /// when nothing was transferred.
+    #[must_use]
     pub fn transfer_summary(&self) -> String {
         if self.bytes == 0 || self.elapsed.is_zero() {
             return String::new();
@@ -129,6 +142,7 @@ fn format_duration(elapsed: Duration) -> String {
 /// What happened when a document was removed.
 #[derive(Clone, Debug)]
 pub struct RemovalSummary {
+    /// Title of the removed document.
     pub title: String,
     /// Local files that could not be deleted. The library row and bucket
     /// deletion markers are already committed.
@@ -153,9 +167,11 @@ pub(super) struct Core {
 
 impl Core {
     fn bucket(&self) -> Bucket {
+        // Poison means a previous holder panicked; fail loudly rather than
+        // trusting the possibly inconsistent configuration.
         self.bucket
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .expect("bucket lock poisoned by a panicked operation")
             .clone()
     }
 
@@ -163,7 +179,7 @@ impl Core {
         *self
             .bucket
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = bucket;
+            .expect("bucket lock poisoned by a panicked operation") = bucket;
     }
 
     /// One-time assignment of documents and journal entries to the bucket they
@@ -275,6 +291,7 @@ impl Library {
         Ok(entries)
     }
 
+    /// Import a PDF file into the library.
     pub fn import_file(&self, path: &Path) -> Result<Document> {
         let config = self.core.bucket().config().clone();
         let scope = config.has_target().then(|| config.scope_id());
@@ -343,30 +360,38 @@ impl Library {
         })
     }
 
+    /// Saved reading progress for a document.
     pub fn reading_state(&self, id: &str) -> Result<ReadingState> {
         self.core.db.reading_state(id)
     }
 
+    /// Save a document's reading progress.
     pub fn save_reading_state(&self, id: &str, page: u32, zoom: f32) -> Result<()> {
         self.core.db.save_reading_state(id, page, zoom)
     }
 
+    /// Stamp a document as opened now.
     pub fn touch_opened(&self, id: &str) -> Result<()> {
         self.core.db.touch_opened(id)
     }
 
+    /// A document's bookmarks, ordered by page.
     pub fn bookmarks(&self, document_id: &str) -> Result<Vec<Bookmark>> {
         self.core.db.bookmarks(document_id)
     }
 
+    /// Toggle a page bookmark; returns `true` when added.
     pub fn toggle_bookmark(&self, document_id: &str, page: u32) -> Result<bool> {
         self.core.db.toggle_bookmark(document_id, page)
     }
 
+    /// Remove a page bookmark.
     pub fn remove_bookmark(&self, document_id: &str, page: u32) -> Result<()> {
         self.core.db.remove_bookmark(document_id, page)
     }
 
+    /// Where a document's cached cover thumbnail lives.
+    #[must_use]
     pub fn cover_path(&self, document_id: &str) -> PathBuf {
         self.core
             .paths
@@ -434,6 +459,7 @@ fn test_runtime() -> &'static tokio::runtime::Runtime {
 }
 
 impl LibraryEvents {
+    /// Wait for the next library event, or `None` when the stream ends.
     pub async fn next(&mut self) -> Option<LibraryEvent> {
         self.rx.recv().await
     }
@@ -463,15 +489,19 @@ async fn handle_command(core: &Core, command: Command, events: &EventSink) {
             Ok(summary) => emit(events, LibraryEvent::Finished(summary)),
             Err(error) => {
                 tracing::error!(%error, "bucket sync failed");
-                emit(events, LibraryEvent::Failed(format!("{error:#}")));
+                emit(
+                    events,
+                    LibraryEvent::Failed(Message::detail(format!("{error:#}"))),
+                );
             }
         },
         Command::Test => {
             if let Err(error) = sync::test_connection(core, events).await {
                 emit(
                     events,
-                    LibraryEvent::Problem(format!(
-                        "Could not test the bucket connection: {error:#}"
+                    LibraryEvent::Problem(Message::local(
+                        "sync.test_failed",
+                        [("error", format!("{error:#}"))],
                     )),
                 );
             }
@@ -483,8 +513,9 @@ async fn handle_command(core: &Core, command: Command, events: &EventSink) {
                 Err(error) => {
                     emit(
                         events,
-                        LibraryEvent::Problem(format!(
-                            "Could not read the pending rename for {document_id}: {error}"
+                        LibraryEvent::Problem(Message::local(
+                            "sync.rename_pending_failed",
+                            [("id", document_id.clone()), ("error", error.to_string())],
                         )),
                     );
                     return;
@@ -499,9 +530,9 @@ async fn handle_command(core: &Core, command: Command, events: &EventSink) {
             {
                 emit(
                     events,
-                    LibraryEvent::Problem(format!(
-                        "Could not rename {old_key} in the bucket: {error:#}. \
-                         It will be retried on the next sync."
+                    LibraryEvent::Problem(Message::local(
+                        "sync.rename_bucket_failed",
+                        [("key", old_key.clone()), ("error", format!("{error:#}"))],
                     )),
                 );
             }
@@ -516,9 +547,9 @@ async fn handle_command(core: &Core, command: Command, events: &EventSink) {
                 if let Err(error) = sync::delete_object(&bucket, &core.db, &key, events).await {
                     emit(
                         events,
-                        LibraryEvent::Problem(format!(
-                            "Could not delete {key} from the bucket: {error:#}. \
-                             It will be retried on the next sync."
+                        LibraryEvent::Problem(Message::local(
+                            "sync.delete_bucket_failed",
+                            [("key", key.clone()), ("error", format!("{error:#}"))],
                         )),
                     );
                 }

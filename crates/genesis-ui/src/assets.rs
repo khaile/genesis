@@ -29,6 +29,7 @@ const APP_ICON_BYTES: &[u8] = include_bytes!(concat!(
     "/../../assets/logo/genesis-icon-256.png"
 ));
 
+/// Bundled assets: the app icon and any component assets GPUI Kit needs.
 pub struct AppAssets;
 
 impl AssetSource for AppAssets {

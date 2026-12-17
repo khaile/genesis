@@ -1,6 +1,17 @@
 //! Keyboard and menu action handlers.
 
-use super::*;
+use super::{
+    About, BackToLibrary, CheckForUpdates, CopySelection, Find, FirstPage, GenesisApp, LastPage,
+    NextPage, OpenFile, OpenSettings, PrevPage, Quit, SidebarTab, SyncNow, ToggleBookmark,
+    ToggleBookmarksPanel, ToggleContentsPanel, ToggleFullscreen, ZoomIn, ZoomOut, ZoomReset,
+};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    Bounds, ClickEvent, Context, TitlebarOptions, Window, WindowBounds, WindowKind, WindowOptions,
+    px, size,
+};
+
+use crate::update::{AboutView, CheckNotice};
 
 impl GenesisApp {
     pub(super) fn handle_copy_selection(
@@ -128,24 +139,83 @@ impl GenesisApp {
         self.show_about(window, cx);
     }
 
+    /// Check quietly in the background: an available update shows up as the
+    /// header's download icon, and only "up to date" (or an error) toasts.
     pub(super) fn handle_check_for_updates(
         &mut self,
         _: &CheckForUpdates,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_about(window, cx);
-        self.update.update(cx, |update, cx| update.check(cx));
+        let _ = window;
+        self.update
+            .update(cx, |update, cx| update.check(CheckNotice::Toast, cx));
     }
 
-    pub(crate) fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let about = self.update.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let about = about.clone();
-            dialog
-                .w(px(380.))
-                .content(move |content, _, _| content.child(about.clone()))
-        });
+    /// The header's download icon: fetch and install the available update.
+    pub(crate) fn on_update_click(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = window;
+        self.update.update(cx, |update, cx| update.install(cx));
+    }
+
+    /// The header's restart icon: relaunch into the installed update.
+    pub(crate) fn on_restart_click(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = window;
+        self.update.update(cx, |update, cx| update.restart(cx));
+    }
+
+    /// Show the About panel in its own small OS window (with the system
+    /// close button), focusing the existing one instead of opening another.
+    pub(crate) fn show_about(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.about_window
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        let (version, commit) = {
+            let update = self.update.read(cx);
+            (update.version(), update.commit())
+        };
+        let about = AboutView::new(version, commit);
+        let bounds = Bounds::centered(None, size(px(340.), px(240.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: None,
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            // Tiling compositors ignore a plain window's requested size, so
+            // on Linux the About window is a dialog, which stays floating.
+            kind: if cfg!(target_os = "macos") {
+                WindowKind::Normal
+            } else {
+                WindowKind::Dialog
+            },
+            focus: true,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        };
+        let opened = gpui_kit::open_window(options, cx, move |_window, cx| cx.new(|_| about));
+        cx.spawn(async move |this, cx| {
+            if let Ok((handle, _view)) = opened.await {
+                let _ = this.update(cx, |app, _| app.about_window = Some(handle));
+            }
+        })
+        .detach();
     }
 
     pub(super) fn handle_sync_action(

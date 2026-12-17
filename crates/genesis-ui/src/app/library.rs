@@ -1,6 +1,13 @@
 //! Library screen and document import flow.
 
-use super::*;
+use super::{GenesisApp, Status, StatusKind};
+use genesis_core::config::BucketConfig;
+use genesis_core::db::Document;
+use genesis_core::library::LibraryEvent;
+use gpui_kit::{Context, ExternalPaths, Window};
+use std::path::PathBuf;
+
+use rust_i18n::t;
 
 impl GenesisApp {
     pub(crate) fn reload_library(&mut self) {
@@ -20,16 +27,16 @@ impl GenesisApp {
                 self.reload_library();
                 if summary.warnings.is_empty() {
                     self.set_status(
-                        format!("Removed “{}” from the library.", summary.title),
+                        t!("status.removed", title = summary.title),
                         StatusKind::Success,
                         cx,
                     );
                 } else {
                     self.set_status(
-                        format!(
-                            "Removed “{}” from the library, but {}.",
-                            summary.title,
-                            summary.warnings.join("; ")
+                        t!(
+                            "status.removed_warnings",
+                            title = summary.title,
+                            warnings = summary.warnings.join("; ")
                         ),
                         StatusKind::Error,
                         cx,
@@ -37,7 +44,11 @@ impl GenesisApp {
                 }
             }
             Err(error) => self.set_status(
-                format!("Could not remove “{}”: {error}", document.title),
+                t!(
+                    "status.remove_failed",
+                    title = document.title,
+                    error = error.to_string()
+                ),
                 StatusKind::Error,
                 cx,
             ),
@@ -58,7 +69,11 @@ impl GenesisApp {
         let path = reveal_path(&document, &self.bucket_config);
         if let Err(error) = reveal_in_file_manager(&path) {
             self.set_status(
-                format!("Could not show {}: {error}", path.display()),
+                t!(
+                    "status.show_failed",
+                    path = path.display().to_string(),
+                    error = error.to_string()
+                ),
                 StatusKind::Error,
                 cx,
             );
@@ -78,13 +93,17 @@ impl GenesisApp {
             Ok(renamed) => {
                 self.reload_library();
                 self.set_status(
-                    format!("Renamed to “{}”.", renamed.title),
+                    t!("status.renamed", title = renamed.title),
                     StatusKind::Success,
                     cx,
                 );
             }
             Err(error) => self.set_status(
-                format!("Could not rename “{}”: {error}", document.title),
+                t!(
+                    "status.rename_failed",
+                    title = document.title,
+                    error = error.to_string()
+                ),
                 StatusKind::Error,
                 cx,
             ),
@@ -94,15 +113,21 @@ impl GenesisApp {
     pub(super) fn handle_library_event(&mut self, event: LibraryEvent, cx: &mut Context<Self>) {
         match event {
             LibraryEvent::Status(message) => {
-                self.set_status(message, StatusKind::Info, cx);
+                self.set_status(self.message_text(&message), StatusKind::Info, cx);
             }
             LibraryEvent::Problem(message) => {
-                self.set_status(message, StatusKind::Error, cx);
+                self.set_status(self.message_text(&message), StatusKind::Error, cx);
             }
             LibraryEvent::Progress { done, total, label } => {
                 self.status_sequence += 1;
                 self.status = Some(Status {
-                    text: format!("{label} · {done}/{total}").into(),
+                    text: t!(
+                        "status.progress",
+                        label = self.message_text(&label),
+                        done = done,
+                        total = total
+                    )
+                    .into(),
                     kind: StatusKind::Info,
                 });
                 cx.notify();
@@ -114,16 +139,27 @@ impl GenesisApp {
             LibraryEvent::Finished(summary) => {
                 self.sync_running = false;
                 self.reload_library();
-                let mut message = format!(
-                    "Sync finished · {} downloaded · {} uploaded · \
-                     {} up to date · {} failed",
-                    summary.downloaded, summary.uploaded, summary.skipped, summary.failed
-                );
                 let transfer = summary.transfer_summary();
-                if !transfer.is_empty() {
-                    message.push_str(" · ");
-                    message.push_str(&transfer);
-                }
+                let message = if transfer.is_empty() {
+                    t!(
+                        "status.sync_finished",
+                        downloaded = summary.downloaded,
+                        uploaded = summary.uploaded,
+                        skipped = summary.skipped,
+                        failed = summary.failed
+                    )
+                    .into_owned()
+                } else {
+                    t!(
+                        "status.sync_finished_transfer",
+                        downloaded = summary.downloaded,
+                        uploaded = summary.uploaded,
+                        skipped = summary.skipped,
+                        failed = summary.failed,
+                        transfer = transfer
+                    )
+                    .into_owned()
+                };
                 self.set_status(
                     message,
                     if summary.failed > 0 {
@@ -136,7 +172,7 @@ impl GenesisApp {
             }
             LibraryEvent::Failed(message) => {
                 self.sync_running = false;
-                self.set_status(message, StatusKind::Error, cx);
+                self.set_status(self.message_text(&message), StatusKind::Error, cx);
             }
         }
     }
@@ -186,7 +222,7 @@ impl GenesisApp {
             })
             .collect();
         if pdfs.is_empty() {
-            self.set_status("Drop a PDF file to add it.", StatusKind::Info, cx);
+            self.set_status(t!("status.drop_pdf_hint"), StatusKind::Info, cx);
             return;
         }
         for path in pdfs {
@@ -207,7 +243,11 @@ impl GenesisApp {
                     }
                     Err(error) => {
                         app.set_status(
-                            format!("Could not import {display_name}: {error:#}"),
+                            t!(
+                                "status.import_failed",
+                                name = display_name,
+                                error = format!("{error:#}")
+                            ),
                             StatusKind::Error,
                             cx,
                         );

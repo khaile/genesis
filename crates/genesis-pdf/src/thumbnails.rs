@@ -16,9 +16,12 @@ use crate::pdf::{render_image_from_rgba, render_page_slice};
 /// leaves room for 2× displays.
 const THUMBNAIL_WIDTH: u32 = 160;
 
+/// A rendered first-page cover for one document.
 #[derive(Clone)]
 pub struct Thumbnail {
+    /// Document this cover belongs to.
     pub document_id: String,
+    /// The rendered first-page image.
     pub image: Arc<RenderImage>,
 }
 
@@ -42,6 +45,8 @@ pub struct ThumbnailEvents {
 }
 
 impl ThumbnailService {
+    /// Start the thumbnail thread.
+    #[must_use]
     pub fn start() -> (Self, ThumbnailEvents) {
         let (request_tx, request_rx) = mpsc::channel();
         let (event_tx, event_rx) = async_mpsc::unbounded_channel();
@@ -52,6 +57,7 @@ impl ThumbnailService {
         (Self { tx: request_tx }, ThumbnailEvents { rx: event_rx })
     }
 
+    /// Ask for a document's cover, rendering and caching it if needed.
     pub fn request(&self, document_id: &str, path: PathBuf, cache_path: PathBuf) {
         let _ = self.tx.send(Request::Load {
             document_id: document_id.to_string(),
@@ -62,6 +68,7 @@ impl ThumbnailService {
 }
 
 impl ThumbnailEvents {
+    /// Wait for the next finished cover, or `None` when the stream ends.
     pub async fn next(&mut self) -> Option<Thumbnail> {
         self.rx.recv().await
     }

@@ -1,6 +1,8 @@
+//! Hugging Face bucket connection settings.
+
 use anyhow::Result;
 
-use crate::preferences::Preferences;
+use crate::{message::Message, preferences::Preferences};
 
 const KEY_NAMESPACE: &str = "bucket.namespace";
 const KEY_BUCKET: &str = "bucket.name";
@@ -11,6 +13,7 @@ const KEY_ACCESS_KEY: &str = "bucket.access_key";
 const KEY_SECRET_KEY: &str = "bucket.secret_key";
 const KEY_AUTO_SYNC: &str = "bucket.auto_sync";
 
+/// Folder prefix used for PDFs when none is configured.
 pub const DEFAULT_PREFIX: &str = "pdfs";
 
 /// Connection settings for a Hugging Face Storage Bucket.
@@ -33,7 +36,9 @@ pub struct BucketConfig {
     pub mount: bool,
     /// Local folder where the bucket is mounted.
     pub mount_path: String,
+    /// Hugging Face S3 access key for the bucket.
     pub access_key: String,
+    /// Hugging Face S3 secret key.
     pub secret_key: String,
     /// Sync at launch and periodically while Genesis is running.
     pub auto_sync: bool,
@@ -71,6 +76,7 @@ impl BucketConfig {
         self
     }
 
+    /// Read the stored configuration, without environment overrides.
     pub fn from_preferences(prefs: &Preferences) -> Result<Self> {
         let mount_path: String = prefs.get(KEY_MOUNT_PATH)?.unwrap_or_default();
         let mount = match prefs.get(KEY_MOUNT)? {
@@ -94,6 +100,7 @@ impl BucketConfig {
         })
     }
 
+    /// Persist this configuration, normalizing the prefix.
     pub fn save(&self, prefs: &Preferences) -> Result<()> {
         prefs.set(KEY_NAMESPACE, self.namespace.trim())?;
         prefs.set(KEY_BUCKET, self.bucket.trim())?;
@@ -107,17 +114,20 @@ impl BucketConfig {
     }
 
     /// The namespace-scoped S3 endpoint used by every request.
+    #[must_use]
     pub fn endpoint(&self) -> String {
         format!("https://{}.s3.hf.co", self.namespace.trim())
     }
 
     /// Normalized object prefix (no leading or trailing slash; empty means root).
+    #[must_use]
     pub fn normalized_prefix(&self) -> String {
         normalize_prefix(&self.prefix)
     }
 
     /// Prefix actually used for object keys. A mount is already the folder the
     /// user chose, so the bucket-sync prefix does not apply to it.
+    #[must_use]
     pub fn effective_prefix(&self) -> String {
         if self.is_mounted() {
             String::new()
@@ -127,6 +137,7 @@ impl BucketConfig {
     }
 
     /// Full object key for a file name.
+    #[must_use]
     pub fn object_key(&self, file_name: &str) -> String {
         let prefix = self.effective_prefix();
         let file_name = file_name.trim_start_matches('/');
@@ -138,16 +149,19 @@ impl BucketConfig {
     }
 
     /// Human-readable `namespace/bucket` identifier.
+    #[must_use]
     pub fn bucket_id(&self) -> String {
         format!("{}/{}", self.namespace.trim(), self.bucket.trim())
     }
 
     /// Whether the bucket is reached through a local mount instead of S3.
+    #[must_use]
     pub fn is_mounted(&self) -> bool {
         self.mount && !self.mount_path.trim().is_empty()
     }
 
     /// Human-readable location for status messages.
+    #[must_use]
     pub fn location_label(&self) -> String {
         if self.is_mounted() {
             self.mount_path.trim().to_string()
@@ -157,21 +171,25 @@ impl BucketConfig {
     }
 
     /// Whether a bucket or a mounted folder is configured at all.
+    #[must_use]
     pub fn has_target(&self) -> bool {
         self.is_mounted() || (!self.namespace.trim().is_empty() && !self.bucket.trim().is_empty())
     }
 
     /// Identity of the S3 bucket, stored on documents and journal entries.
+    #[must_use]
     pub fn s3_scope_id(&self) -> String {
         format!("s3:{}", self.bucket_id())
     }
 
     /// Identity of the mounted folder, stored on documents and journal entries.
+    #[must_use]
     pub fn mount_scope_id(&self) -> String {
         format!("mount:{}", self.mount_path.trim().trim_end_matches('/'))
     }
 
     /// Identity of the store this configuration talks to.
+    #[must_use]
     pub fn scope_id(&self) -> String {
         if self.is_mounted() {
             self.mount_scope_id()
@@ -183,32 +201,32 @@ impl BucketConfig {
     /// Check that every field required to reach the bucket is present.
     ///
     /// A mounted folder replaces the S3 endpoint and credentials entirely.
-    pub fn validate(&self) -> std::result::Result<(), String> {
+    /// Failures are locale-keyed [`Message`]s for the UI to render.
+    pub fn validate(&self) -> std::result::Result<(), Message> {
         if self.mount {
             if self.mount_path.trim().is_empty() {
-                return Err("Choose the folder where the bucket is mounted.".into());
+                return Err(Message::local("settings.validation.mount_missing", []));
             }
             let path = std::path::Path::new(self.mount_path.trim());
             if !path.is_dir() {
-                return Err(format!(
-                    "Mounted bucket folder {} does not exist or is not a directory.",
-                    path.display()
+                return Err(Message::local(
+                    "settings.validation.mount_invalid",
+                    [("path", path.display().to_string())],
                 ));
             }
             return Ok(());
         }
         if self.namespace.trim().is_empty() {
-            return Err("Bucket namespace is missing (your Hugging Face user or org).".into());
+            return Err(Message::local("settings.validation.namespace_missing", []));
         }
         if self.bucket.trim().is_empty() {
-            return Err("Bucket name is missing.".into());
+            return Err(Message::local("settings.validation.bucket_missing", []));
         }
         if self.access_key.trim().is_empty() || self.secret_key.trim().is_empty() {
-            return Err(
-                "S3 credentials are missing. Generate them from a Hugging Face token and paste \
-                 the access key and secret."
-                    .into(),
-            );
+            return Err(Message::local(
+                "settings.validation.credentials_missing",
+                [],
+            ));
         }
         Ok(())
     }
@@ -223,6 +241,8 @@ fn bool_pref(value: bool) -> &'static str {
     if value { "1" } else { "0" }
 }
 
+/// Trim a folder prefix to its bare form: no surrounding space or slashes.
+#[must_use]
 pub fn normalize_prefix(prefix: &str) -> String {
     prefix.trim().trim_matches('/').to_string()
 }
