@@ -27,7 +27,6 @@ library:
   open_pdf: "Open PDF"
   sync_bucket: "Sync bucket"
   settings: "Settings"
-  about: "About %{brand}"
   no_bucket: "No bucket connected"
   update_available: "New version available"
   status_hint: "⌘O open · ⌘S sync · ⌘, settings · drop a PDF anywhere"

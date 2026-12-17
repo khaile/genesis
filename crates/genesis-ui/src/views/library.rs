@@ -185,18 +185,6 @@ impl GenesisApp {
                                     .label(t!("library.settings"))
                                     .on_click(cx.listener(Self::on_settings_click)),
                             )
-                            // The menu bar is macOS-only, so Linux keeps a button.
-                            .when(!cfg!(target_os = "macos"), |this| {
-                                this.child(
-                                    icon_button(
-                                        "library-about",
-                                        IconName::Info,
-                                        t!("library.about", brand = brand::DISPLAY_NAME),
-                                    )
-                                    .ghost()
-                                    .on_click(cx.listener(Self::on_about_click)),
-                                )
-                            })
                             // Rightmost: a newer release is ready to download,
                             // or already installed and waiting for a restart.
                             .when(has_update, |this| {
@@ -532,15 +520,6 @@ impl GenesisApp {
         cx: &mut Context<Self>,
     ) {
         self.open_settings(window, cx);
-    }
-
-    pub(crate) fn on_about_click(
-        &mut self,
-        _: &ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_about(window, cx);
     }
 
     /// Ask before deleting a document's local copy.
