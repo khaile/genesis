@@ -226,11 +226,13 @@ impl GenesisApp {
         let reveal_id = document.id.clone();
         // A document shared with another bucket (same PDF, synced there too)
         // is shown here but belongs to its home bucket; renaming or removing
-        // it must happen from that bucket's view.
-        let belongs_here = document
-            .bucket
-            .as_deref()
-            .is_none_or(|bucket| bucket == self.bucket_config.scope_id());
+        // it must happen from that bucket's view. With no bucket configured the
+        // library is unscoped, so every document is managed from here.
+        let belongs_here = !self.bucket_config.has_target()
+            || document
+                .bucket
+                .as_deref()
+                .is_none_or(|bucket| bucket == self.bucket_config.scope_id());
         let opened = reading.updated_at > 0;
         let progress = if page_count > 0 && opened {
             ((reading.page as f32 + 1.0) / page_count as f32).clamp(0.0, 1.0)

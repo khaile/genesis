@@ -18,10 +18,7 @@ use crate::{
     import::{import_pdf_bytes, import_pdf_reference},
 };
 
-use super::{
-    Core, EventSink, LibraryEvent, SyncSummary,
-    object_store::{Bucket, ObjectMeta},
-};
+use super::{Core, EventSink, LibraryEvent, SyncSummary, object_store::Bucket};
 
 /// Slots shared by the transfers of one sync. Latency, not bandwidth,
 /// dominates a sync of many PDFs, so overlapping a few requests keeps the
@@ -413,17 +410,19 @@ pub(super) async fn rename_object(
     let mut new_meta = bucket.head(&new_key).await?;
 
     if let Some(old_meta) = old_meta {
-        if new_meta
-            .as_ref()
-            .is_some_and(|meta| !same_object(meta, &old_meta))
-        {
+        let collides = match new_meta.as_ref() {
+            Some(meta) => !bucket.same_object(meta, &old_meta).await?,
+            None => false,
+        };
+        if collides {
             // Another object already owns the wanted name; keep both.
             new_key = with_suffix(&new_key, &document_id[..8.min(document_id.len())]);
             new_meta = bucket.head(&new_key).await?;
         }
-        let already_copied = new_meta
-            .as_ref()
-            .is_some_and(|meta| same_object(meta, &old_meta));
+        let already_copied = match new_meta.as_ref() {
+            Some(meta) => bucket.same_object(meta, &old_meta).await?,
+            None => false,
+        };
         if !already_copied {
             emit(
                 events,
@@ -456,10 +455,6 @@ pub(super) async fn rename_object(
     );
     emit(events, LibraryEvent::Changed);
     Ok(())
-}
-
-fn same_object(left: &ObjectMeta, right: &ObjectMeta) -> bool {
-    left.etag == right.etag && left.size == right.size
 }
 
 async fn download_object(

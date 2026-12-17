@@ -127,5 +127,16 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    if version < 6 {
+        let tx = conn.transaction()?;
+        // Bucket views and sync-record checks join on `local_path`.
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS documents_local_path ON documents (local_path);
+            CREATE INDEX IF NOT EXISTS sync_state_bucket_local_path
+                ON sync_state (bucket, local_path);
+            PRAGMA user_version = 6;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }

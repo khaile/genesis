@@ -990,6 +990,58 @@ mod tests {
     }
 
     #[test]
+    fn a_mounted_rename_retry_recognizes_its_earlier_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mount");
+        let library_dir = dir.path().join("library");
+        let covers_dir = dir.path().join("covers");
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::create_dir_all(&library_dir).unwrap();
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        std::fs::write(mount.join("a.pdf"), sample_pdf("a")).unwrap();
+        let library = Library::open_with_mounted_bucket(
+            Db::open_in_memory().unwrap(),
+            LibraryPaths::new(library_dir, covers_dir),
+            BucketConfig {
+                mount: true,
+                mount_path: mount.display().to_string(),
+                ..Default::default()
+            },
+        );
+        library.sync_now().unwrap();
+        let document = library.entries().unwrap()[0].document.clone();
+        assert_eq!(document.remote_key.as_deref(), Some("a.pdf"));
+
+        // Simulate a crash after the copy succeeded but before the source was
+        // deleted: both objects exist under the mount, with different mtimes.
+        library
+            .core
+            .db
+            .rename_document_and_queue(&document.id, "B", "B.pdf", Some("B.pdf"))
+            .unwrap();
+        std::fs::copy(mount.join("a.pdf"), mount.join("B.pdf")).unwrap();
+        // Make sure the copy's mtime-derived etag differs from the source's,
+        // the way a real copy at a later time does.
+        std::fs::File::options()
+            .write(true)
+            .open(mount.join("B.pdf"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+
+        library.sync_now().unwrap();
+
+        let after = document_by_id(&library, &document.id).unwrap();
+        assert_eq!(after.remote_key.as_deref(), Some("B.pdf"));
+        let mut names: Vec<String> = std::fs::read_dir(&mount)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["B.pdf".to_string()]);
+    }
+
+    #[test]
     fn transfer_summary_reports_bytes_time_and_rate() {
         let summary = SyncSummary {
             bytes: 2_000_000,

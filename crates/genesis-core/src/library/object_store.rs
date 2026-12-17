@@ -45,21 +45,33 @@ impl ObjectStore {
     pub async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
         match self {
             Self::S3(store) => store.list(prefix).await,
-            Self::Local(store) => store.list(prefix),
+            Self::Local(store) => {
+                let store = store.clone();
+                let prefix = prefix.to_string();
+                blocking("listing the mounted bucket", move || store.list(&prefix)).await
+            }
         }
     }
 
     pub async fn head(&self, key: &str) -> Result<Option<ObjectMeta>> {
         match self {
             Self::S3(store) => store.head(key).await,
-            Self::Local(store) => Ok(store.head(key)),
+            Self::Local(store) => {
+                let store = store.clone();
+                let key = key.to_string();
+                blocking("inspecting a mounted object", move || Ok(store.head(&key))).await
+            }
         }
     }
 
     pub async fn get(&self, key: &str) -> Result<Vec<u8>> {
         match self {
             Self::S3(store) => store.get(key).await,
-            Self::Local(store) => store.get(key),
+            Self::Local(store) => {
+                let store = store.clone();
+                let key = key.to_string();
+                blocking("reading a mounted object", move || store.get(&key)).await
+            }
         }
     }
 
@@ -67,23 +79,75 @@ impl ObjectStore {
     pub async fn put_file(&self, key: &str, path: &Path) -> Result<ObjectMeta> {
         match self {
             Self::S3(store) => store.put_file(key, path).await,
-            Self::Local(store) => store.put_file(key, path),
+            Self::Local(store) => {
+                let store = store.clone();
+                let key = key.to_string();
+                let path = path.to_path_buf();
+                blocking("writing a mounted object", move || {
+                    store.put_file(&key, &path)
+                })
+                .await
+            }
         }
     }
 
     pub async fn delete(&self, key: &str) -> Result<()> {
         match self {
             Self::S3(store) => store.delete(key).await,
-            Self::Local(store) => store.delete(key),
+            Self::Local(store) => {
+                let store = store.clone();
+                let key = key.to_string();
+                blocking("deleting a mounted object", move || store.delete(&key)).await
+            }
         }
     }
 
     pub async fn copy(&self, from: &str, to: &str) -> Result<()> {
         match self {
             Self::S3(store) => store.copy(from, to).await,
-            Self::Local(store) => store.copy(from, to),
+            Self::Local(store) => {
+                let store = store.clone();
+                let from = from.to_string();
+                let to = to.to_string();
+                blocking("copying a mounted object", move || store.copy(&from, &to)).await
+            }
         }
     }
+
+    /// Whether two listed objects hold the same bytes.
+    pub async fn same_object(&self, left: &ObjectMeta, right: &ObjectMeta) -> Result<bool> {
+        match self {
+            // S3 etags come from the object bytes, so matching etags and sizes
+            // identify the same content.
+            Self::S3(_) => Ok(left.etag == right.etag && left.size == right.size),
+            // A mounted etag is size plus modification time, which is not a
+            // content identity: a copy gets a new mtime, and unrelated files
+            // can share a timestamp tick. Compare the bytes instead.
+            Self::Local(store) => {
+                if left.size != right.size {
+                    return Ok(false);
+                }
+                let store = store.clone();
+                let left = left.key.clone();
+                let right = right.key.clone();
+                blocking("comparing mounted objects", move || {
+                    store.same_content(&left, &right)
+                })
+                .await
+            }
+        }
+    }
+}
+
+/// Run blocking filesystem work off the async runtime's worker threads.
+async fn blocking<T, F>(what: &'static str, work: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .with_context(|| format!("{what} task failed"))?
 }
 
 /// The S3 protocol adapter for a Hugging Face Storage Bucket.
@@ -346,7 +410,12 @@ impl LocalStore {
                     || wanted.starts_with(&dir_prefix)
                     || dir_prefix.starts_with(wanted)
                 {
-                    self.walk(&entry.path(), &key, wanted, objects)?;
+                    // A subdirectory can vanish or become unreadable between
+                    // listing and descending on a live mount; skip it instead
+                    // of failing the whole listing.
+                    if let Err(error) = self.walk(&entry.path(), &key, wanted, objects) {
+                        tracing::debug!(key, %error, "skipping unreadable mount directory");
+                    }
                 }
             } else if file_type.is_file() && key.starts_with(wanted) {
                 let metadata = match entry.metadata() {
@@ -386,10 +455,23 @@ impl LocalStore {
 
     fn put_file(&self, key: &str, source: &Path) -> Result<ObjectMeta> {
         let path = self.destination(key)?;
-        let staging = staging_path(&path);
-        copy_file(source, &staging)
-            .with_context(|| format!("copying {} to {}", source.display(), staging.display()))?;
-        self.commit(key, &staging, &path)
+        self.copy_into(key, &path, source)
+    }
+
+    /// Copy `source` into a hidden staging file beside `path`, then move it onto
+    /// the real key, so a failed or interrupted copy never leaves a partial
+    /// object under a real key.
+    fn copy_into(&self, key: &str, path: &Path, source: &Path) -> Result<ObjectMeta> {
+        let staging = staging_path(path);
+        if let Err(error) = copy_file(source, &staging) {
+            let _ = fs::remove_file(&staging);
+            return Err(anyhow!(
+                "copying {} to {}: {error}",
+                source.display(),
+                staging.display()
+            ));
+        }
+        self.commit(key, &staging, path)
     }
 
     /// The final path for `key`, with its parent directory created.
@@ -440,12 +522,46 @@ impl LocalStore {
 
     fn copy(&self, from: &str, to: &str) -> Result<()> {
         let from_path = self.path(from);
-        let to_path = self.path(to);
-        if let Some(parent) = to_path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        let to_path = self.destination(to)?;
+        if from_path == to_path {
+            return Ok(());
         }
-        copy_file(&from_path, &to_path).with_context(|| format!("copying {from} to {to}"))?;
+        self.copy_into(to, &to_path, &from_path)?;
         Ok(())
+    }
+
+    /// Whether two stored objects hold identical bytes, read in bounded chunks.
+    fn same_content(&self, left: &str, right: &str) -> Result<bool> {
+        let left_path = self.path(left);
+        let right_path = self.path(right);
+        if left_path == right_path {
+            return Ok(true);
+        }
+        let left_size = fs::metadata(&left_path)
+            .with_context(|| format!("inspecting {}", left_path.display()))?
+            .len();
+        let right_size = fs::metadata(&right_path)
+            .with_context(|| format!("inspecting {}", right_path.display()))?
+            .len();
+        if left_size != right_size {
+            return Ok(false);
+        }
+        let mut left_file = fs::File::open(&left_path)
+            .with_context(|| format!("opening {}", left_path.display()))?;
+        let mut right_file = fs::File::open(&right_path)
+            .with_context(|| format!("opening {}", right_path.display()))?;
+        let mut left_buffer = vec![0u8; COPY_BUFFER_BYTES];
+        let mut right_buffer = vec![0u8; COPY_BUFFER_BYTES];
+        loop {
+            let left_read = read_full(&mut left_file, &mut left_buffer)?;
+            let right_read = read_full(&mut right_file, &mut right_buffer)?;
+            if left_read != right_read || left_buffer[..left_read] != right_buffer[..right_read] {
+                return Ok(false);
+            }
+            if left_read == 0 {
+                return Ok(true);
+            }
+        }
     }
 }
 
@@ -478,6 +594,21 @@ fn copy_file(source: &Path, destination: &Path) -> std::io::Result<u64> {
     }
     writer.flush()?;
     Ok(copied)
+}
+
+/// Fill `buffer` from `reader` until it is full or the file ends, returning how
+/// many bytes were read.
+fn read_full(reader: &mut fs::File, buffer: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..])? {
+            0 => break,
+            read => filled += read,
+        }
+    }
+    Ok(filled)
 }
 
 /// A hidden sibling path to write an object through before renaming it into
@@ -583,6 +714,10 @@ impl Bucket {
     pub async fn copy(&self, from: &str, to: &str) -> Result<()> {
         self.store.copy(from, to).await
     }
+
+    pub async fn same_object(&self, left: &ObjectMeta, right: &ObjectMeta) -> Result<bool> {
+        self.store.same_object(left, right).await
+    }
 }
 
 #[cfg(test)]
@@ -667,5 +802,32 @@ mod tests {
         assert!(matches!(bucket.store, ObjectStore::Local(_)));
         // The bucket prefix does not apply to a mount.
         assert_eq!(bucket.key_for("book.pdf"), "book.pdf");
+    }
+
+    #[test]
+    fn copying_a_mounted_object_onto_itself_keeps_the_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(dir.path());
+        store.put("books/a.pdf", b"content").unwrap();
+
+        store.copy("books/a.pdf", "books/a.pdf").unwrap();
+        assert_eq!(store.get("books/a.pdf").unwrap(), b"content");
+    }
+
+    #[test]
+    fn mounted_content_comparison_ignores_the_modification_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(dir.path());
+        let original = store.put("a.pdf", b"same bytes").unwrap();
+        store.copy("a.pdf", "b.pdf").unwrap();
+        let copy = store.head("b.pdf").unwrap();
+        // The copy's mtime-derived etag can differ, but the bytes match.
+        assert!(store.same_content("a.pdf", "b.pdf").unwrap());
+
+        store.put("c.pdf", b"other byte").unwrap();
+        assert!(!store.same_content(&original.key, "c.pdf").unwrap());
+
+        // Objects that resolve to the same path are trivially equal.
+        assert!(store.same_content(&copy.key, "b.pdf").unwrap());
     }
 }
