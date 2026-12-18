@@ -32,9 +32,8 @@ impl GenesisApp {
                     StatusKind::Error => theme::danger().into(),
                 },
             ),
-            None => (t!("common.ready").into(), theme::muted()),
+            None => (t!("common.ready").into(), theme::success().into()),
         };
-        let has_status = self.status.is_some();
 
         StatusBar::new()
             .h(px(32.))
@@ -44,11 +43,7 @@ impl GenesisApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().size(px(5.)).rounded_full().bg(if has_status {
-                        color.opacity(0.8)
-                    } else {
-                        theme::faint()
-                    }))
+                    .child(div().size(px(5.)).rounded_full().bg(color.opacity(0.8)))
                     .child(div().text_color(color).child(text)),
             )
             .right(div().text_color(theme::faint()).child(hint.into()))

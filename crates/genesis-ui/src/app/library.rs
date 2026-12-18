@@ -118,6 +118,9 @@ impl GenesisApp {
             LibraryEvent::Problem(message) => {
                 self.set_status(self.message_text(&message), StatusKind::Error, cx);
             }
+            LibraryEvent::Tested(message) => {
+                self.set_status(self.message_text(&message), StatusKind::Success, cx);
+            }
             LibraryEvent::Progress { done, total, label } => {
                 self.status_sequence += 1;
                 self.status = Some(Status {

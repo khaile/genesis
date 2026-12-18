@@ -1,17 +1,19 @@
 //! Reader state transitions: page layout, rendering, selection, find, and the sidebar.
 
 use super::{
-    FindState, GenesisApp, MAX_ZOOM, MIN_ZOOM, READER_MIN_WIDTH, READER_PADDING, ReaderState,
-    SIDEBAR_WIDTH, Selection, SidebarTab, StatusKind, View, clamp_sidebar_width,
+    ExplainState, ExplainStatus, FindState, GenesisApp, MAX_ZOOM, MIN_ZOOM, READER_MIN_WIDTH,
+    READER_PADDING, ReaderState, SIDEBAR_WIDTH, Selection, SidebarTab, StatusKind, View,
+    clamp_sidebar_width,
 };
 use crate::fonts::FontConfig;
 use genesis_core::db::Document;
+use genesis_core::llm::{ExplainRequest, LlmConfig, explain};
 use genesis_pdf::page_layout::{DEFAULT_ASPECT, PageLayout};
 use genesis_pdf::pdf::{MAX_RENDER_WIDTH, RenderOutcome, SearchMatch};
 use genesis_pdf::text_flow::TextFlow;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    ClickEvent, ClipboardItem, Context, ScrollDelta, ScrollEvent, ScrollHandle, Window, px,
+    ClickEvent, ClipboardItem, Context, ScrollDelta, ScrollEvent, ScrollHandle, Window,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -79,6 +81,7 @@ impl GenesisApp {
             text: Arc::new(Vec::new()),
             selection: None,
             selecting: false,
+            explain: None,
             sidebar_tab: SidebarTab::Contents,
             show_sidebar: false,
             sidebar_width: SIDEBAR_WIDTH,
@@ -506,6 +509,126 @@ impl GenesisApp {
         cx.notify();
     }
 
+    pub(crate) fn on_explain_popup_click(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.explain_selection(cx);
+    }
+
+    /// Send the selected passage to the local model and show the answer in a
+    /// card next to it.
+    pub(crate) fn explain_selection(&mut self, cx: &mut Context<Self>) {
+        let Some((text, anchor, page, page_text)) = self.reader.as_ref().and_then(|reader| {
+            let selection = reader.selection?;
+            let (start, end) = selection.range();
+            let text = TextFlow::new(&reader.text).text(start, end);
+            if text.trim().is_empty() {
+                return None;
+            }
+            let glyph = reader.text.get(selection.head)?;
+            Some((text, glyph.rect, reader.page, reader_page_text(reader)))
+        }) else {
+            return;
+        };
+        self.start_explanation(text, anchor, page, page_text, cx);
+    }
+
+    /// Ask the model again for the passage already in the card.
+    pub(crate) fn retry_explanation(&mut self, cx: &mut Context<Self>) {
+        let Some((text, anchor, page, page_text)) = self.reader.as_ref().and_then(|reader| {
+            let explain = reader.explain.as_ref()?;
+            Some((
+                explain.text.clone(),
+                explain.anchor,
+                explain.page,
+                reader_page_text(reader),
+            ))
+        }) else {
+            return;
+        };
+        self.start_explanation(text, anchor, page, page_text, cx);
+    }
+
+    fn start_explanation(
+        &mut self,
+        text: String,
+        anchor: [f32; 4],
+        page: u32,
+        page_text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let config = LlmConfig::load(&self.prefs).unwrap_or_default();
+        if !config.is_configured() {
+            self.set_status(t!("reader.explain_not_configured"), StatusKind::Error, cx);
+            return;
+        }
+        let Some(document_title) = self
+            .reader
+            .as_ref()
+            .map(|reader| reader.document.title.clone())
+        else {
+            return;
+        };
+        self.explain_sequence += 1;
+        let request_id = self.explain_sequence;
+        if let Some(reader) = self.reader.as_mut() {
+            reader.explain = Some(ExplainState {
+                text: text.clone(),
+                page,
+                anchor,
+                request_id,
+                status: ExplainStatus::Loading,
+            });
+            // The explanation card replaces the selection popup.
+            reader.selection = None;
+            reader.selecting = false;
+        }
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    explain(
+                        &config,
+                        ExplainRequest {
+                            document_title: &document_title,
+                            passage: &text,
+                            page_text: &page_text,
+                        },
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(explain) = app
+                    .reader
+                    .as_mut()
+                    .and_then(|reader| reader.explain.as_mut())
+                    .filter(|explain| explain.request_id == request_id)
+                else {
+                    return;
+                };
+                explain.status = match result {
+                    Ok(answer) => ExplainStatus::Done(answer),
+                    Err(error) => ExplainStatus::Error(format!("{error:#}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Drop the explanation card.
+    pub(crate) fn clear_explanation(&mut self, cx: &mut Context<Self>) {
+        if let Some(reader) = self.reader.as_mut() {
+            reader.explain = None;
+        }
+        cx.notify();
+    }
+
     /// Show the find bar and focus its input.
     pub(crate) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(reader) = self.reader.as_mut() else {
@@ -685,66 +808,29 @@ impl GenesisApp {
                 return;
             };
             let now = Instant::now();
-            let previous_event = reader.last_scroll_event.replace(now);
-            // A turn is followed by the edge of the new page. Wait until that
-            // page has actually been scrolled away from the edge (or the
-            // gesture paused), so one flick cannot flip several pages, while
-            // a long gesture can still turn again after reading a page.
-            let paused = previous_event
-                .is_none_or(|event| now.duration_since(event) >= Duration::from_millis(220));
-            let delta_y = match event.delta {
-                ScrollDelta::Pixels(point) => f32::from(point.y),
-                ScrollDelta::Lines(point) => point.y * 40.0,
+            let since_event = reader
+                .last_scroll_event
+                .replace(now)
+                .map(|event| now.duration_since(event));
+            let since_turn = reader.last_scroll_turn.map(|last| now.duration_since(last));
+            let (delta_y, discrete) = match event.delta {
+                ScrollDelta::Pixels(point) => (f32::from(point.y), false),
+                ScrollDelta::Lines(point) => (point.y * 40.0, true),
             };
-            if delta_y == 0.0 {
-                return;
-            }
-            let offset = reader.scroll_handle.offset().y;
-            let max = reader.scroll_handle.max_offset().y;
-            // Judge the edge the scroll is heading for, so the page turns on
-            // the event that reaches it rather than one event later.
-            let projected = (offset + px(delta_y)).clamp(-max, px(0.));
-            let at_top = projected >= px(-1.);
-            let at_bottom = projected <= -max + px(1.);
-            let wants = if delta_y < 0.0 && at_bottom {
-                Some(1)
-            } else if delta_y > 0.0 && at_top {
-                Some(-1)
-            } else {
-                None
-            };
-            let continuing = wants == Some(reader.last_turn_direction);
-            let left_edge = !continuing
-                || paused
-                || match wants {
-                    // Only a page with real room to scroll can re-arm by being
-                    // traversed; a short page needs the gesture to pause.
-                    Some(1) => max > px(96.) && offset < px(-48.),
-                    Some(-1) => max > px(96.) && offset > -max + px(48.),
-                    _ => true,
-                };
-            let cooling_down = continuing
-                && reader
-                    .last_scroll_turn
-                    .is_some_and(|last| now.duration_since(last) < Duration::from_millis(150));
-            let turn = if left_edge && !cooling_down {
-                wants
-            } else {
-                None
-            };
+            let turn = decide_scroll_turn(ScrollTurnInput {
+                delta_y,
+                offset: f32::from(reader.scroll_handle.offset().y),
+                max: f32::from(reader.scroll_handle.max_offset().y),
+                since_event,
+                since_turn,
+                last_direction: reader.last_turn_direction,
+                discrete,
+            });
             if let Some(direction) = turn {
                 reader.last_scroll_turn = Some(now);
                 reader.last_turn_direction = direction;
             }
-            tracing::trace!(
-                delta_y,
-                offset = f32::from(offset),
-                max = f32::from(max),
-                at_top,
-                at_bottom,
-                ?turn,
-                "scroll"
-            );
+            tracing::trace!(delta_y, ?turn, "scroll");
             turn
         };
         if let Some(delta) = turn {
@@ -861,6 +947,83 @@ impl GenesisApp {
     }
 }
 
+/// The whole page's text in reading order, for the model's context.
+fn reader_page_text(reader: &ReaderState) -> String {
+    if reader.text.is_empty() {
+        return String::new();
+    }
+    TextFlow::new(&reader.text).text(0, reader.text.len() - 1)
+}
+
+/// One scroll event, reduced to what decides a page turn.
+#[derive(Clone, Copy, Debug)]
+struct ScrollTurnInput {
+    /// Vertical delta in pixels; negative scrolls down the page.
+    delta_y: f32,
+    /// Current scroll offset (negative once scrolled down).
+    offset: f32,
+    /// Largest offset the page allows.
+    max: f32,
+    /// Time since the previous scroll event.
+    since_event: Option<Duration>,
+    /// Time since the last page turn.
+    since_turn: Option<Duration>,
+    /// Direction of the last page turn: 1 forward, -1 backward, 0 none.
+    last_direction: i64,
+    /// A wheel notch (line delta) rather than a continuous scroll.
+    discrete: bool,
+}
+
+/// How long a wheel notch is debounced for, in case one notch arrives as
+/// several events.
+const WHEEL_DEBOUNCE: Duration = Duration::from_millis(50);
+/// A continuous scroll must pause this long after a turn before a short page
+/// turns again.
+const TURN_PAUSE: Duration = Duration::from_millis(120);
+/// A continuous scroll ignores turns for this long after one.
+const TURN_COOLDOWN: Duration = Duration::from_millis(80);
+/// Scroll room a page needs before traversing it re-arms the next turn.
+const REARM_SCROLL_ROOM: f32 = 96.0;
+
+/// Decide whether this scroll event turns a page, and which way.
+///
+/// A turn is followed by the edge of the new page, so one gesture must not
+/// flip several pages: after the first turn, a continuous scroll (trackpad
+/// momentum) waits until the new page is traversed or the gesture pauses. A
+/// wheel notch is a separate impulse, so it turns again right away.
+fn decide_scroll_turn(input: ScrollTurnInput) -> Option<i64> {
+    if input.delta_y == 0.0 {
+        return None;
+    }
+    // Judge the edge the scroll is heading for, so the page turns on the
+    // event that reaches it rather than one event later.
+    let projected = (input.offset + input.delta_y).clamp(-input.max, 0.0);
+    let wants = if input.delta_y < 0.0 && projected <= -input.max + 1.0 {
+        1
+    } else if input.delta_y > 0.0 && projected >= -1.0 {
+        -1
+    } else {
+        return None;
+    };
+    let continuing = wants == input.last_direction;
+    if input.discrete {
+        return (!continuing || input.since_turn.is_none_or(|since| since >= WHEEL_DEBOUNCE))
+            .then_some(wants);
+    }
+    let paused = input.since_event.is_none_or(|since| since >= TURN_PAUSE);
+    let left_edge = !continuing
+        || paused
+        || match wants {
+            // Only a page with real room to scroll can re-arm by being
+            // traversed; a short page needs the gesture to pause.
+            1 => input.max > REARM_SCROLL_ROOM && input.offset < -48.0,
+            -1 => input.max > REARM_SCROLL_ROOM && input.offset > -input.max + 48.0,
+            _ => true,
+        };
+    let cooling_down = continuing && input.since_turn.is_some_and(|since| since < TURN_COOLDOWN);
+    (left_edge && !cooling_down).then_some(wants)
+}
+
 fn visible_tile_range(reader: &ReaderState, viewport_height: f32) -> (u32, u32) {
     tile_range_for(
         &reader.layout,
@@ -907,8 +1070,90 @@ fn tile_range_for(
 
 #[cfg(test)]
 mod tests {
-    use super::tile_range_for;
+    use super::{ScrollTurnInput, decide_scroll_turn, tile_range_for};
     use genesis_pdf::page_layout::PageLayout;
+    use std::time::Duration;
+
+    fn turn_input() -> ScrollTurnInput {
+        ScrollTurnInput {
+            delta_y: -40.0,
+            offset: 0.0,
+            max: 0.0,
+            since_event: None,
+            since_turn: None,
+            last_direction: 0,
+            discrete: false,
+        }
+    }
+
+    #[test]
+    fn a_scroll_inside_the_page_does_not_turn() {
+        let input = ScrollTurnInput {
+            offset: -100.0,
+            max: 400.0,
+            ..turn_input()
+        };
+        assert_eq!(decide_scroll_turn(input), None);
+    }
+
+    #[test]
+    fn a_wheel_notch_turns_one_page_at_a_time() {
+        let mut input = ScrollTurnInput {
+            discrete: true,
+            ..turn_input()
+        };
+        assert_eq!(decide_scroll_turn(input), Some(1));
+        // One notch split into several events is debounced.
+        input.last_direction = 1;
+        input.since_turn = Some(Duration::from_millis(10));
+        assert_eq!(decide_scroll_turn(input), None);
+        // The next notch turns again.
+        input.since_turn = Some(Duration::from_millis(60));
+        assert_eq!(decide_scroll_turn(input), Some(1));
+    }
+
+    #[test]
+    fn trackpad_momentum_cannot_skip_pages() {
+        let mut input = turn_input();
+        assert_eq!(decide_scroll_turn(input), Some(1));
+        // Continuous momentum at the top of the next page stays latched.
+        input.last_direction = 1;
+        input.since_event = Some(Duration::from_millis(16));
+        input.since_turn = Some(Duration::from_millis(16));
+        assert_eq!(decide_scroll_turn(input), None);
+        // Once the gesture pauses, the next page can turn again.
+        input.since_event = Some(Duration::from_millis(150));
+        input.since_turn = Some(Duration::from_millis(150));
+        assert_eq!(decide_scroll_turn(input), Some(1));
+    }
+
+    #[test]
+    fn reaching_the_bottom_of_a_long_page_re_arms_the_turn() {
+        let mut input = ScrollTurnInput {
+            offset: -400.0,
+            max: 400.0,
+            ..turn_input()
+        };
+        assert_eq!(decide_scroll_turn(input), Some(1));
+        // Right after the turn the cooldown still holds.
+        input.last_direction = 1;
+        input.since_event = Some(Duration::from_millis(16));
+        input.since_turn = Some(Duration::from_millis(16));
+        assert_eq!(decide_scroll_turn(input), None);
+        // Traversing the new page re-arms without waiting for a pause.
+        input.since_turn = Some(Duration::from_millis(500));
+        assert_eq!(decide_scroll_turn(input), Some(1));
+    }
+
+    #[test]
+    fn scrolling_up_at_the_top_turns_back() {
+        let input = ScrollTurnInput {
+            delta_y: 40.0,
+            max: 400.0,
+            ..turn_input()
+        };
+        assert_eq!(decide_scroll_turn(input), Some(-1));
+    }
 
     #[test]
     fn visible_tile_range_follows_the_scroll_offset() {

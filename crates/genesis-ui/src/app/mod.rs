@@ -112,6 +112,8 @@ actions!(
         ToggleContentsPanel,
         /// Copy the current text selection.
         CopySelection,
+        /// Explain the current text selection with the local model.
+        ExplainSelection,
         /// Open the find bar.
         Find,
         /// Toggle full-screen mode.
@@ -158,6 +160,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("c", ToggleContentsPanel, Some(READER_CONTEXT)),
         KeyBinding::new("cmd-c", CopySelection, Some(READER_CONTEXT)),
         KeyBinding::new("ctrl-c", CopySelection, Some(READER_CONTEXT)),
+        KeyBinding::new("e", ExplainSelection, Some(READER_CONTEXT)),
         KeyBinding::new("cmd-f", Find, Some(READER_CONTEXT)),
         KeyBinding::new("ctrl-f", Find, Some(READER_CONTEXT)),
         KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
@@ -243,6 +246,8 @@ pub(crate) struct ReaderState {
     pub text: Arc<Vec<TextGlyph>>,
     pub selection: Option<Selection>,
     pub selecting: bool,
+    /// The last "explain this passage" request, shown in the sidebar.
+    pub explain: Option<ExplainState>,
     pub sidebar_tab: SidebarTab,
     pub show_sidebar: bool,
     /// Width of the sidebar when shown, in logical pixels.
@@ -254,6 +259,31 @@ pub(crate) struct ReaderState {
 pub(crate) enum SidebarTab {
     Contents,
     Bookmarks,
+}
+
+/// A passage sent to the local model, with the state of its answer.
+#[derive(Clone)]
+pub(crate) struct ExplainState {
+    /// The selected passage, kept so the card can quote it and retry.
+    pub text: String,
+    /// Page the passage was selected on; the card only shows on that page.
+    pub page: u32,
+    /// Glyph rectangle of the selection head in page fractions, used to
+    /// place the card next to the passage.
+    pub anchor: [f32; 4],
+    /// Sequence number of this request; older answers are ignored.
+    pub request_id: u64,
+    pub status: ExplainStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExplainStatus {
+    /// Waiting for the model.
+    Loading,
+    /// The model's explanation.
+    Done(String),
+    /// What went wrong, ready to show.
+    Error(String),
 }
 
 /// A text selection, stored as glyph indices into the page's text layer.
@@ -287,6 +317,14 @@ pub(crate) struct SettingsState {
     pub font_family: Entity<SelectState<SearchableVec<SharedString>>>,
     /// Keeps the font-family select wired to the app while Settings is open.
     pub _font_family_subscription: Subscription,
+    /// Local model server endpoint (OpenAI-compatible base URL).
+    pub llm_endpoint: Entity<InputState>,
+    /// Model name the local server knows.
+    pub llm_model: Entity<InputState>,
+    /// Optional bearer token for the local server.
+    pub llm_api_key: Entity<InputState>,
+    /// A local model connection test is running.
+    pub llm_testing: bool,
     /// Check for updates automatically (edited here, applied on save).
     pub auto_check_updates: bool,
 }
@@ -321,6 +359,8 @@ pub struct GenesisApp {
     pub(crate) sync_running: bool,
     focus_handle: FocusHandle,
     generation: u64,
+    /// Bumped per explain request so late answers are dropped.
+    explain_sequence: u64,
     status_sequence: u64,
     toast_sequence: u64,
 }
@@ -427,6 +467,7 @@ impl GenesisApp {
             sync_running: false,
             focus_handle: cx.focus_handle(),
             generation: 0,
+            explain_sequence: 0,
             status_sequence: 0,
             toast_sequence: 0,
         };
@@ -659,6 +700,7 @@ impl Render for GenesisApp {
             .on_action(cx.listener(Self::handle_toggle_bookmarks_panel))
             .on_action(cx.listener(Self::handle_toggle_contents_panel))
             .on_action(cx.listener(Self::handle_copy_selection))
+            .on_action(cx.listener(Self::handle_explain_selection))
             .on_action(cx.listener(Self::handle_find))
             .on_action(cx.listener(Self::handle_open_file))
             .on_action(cx.listener(Self::handle_open_settings))
