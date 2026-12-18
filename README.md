@@ -8,7 +8,7 @@ A quiet, local-first PDF reader built with [GPUI Kit](https://gpui-kit.com) on
 [GPUI](https://gpui.rs), SQLite, and optional Hugging Face Storage Bucket sync.
 macOS and Linux, on x86_64 and arm64.
 
-![reader-screen](assets/docs/reader.png)
+![reader-screen](assets/docs/reader-screen.png)
 
 ## Features
 
