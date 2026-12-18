@@ -45,10 +45,10 @@ impl GenesisApp {
         } = explain;
 
         let width = MAX_WIDTH.min((display.width - 16.0).max(160.0));
-        let [x0, y0, _, y1] = anchor;
-        let anchor_top = y0 * display.height;
-        let anchor_bottom = y1 * display.height;
-        let left = (x0 * display.width).clamp(8.0, (display.width - width - 8.0).max(8.0));
+        let anchor_top = anchor.top_left_y * display.height;
+        let anchor_bottom = anchor.bottom_right_y * display.height;
+        let left =
+            (anchor.top_left_x * display.width).clamp(8.0, (display.width - width - 8.0).max(8.0));
         let below = anchor_bottom + GAP;
         let space_below = display.height - below - GAP;
         let space_above = anchor_top - 2.0 * GAP;

@@ -166,20 +166,20 @@ impl GenesisApp {
                 const GAP: f32 = 4.0;
                 // Sit next to the end of the selection: to the right of the
                 // cursor when there is room, otherwise to its left.
-                let right = glyph.rect[2] * display.width + GAP;
+                let right = glyph.rect.bottom_right_x * display.width + GAP;
                 let left = if right + POPUP_WIDTH <= display.width - 8.0 {
                     right
                 } else {
-                    (glyph.rect[0] * display.width - POPUP_WIDTH - GAP)
+                    (glyph.rect.top_left_x * display.width - POPUP_WIDTH - GAP)
                         .clamp(8.0, (display.width - POPUP_WIDTH - 8.0).max(8.0))
                 };
                 // Hover just above the line, or just below it when the
                 // selection starts at the top of the page.
-                let above = glyph.rect[1] * display.height - POPUP_HEIGHT - GAP;
+                let above = glyph.rect.top_left_y * display.height - POPUP_HEIGHT - GAP;
                 let top = if above >= 8.0 {
                     above
                 } else {
-                    (glyph.rect[3] * display.height + GAP)
+                    (glyph.rect.bottom_right_y * display.height + GAP)
                         .min((display.height - POPUP_HEIGHT - 8.0).max(8.0))
                 };
                 page_column = page_column.child(

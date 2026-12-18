@@ -11,6 +11,7 @@ use genesis_core::llm::{ExplainRequest, LlmConfig, explain};
 use genesis_pdf::page_layout::{DEFAULT_ASPECT, PageLayout};
 use genesis_pdf::pdf::{MAX_RENDER_WIDTH, RenderOutcome, SearchMatch};
 use genesis_pdf::text_flow::TextFlow;
+use genesis_pdf::text_layer::PageRect;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     ClickEvent, ClipboardItem, Context, ScrollDelta, ScrollEvent, ScrollHandle, Window,
@@ -556,7 +557,7 @@ impl GenesisApp {
     fn start_explanation(
         &mut self,
         text: String,
-        anchor: [f32; 4],
+        anchor: PageRect,
         page: u32,
         page_text: String,
         cx: &mut Context<Self>,

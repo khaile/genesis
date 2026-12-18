@@ -8,7 +8,7 @@ use gpui_kit::{
     prelude::*, px, size,
 };
 
-use genesis_pdf::text_layer::TextGlyph;
+use genesis_pdf::text_layer::{PageRect, TextGlyph};
 
 use crate::{app::GenesisApp, theme};
 
@@ -85,43 +85,41 @@ fn paint_glyph_range(
 ) {
     let width = f32::from(bounds.size.width);
     let height = f32::from(bounds.size.height);
-    let mut runs: Vec<[f32; 4]> = Vec::new();
+    let mut runs: Vec<PageRect> = Vec::new();
 
     for glyph in range.glyphs(glyphs) {
-        let center = (glyph.rect[1] + glyph.rect[3]) / 2.0;
+        let center = (glyph.rect.top_left_y + glyph.rect.bottom_right_y) / 2.0;
         if !tile.contains(center) {
             continue;
         }
 
-        let [x0, y0, x1, y1] = glyph.rect;
+        let rect = glyph.rect;
         if let Some(run) = runs.last_mut() {
-            let same_line = y0 < run[3] && y1 > run[1];
-            let gap = x0 - run[2];
+            let same_line =
+                rect.top_left_y < run.bottom_right_y && rect.bottom_right_y > run.top_left_y;
+            let gap = rect.top_left_x - run.bottom_right_x;
             // Bridge spaces inside a line, but not a column gutter.
-            let bridge = (run[3] - run[1]).max(y1 - y0);
+            let bridge = run.height().max(rect.height());
 
             if same_line && gap <= bridge {
-                run[0] = run[0].min(x0);
-                run[1] = run[1].min(y0);
-                run[2] = run[2].max(x1);
-                run[3] = run[3].max(y1);
+                *run = run.union(rect);
 
                 continue;
             }
         }
 
-        runs.push([x0, y0, x1, y1]);
+        runs.push(rect);
     }
 
-    for [x0, y0, x1, y1] in runs {
-        let top = tile.local(y0);
-        let bottom = tile.local(y1);
+    for run in runs {
+        let top = tile.local(run.top_left_y);
+        let bottom = tile.local(run.bottom_right_y);
         let origin = point(
-            bounds.left() + px(x0 * width),
+            bounds.left() + px(run.top_left_x * width),
             bounds.top() + px(top * height),
         );
 
-        let quad_size = size(px((x1 - x0) * width), px((bottom - top) * height));
+        let quad_size = size(px(run.width() * width), px((bottom - top) * height));
         window.paint_quad(fill(Bounds::new(origin, quad_size), color));
     }
 }
@@ -219,7 +217,8 @@ pub(super) fn selectable_page(
                     reader.selecting
                         && reader.selection.is_some_and(|selection| {
                             move_glyphs.get(selection.anchor).is_none_or(|glyph| {
-                                let center = (glyph.rect[1] + glyph.rect[3]) / 2.0;
+                                let center =
+                                    (glyph.rect.top_left_y + glyph.rect.bottom_right_y) / 2.0;
                                 tile.contains(center)
                             })
                         })
@@ -272,7 +271,7 @@ fn hit_test(
     let mut best: Option<(usize, f32)> = None;
     for (index, glyph) in glyphs.iter().enumerate() {
         if glyph.contains(x, y) {
-            let area = (glyph.rect[2] - glyph.rect[0]) * (glyph.rect[3] - glyph.rect[1]);
+            let area = glyph.rect.width() * glyph.rect.height();
             if best.is_none_or(|(_, best_area)| area < best_area) {
                 best = Some((index, area));
             }
@@ -298,10 +297,10 @@ fn hit_test(
 fn glyph_distance(glyph: &TextGlyph, x: f32, y: f32) -> f32 {
     let (center_x, center_y) = glyph.center();
 
-    let horizontal = if x < glyph.rect[0] {
-        glyph.rect[0] - x
-    } else if x > glyph.rect[2] {
-        x - glyph.rect[2]
+    let horizontal = if x < glyph.rect.top_left_x {
+        glyph.rect.top_left_x - x
+    } else if x > glyph.rect.bottom_right_x {
+        x - glyph.rect.bottom_right_x
     } else {
         0.0
     };

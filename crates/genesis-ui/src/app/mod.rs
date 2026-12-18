@@ -45,7 +45,7 @@ use genesis_core::{
 use genesis_pdf::{
     page_layout::PageLayout,
     pdf::{PdfEvents, PdfRenderer, SearchMatch},
-    text_layer::TextGlyph,
+    text_layer::{PageRect, TextGlyph},
     thumbnails::ThumbnailEvents,
     toc::TocEntry,
 };
@@ -276,7 +276,7 @@ pub(crate) struct ExplainState {
     pub page: u32,
     /// Glyph rectangle of the selection head in page fractions, used to
     /// place the card next to the passage.
-    pub anchor: [f32; 4],
+    pub anchor: PageRect,
     /// Sequence number of this request; older answers are ignored.
     pub request_id: u64,
     pub status: ExplainStatus,
