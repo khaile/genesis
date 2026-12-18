@@ -2292,26 +2292,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "genesis-bench"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "genesis-core",
- "genesis-pdf",
- "genesis-ui",
- "gpui-kit",
- "hayro",
- "image",
- "libc",
- "memmap2",
- "sha2 0.11.3",
- "tempfile",
- "tokio",
- "ureq",
- "vello_cpu",
-]
-
-[[package]]
 name = "genesis-core"
 version = "0.1.10"
 dependencies = [
@@ -2348,6 +2328,26 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "vello_cpu",
+]
+
+[[package]]
+name = "genesis-profile"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "genesis-core",
+ "genesis-pdf",
+ "genesis-ui",
+ "gpui-kit",
+ "hayro",
+ "image",
+ "libc",
+ "memmap2",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "ureq",
  "vello_cpu",
 ]
 

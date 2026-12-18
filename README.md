@@ -62,7 +62,7 @@ The project is a Cargo workspace:
 - `crates/genesis-core` – documents, library state, preferences, and bucket
   sync.
 - `crates/genesis-pdf` – page layout, rendering, text, and covers.
-- `crates/genesis-bench` – before/after memory benchmarks.
+- `crates/genesis-profile` – before/after memory profiles.
 
 Use `cargo nextest run --workspace` to run every crate's tests.
 
@@ -79,12 +79,12 @@ sudo apt install build-essential clang pkg-config \
   libvulkan-dev
 ```
 
-## Memory benchmarks
+## Memory profiling
 
-Run the before/after comparison in release mode:
+Run the before/after memory profile in release mode:
 
 ```sh
-cargo bench -p genesis-bench
+cargo run --release -p genesis-profile
 ```
 
 Each scenario runs its pre-optimization implementation (`before`) and the

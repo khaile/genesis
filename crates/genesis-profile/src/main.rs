@@ -1,4 +1,4 @@
-//! Before/after memory benchmarks for Genesis.
+//! Before/after memory profiles for Genesis.
 //!
 //! Every scenario runs twice in a fresh child process: `before` freezes the
 //! pre-optimization implementation (whole-file import and mount buffers,
@@ -34,7 +34,7 @@ use genesis_pdf::{
     pdf::{PdfRenderer, RenderOutcome},
     text_layer::{TextGlyph, extract_text},
 };
-use genesis_ui::bench_hooks::fetch_update_to_file;
+use genesis_ui::profile_hooks::fetch_update_to_file;
 use gpui_kit::RenderImage;
 use hayro::{
     RenderCache, RenderSettings,
@@ -58,12 +58,12 @@ const TEXT_LINES: usize = 60;
 const TEXT_CHARS: usize = 120;
 /// Render width used while walking the text-cache fixture.
 const TEXT_RENDER_WIDTH: u32 = 64;
-/// Render width used for the tile pixel-conversion benchmark.
+/// Render width used for the tile pixel-conversion profile.
 const RENDER_WIDTH: u32 = 1600;
 /// Same ceiling the updater applies to a downloaded release archive.
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
-/// One benchmark scenario.
+/// One profile scenario.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scenario {
     Import,
@@ -142,12 +142,12 @@ struct Summary {
     elapsed: Duration,
 }
 
-/// Run the before/after memory benchmarks.
+/// Run the before/after memory profiles.
 ///
-/// With `GENESIS_BENCH_CHILD` set, this executes one child scenario. Otherwise
+/// With `GENESIS_PROFILE_CHILD` set, this executes one child scenario. Otherwise
 /// it prepares synthetic fixtures and prints the comparison table.
-pub fn run() -> Result<()> {
-    if env::var_os("GENESIS_BENCH_CHILD").is_some() {
+fn run() -> Result<()> {
+    if env::var_os("GENESIS_PROFILE_CHILD").is_some() {
         return run_child();
     }
     run_parent()
@@ -155,7 +155,7 @@ pub fn run() -> Result<()> {
 
 fn run_parent() -> Result<()> {
     let (runs, selected) = parse_args()?;
-    let temp = tempfile::tempdir().context("creating benchmark fixture directory")?;
+    let temp = tempfile::tempdir().context("creating profile fixture directory")?;
     let root = temp.path();
     let large_pdf = root.join("large.pdf");
     write_large_pdf(&large_pdf, LARGE_BYTES)?;
@@ -168,7 +168,7 @@ fn run_parent() -> Result<()> {
     write_text_pdf(&root.join("text.pdf"), TEXT_PAGES, TEXT_LINES, TEXT_CHARS)?;
     write_render_pdf(&root.join("render.pdf"))?;
     let work_root = root.join("work");
-    std::fs::create_dir(&work_root).context("creating benchmark work directory")?;
+    std::fs::create_dir(&work_root).context("creating profile work directory")?;
 
     let server = if selected.is_none() || selected == Some(Scenario::UpdateDownload) {
         Some(HttpServer::start(&large_pdf)?)
@@ -179,7 +179,7 @@ fn run_parent() -> Result<()> {
         .as_ref()
         .map_or_else(String::new, |server| server.url.clone());
 
-    println!("Genesis memory benchmarks (peak RSS per isolated process)");
+    println!("Genesis memory profiles (peak RSS per isolated process)");
     println!(
         "  fixtures: large.pdf {:.1} MiB, text.pdf {TEXT_PAGES} pages x {} glyphs, render.pdf {RENDER_WIDTH}px wide",
         LARGE_BYTES as f64 / (1024.0 * 1024.0),
@@ -242,10 +242,9 @@ fn parse_args() -> Result<(usize, Option<Scenario>)> {
                     Scenario::parse(&value).ok_or_else(|| anyhow!("unknown scenario: {value}"))?,
                 );
             }
-            "--bench" => {}
             "--help" | "-h" => {
                 println!(
-                    "Usage: cargo bench -p genesis-bench -- [--runs N] [--scenario NAME]\n\
+                    "Usage: cargo run --release -p genesis-profile -- [--runs N] [--scenario NAME]\n\
                      Scenarios: import, sync-mount, update-download, text-cache, render-copy"
                 );
                 std::process::exit(0);
@@ -308,15 +307,15 @@ fn spawn_child(
 ) -> Result<Measurement> {
     let work = work_root.join(format!("{}-{}-{run}", scenario.name(), mode.name()));
     std::fs::create_dir_all(&work).context("creating child work directory")?;
-    let exe = env::current_exe().context("locating benchmark executable")?;
+    let exe = env::current_exe().context("locating profile executable")?;
     let output = Command::new(exe)
         .env(
-            "GENESIS_BENCH_CHILD",
+            "GENESIS_PROFILE_CHILD",
             format!("{}:{}", scenario.name(), mode.name()),
         )
-        .env("GENESIS_BENCH_ROOT", root)
-        .env("GENESIS_BENCH_WORK", &work)
-        .env("GENESIS_BENCH_URL", url)
+        .env("GENESIS_PROFILE_ROOT", root)
+        .env("GENESIS_PROFILE_WORK", &work)
+        .env("GENESIS_PROFILE_URL", url)
         .output()
         .with_context(|| format!("spawning {} {} child", scenario.name(), mode.name()))?;
     if !output.status.success() {
@@ -336,8 +335,8 @@ fn parse_metrics(stdout: &str) -> Result<Measurement> {
     let line = stdout
         .lines()
         .rev()
-        .find(|line| line.starts_with("BENCH_METRICS "))
-        .ok_or_else(|| anyhow!("child produced no BENCH_METRICS line"))?;
+        .find(|line| line.starts_with("PROFILE_METRICS "))
+        .ok_or_else(|| anyhow!("child produced no PROFILE_METRICS line"))?;
     let mut peak_rss = None;
     let mut elapsed_ns = None;
     let mut checksum = None;
@@ -364,14 +363,14 @@ fn parse_metrics(stdout: &str) -> Result<Measurement> {
 }
 
 fn run_child() -> Result<()> {
-    let spec = env::var("GENESIS_BENCH_CHILD").context("missing GENESIS_BENCH_CHILD")?;
+    let spec = env::var("GENESIS_PROFILE_CHILD").context("missing GENESIS_PROFILE_CHILD")?;
     let (scenario, mode) = spec.split_once(':').context("invalid child scenario")?;
     let scenario =
         Scenario::parse(scenario).ok_or_else(|| anyhow!("unknown scenario: {scenario}"))?;
     let mode = Mode::parse(mode).ok_or_else(|| anyhow!("unknown mode: {mode}"))?;
-    let root = PathBuf::from(env::var_os("GENESIS_BENCH_ROOT").context("missing fixture root")?);
-    let work = PathBuf::from(env::var_os("GENESIS_BENCH_WORK").context("missing work dir")?);
-    let url = env::var("GENESIS_BENCH_URL").unwrap_or_default();
+    let root = PathBuf::from(env::var_os("GENESIS_PROFILE_ROOT").context("missing fixture root")?);
+    let work = PathBuf::from(env::var_os("GENESIS_PROFILE_WORK").context("missing work dir")?);
+    let url = env::var("GENESIS_PROFILE_URL").unwrap_or_default();
     std::fs::create_dir_all(&work).context("creating work directory")?;
 
     let started = Instant::now();
@@ -390,7 +389,7 @@ fn run_child() -> Result<()> {
     let elapsed = started.elapsed();
     let peak_rss = peak_rss_bytes();
     println!(
-        "BENCH_METRICS peak_rss={peak_rss} elapsed_ns={} checksum={checksum}",
+        "PROFILE_METRICS peak_rss={peak_rss} elapsed_ns={} checksum={checksum}",
         elapsed.as_nanos()
     );
     Ok(())
@@ -453,7 +452,7 @@ fn hash_glyphs(hasher: &mut Sha256, glyphs: &[TextGlyph]) {
 }
 
 // ---------------------------------------------------------------------------
-// Import benchmark
+// Import profile
 // ---------------------------------------------------------------------------
 
 fn import_before(root: &Path, work: &Path) -> Result<String> {
@@ -482,7 +481,7 @@ fn import_after(root: &Path, work: &Path) -> Result<String> {
     )?;
     let document = library
         .import_file(&root.join("large.pdf"))
-        .context("importing benchmark PDF")?;
+        .context("importing profile PDF")?;
     Ok(format!(
         "{}:{}:{:?}",
         document.id, document.size_bytes, document.page_count
@@ -490,7 +489,7 @@ fn import_after(root: &Path, work: &Path) -> Result<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Mounted bucket sync benchmark
+// Mounted bucket sync profile
 // ---------------------------------------------------------------------------
 
 fn sync_mount_before(root: &Path) -> Result<String> {
@@ -548,10 +547,10 @@ fn sync_mount_after(root: &Path, work: &Path) -> Result<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Update download benchmark
+// Update download profile
 // ---------------------------------------------------------------------------
 
-fn bench_http_agent() -> ureq::Agent {
+fn profile_http_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(600)))
         .build();
@@ -559,7 +558,7 @@ fn bench_http_agent() -> ureq::Agent {
 }
 
 fn update_before(work: &Path, url: &str) -> Result<String> {
-    let agent = bench_http_agent();
+    let agent = profile_http_agent();
     let mut response = agent
         .get(url)
         .call()
@@ -592,13 +591,13 @@ fn update_after(work: &Path, url: &str) -> Result<String> {
 }
 
 // ---------------------------------------------------------------------------
-// PDF text cache benchmark
+// PDF text cache profile
 // ---------------------------------------------------------------------------
 
 fn text_cache_before(root: &Path) -> Result<String> {
     let path = root.join("text.pdf");
     let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-    // SAFETY: the benchmark fixture is immutable for the lifetime of the map.
+    // SAFETY: the profile fixture is immutable for the lifetime of the map.
     let mmap = unsafe { memmap2::Mmap::map(&file) }.context("mapping text fixture")?;
     let pdf = Pdf::new(Arc::new(mmap)).map_err(|error| anyhow!("parsing PDF: {error}"))?;
     let pages = pdf.pages();
@@ -655,7 +654,7 @@ fn text_cache_after(root: &Path) -> Result<String> {
         .context("creating tokio runtime")?;
     let (renderer, mut events) = PdfRenderer::start();
     runtime.block_on(async move {
-        renderer.open("bench", path, 1);
+        renderer.open("profile", path, 1);
         let page_count = loop {
             match events
                 .next()
@@ -670,7 +669,7 @@ fn text_cache_after(root: &Path) -> Result<String> {
         let mut glyph_count = 0usize;
         let mut digest = Sha256::new();
         for page in 0..page_count {
-            renderer.render("bench", 1, page, TEXT_RENDER_WIDTH, 0);
+            renderer.render("profile", 1, page, TEXT_RENDER_WIDTH, 0);
             loop {
                 match events
                     .next()
@@ -699,13 +698,13 @@ fn text_cache_after(root: &Path) -> Result<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Tile pixel conversion benchmark
+// Tile pixel conversion profile
 // ---------------------------------------------------------------------------
 
 fn render_copy_before(root: &Path) -> Result<String> {
     let path = root.join("render.pdf");
     let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-    // SAFETY: the benchmark fixture is immutable for the lifetime of the map.
+    // SAFETY: the profile fixture is immutable for the lifetime of the map.
     let mmap = unsafe { memmap2::Mmap::map(&file) }.context("mapping render fixture")?;
     let pdf = Pdf::new(Arc::new(mmap)).map_err(|error| anyhow!("parsing PDF: {error}"))?;
     let pages = pdf.pages();
@@ -743,7 +742,7 @@ fn render_copy_after(root: &Path) -> Result<String> {
         .context("creating tokio runtime")?;
     let (renderer, mut events) = PdfRenderer::start();
     runtime.block_on(async move {
-        renderer.open("bench", path, 1);
+        renderer.open("profile", path, 1);
         loop {
             match events
                 .next()
@@ -755,7 +754,7 @@ fn render_copy_after(root: &Path) -> Result<String> {
                 _ => {}
             }
         }
-        renderer.render("bench", 1, 0, RENDER_WIDTH, 0);
+        renderer.render("profile", 1, 0, RENDER_WIDTH, 0);
         loop {
             match events
                 .next()
@@ -838,7 +837,7 @@ fn old_render_image_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Ar
 }
 
 // ---------------------------------------------------------------------------
-// Local HTTP server for the update download benchmark
+// Local HTTP server for the update download profile
 // ---------------------------------------------------------------------------
 
 struct HttpServer {
@@ -849,35 +848,35 @@ struct HttpServer {
 
 impl HttpServer {
     fn start(path: &Path) -> Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).context("binding benchmark server")?;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).context("binding profile server")?;
         listener
             .set_nonblocking(true)
-            .context("configuring benchmark server")?;
+            .context("configuring profile server")?;
         let address = listener
             .local_addr()
-            .context("reading benchmark server address")?;
+            .context("reading profile server address")?;
         let path = path.to_path_buf();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
         let handle = thread::Builder::new()
-            .name("genesis-bench-http".to_string())
+            .name("genesis-profile-http".to_string())
             .spawn(move || -> Result<()> {
                 while !stop_thread.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             if let Err(error) = serve_connection(stream, &path) {
-                                eprintln!("benchmark HTTP server error: {error:#}");
+                                eprintln!("profile HTTP server error: {error:#}");
                             }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(2));
                         }
-                        Err(error) => return Err(error).context("accepting benchmark request"),
+                        Err(error) => return Err(error).context("accepting profile request"),
                     }
                 }
                 Ok(())
             })
-            .context("spawning benchmark HTTP server")?;
+            .context("spawning profile HTTP server")?;
         Ok(Self {
             url: format!("http://{address}/payload"),
             stop,
@@ -894,7 +893,7 @@ impl HttpServer {
         if let Some(handle) = self.handle.take() {
             match handle.join() {
                 Ok(result) => result?,
-                Err(_) => bail!("benchmark HTTP server thread panicked"),
+                Err(_) => bail!("profile HTTP server thread panicked"),
             }
         }
         Ok(())
@@ -922,7 +921,7 @@ fn serve_connection(mut stream: TcpStream, path: &Path) -> Result<()> {
         }
         request.extend_from_slice(&buffer[..read]);
         if request.len() > 16 * 1024 {
-            bail!("benchmark HTTP request too large");
+            bail!("profile HTTP request too large");
         }
     }
     let length = std::fs::metadata(path)?.len();
@@ -1075,4 +1074,11 @@ fn write_pdf_objects(path: &Path, objects: &[String]) -> Result<()> {
         .as_bytes(),
     );
     std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("{error:#}");
+        std::process::exit(1);
+    }
 }

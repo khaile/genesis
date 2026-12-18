@@ -7,8 +7,8 @@ publish = false
 description = "The GPUI application layer for Genesis"
 
 [features]
-# Exposes the update downloader to the benchmark crate.
-bench-hooks = []
+# Exposes the update downloader to the memory profile crate.
+profile-hooks = []
 
 [dependencies]
 anyhow.workspace = true

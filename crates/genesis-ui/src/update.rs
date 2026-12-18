@@ -500,8 +500,8 @@ fn fetch_text(agent: &ureq::Agent, url: &str) -> Result<String> {
 
 /// Stream a download to `path` in chunks, hashing and reporting progress as
 /// it goes, and return the content's SHA-256 hex digest.
-#[cfg(feature = "bench-hooks")]
-pub(crate) fn bench_fetch_to_file(url: &str, path: &Path) -> Result<String> {
+#[cfg(feature = "profile-hooks")]
+pub(crate) fn profile_fetch_to_file(url: &str, path: &Path) -> Result<String> {
     fetch_to_file(&http_agent(), url, path, |_, _| {})
 }
 

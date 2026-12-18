@@ -1,24 +1,20 @@
 [package]
-name = "genesis-bench"
+name = "genesis-profile"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Before/after memory benchmarks for Genesis"
+description = "Before/after memory profiles for Genesis"
 
-[lib]
-path = "src/lib.rs"
-bench = false
-
-[[bench]]
-name = "memory"
-harness = false
+[[bin]]
+name = "genesis-profile"
+path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
 genesis-core = { path = "../genesis-core" }
 genesis-pdf = { path = "../genesis-pdf" }
-genesis-ui = { path = "../genesis-ui", features = ["bench-hooks"] }
+genesis-ui = { path = "../genesis-ui", features = ["profile-hooks"] }
 gpui-kit.workspace = true
 hayro.workspace = true
 image.workspace = true
