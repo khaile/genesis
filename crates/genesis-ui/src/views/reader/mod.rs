@@ -77,8 +77,7 @@ impl GenesisApp {
                 })
                 .unwrap_or_default(),
         };
-        let display_width = reader.display_width;
-        let display_height = reader.display_height;
+        let display = reader.display;
         let loading = reader.loading;
         let error = reader.error.clone();
         let bookmarks = reader.bookmarks.clone();
@@ -91,13 +90,13 @@ impl GenesisApp {
 
         let viewport = f32::from(window.bounds().size.width);
         let page_area_width = self.page_area_width(viewport);
-        let placeholder_width = if display_width > 0.0 {
-            display_width
+        let placeholder_width = if display.width > 0.0 {
+            display.width
         } else {
             page_area_width * zoom
         };
-        let placeholder_height = if display_height > 0.0 {
-            display_height
+        let placeholder_height = if display.height > 0.0 {
+            display.height
         } else {
             placeholder_width * 1.32
         };
@@ -133,12 +132,12 @@ impl GenesisApp {
         } else if !spans.is_empty() {
             let mut column = div().flex().flex_col();
             for (index, (top, bottom)) in spans.iter().enumerate() {
-                let tile_height = (display_height * (bottom - top)).max(1.0);
+                let tile_height = (display.height * (bottom - top)).max(1.0);
                 match tiles.get(index).and_then(|tile| tile.clone()) {
                     Some(image) => {
                         column = column.child(selectable_page(
                             image,
-                            display_width,
+                            display.width,
                             tile_height,
                             text.clone(),
                             marks.clone(),
@@ -147,7 +146,7 @@ impl GenesisApp {
                         ));
                     }
                     None => {
-                        let mut cell = div().w(px(display_width)).h(px(tile_height)).bg(white());
+                        let mut cell = div().w(px(display.width)).h(px(tile_height)).bg(white());
                         if loading && index == 0 {
                             cell = cell
                                 .flex()
@@ -167,21 +166,21 @@ impl GenesisApp {
                 const GAP: f32 = 4.0;
                 // Sit next to the end of the selection: to the right of the
                 // cursor when there is room, otherwise to its left.
-                let right = glyph.rect[2] * display_width + GAP;
-                let left = if right + POPUP_WIDTH <= display_width - 8.0 {
+                let right = glyph.rect[2] * display.width + GAP;
+                let left = if right + POPUP_WIDTH <= display.width - 8.0 {
                     right
                 } else {
-                    (glyph.rect[0] * display_width - POPUP_WIDTH - GAP)
-                        .clamp(8.0, (display_width - POPUP_WIDTH - 8.0).max(8.0))
+                    (glyph.rect[0] * display.width - POPUP_WIDTH - GAP)
+                        .clamp(8.0, (display.width - POPUP_WIDTH - 8.0).max(8.0))
                 };
                 // Hover just above the line, or just below it when the
                 // selection starts at the top of the page.
-                let above = glyph.rect[1] * display_height - POPUP_HEIGHT - GAP;
+                let above = glyph.rect[1] * display.height - POPUP_HEIGHT - GAP;
                 let top = if above >= 8.0 {
                     above
                 } else {
-                    (glyph.rect[3] * display_height + GAP)
-                        .min((display_height - POPUP_HEIGHT - 8.0).max(8.0))
+                    (glyph.rect[3] * display.height + GAP)
+                        .min((display.height - POPUP_HEIGHT - 8.0).max(8.0))
                 };
                 page_column = page_column.child(
                     div()
@@ -214,12 +213,7 @@ impl GenesisApp {
                 );
             }
             if let Some(explain) = explain.filter(|explain| explain.page == page) {
-                page_column = page_column.child(self.explain_card(
-                    explain,
-                    display_width,
-                    display_height,
-                    cx,
-                ));
+                page_column = page_column.child(self.explain_card(explain, display, cx));
             }
             div()
                 .flex()
@@ -263,7 +257,7 @@ impl GenesisApp {
         };
 
         let scroll_handle = reader.scroll_handle.clone();
-        let needs_h_scroll = display_width > page_area_width + 0.5;
+        let needs_h_scroll = display.width > page_area_width + 0.5;
         let page_scroll = div()
             .id(scroll_id)
             .flex_1()

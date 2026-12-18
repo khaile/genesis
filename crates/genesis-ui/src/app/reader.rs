@@ -1,9 +1,9 @@
 //! Reader state transitions: page layout, rendering, selection, find, and the sidebar.
 
 use super::{
-    ExplainState, ExplainStatus, FindState, GenesisApp, MAX_ZOOM, MIN_ZOOM, READER_MIN_WIDTH,
-    READER_PADDING, ReaderState, SIDEBAR_WIDTH, Selection, SidebarTab, StatusKind, View,
-    clamp_sidebar_width,
+    ExplainState, ExplainStatus, FindState, GenesisApp, MAX_ZOOM, MIN_ZOOM, PageSize,
+    READER_MIN_WIDTH, READER_PADDING, ReaderState, SIDEBAR_WIDTH, Selection, SidebarTab,
+    StatusKind, View, clamp_sidebar_width,
 };
 use crate::fonts::FontConfig;
 use genesis_core::db::Document;
@@ -63,8 +63,7 @@ impl GenesisApp {
             requested_tiles: HashSet::new(),
             aspects: Vec::new(),
             page_aspect: DEFAULT_ASPECT,
-            display_width: 0.0,
-            display_height: 0.0,
+            display: PageSize::default(),
             requested_width: 0,
             requested_logical_width: 0.0,
             loading: true,
@@ -120,8 +119,10 @@ impl GenesisApp {
             .clamp(64.0, MAX_RENDER_WIDTH as f32) as u32;
         let layout = PageLayout::new(render_width, reader.page_aspect);
         reader.requested_logical_width = logical_width;
-        reader.display_width = logical_width;
-        reader.display_height = logical_width * layout.aspect();
+        reader.display = PageSize {
+            width: logical_width,
+            height: logical_width * layout.aspect(),
+        };
 
         if reader.requested_width != render_width {
             reader.requested_width = render_width;
@@ -1027,7 +1028,7 @@ fn decide_scroll_turn(input: ScrollTurnInput) -> Option<i64> {
 fn visible_tile_range(reader: &ReaderState, viewport_height: f32) -> (u32, u32) {
     tile_range_for(
         &reader.layout,
-        reader.display_height,
+        reader.display.height,
         (-f32::from(reader.scroll_handle.offset().y)).max(0.0),
         viewport_height,
     )

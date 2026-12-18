@@ -209,6 +209,13 @@ pub(crate) struct FindState {
     pub searching: bool,
 }
 
+/// Size of the rendered page on screen, in logical pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PageSize {
+    pub width: f32,
+    pub height: f32,
+}
+
 pub(crate) struct ReaderState {
     pub document: Document,
     pub page: u32,
@@ -223,8 +230,7 @@ pub(crate) struct ReaderState {
     /// Height / width of every page, learned when the document loads.
     pub aspects: Vec<f32>,
     pub page_aspect: f32,
-    pub display_width: f32,
-    pub display_height: f32,
+    pub display: PageSize,
     pub requested_width: u32,
     pub requested_logical_width: f32,
     pub loading: bool,

@@ -18,7 +18,7 @@ use gpui_kit::{
 use rust_i18n::t;
 
 use crate::{
-    app::{ExplainState, ExplainStatus, GenesisApp},
+    app::{ExplainState, ExplainStatus, GenesisApp, PageSize},
     components::{button, icon_button},
     theme,
 };
@@ -28,8 +28,7 @@ impl GenesisApp {
     pub(super) fn explain_card(
         &self,
         explain: ExplainState,
-        display_width: f32,
-        display_height: f32,
+        display: PageSize,
         cx: &mut Context<Self>,
     ) -> Div {
         const MAX_WIDTH: f32 = 440.0;
@@ -45,13 +44,13 @@ impl GenesisApp {
             status,
         } = explain;
 
-        let width = MAX_WIDTH.min((display_width - 16.0).max(160.0));
+        let width = MAX_WIDTH.min((display.width - 16.0).max(160.0));
         let [x0, y0, _, y1] = anchor;
-        let anchor_top = y0 * display_height;
-        let anchor_bottom = y1 * display_height;
-        let left = (x0 * display_width).clamp(8.0, (display_width - width - 8.0).max(8.0));
+        let anchor_top = y0 * display.height;
+        let anchor_bottom = y1 * display.height;
+        let left = (x0 * display.width).clamp(8.0, (display.width - width - 8.0).max(8.0));
         let below = anchor_bottom + GAP;
-        let space_below = display_height - below - GAP;
+        let space_below = display.height - below - GAP;
         let space_above = anchor_top - 2.0 * GAP;
         // Prefer just under the passage, but flip above it when the page ends.
         let place_below = space_below >= MIN_ROOM || space_above < MIN_ROOM;
@@ -154,7 +153,7 @@ impl GenesisApp {
         card = if place_below {
             card.top(px(below))
         } else {
-            card.bottom(px(display_height - anchor_top + GAP))
+            card.bottom(px(display.height - anchor_top + GAP))
         };
 
         card.flex()
