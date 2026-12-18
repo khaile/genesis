@@ -469,10 +469,10 @@ fn download_and_install(
         brand::DISPLAY_NAME
     );
 
-    let bytes = fetch_bytes(agent, &info.asset_url, |done, total| {
+    let archive = workspace.path.join(&info.asset_name);
+    let actual = fetch_to_file(agent, &info.asset_url, &archive, |done, total| {
         let _ = progress.send((done, total));
     })?;
-    let actual = sha256_hex(&bytes);
     if actual != expected {
         bail!(
             "checksum mismatch for {} (expected {expected}, got {actual}); \
@@ -481,9 +481,6 @@ fn download_and_install(
         );
     }
 
-    let archive = workspace.path.join(&info.asset_name);
-    fs::write(&archive, &bytes)
-        .with_context(|| format!("could not write {}", archive.display()))?;
     let extracted = workspace.path.join("extracted");
     fs::create_dir_all(&extracted)?;
     extract_archive(&archive, &extracted)?;
@@ -501,13 +498,15 @@ fn fetch_text(agent: &ureq::Agent, url: &str) -> Result<String> {
         .with_context(|| format!("could not read {url}"))
 }
 
-/// Download a body in chunks, reporting progress as it goes.
-fn fetch_bytes(
+/// Stream a download to `path` in chunks, hashing and reporting progress as
+/// it goes, and return the content's SHA-256 hex digest.
+fn fetch_to_file(
     agent: &ureq::Agent,
     url: &str,
+    path: &Path,
     mut on_progress: impl FnMut(u64, Option<u64>),
-) -> Result<Vec<u8>> {
-    use std::io::Read as _;
+) -> Result<String> {
+    use std::io::{Read as _, Write as _};
 
     /// How many bytes may arrive between progress reports.
     const REPORT_EVERY: u64 = 256 * 1024;
@@ -522,7 +521,10 @@ fn fetch_bytes(
         .with_config()
         .limit(MAX_DOWNLOAD_BYTES)
         .reader();
-    let mut bytes = Vec::with_capacity(total.unwrap_or(0) as usize);
+    let mut file =
+        fs::File::create(path).with_context(|| format!("could not write {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut done = 0u64;
     let mut reported = 0;
     let mut chunk = [0u8; 64 * 1024];
     loop {
@@ -532,15 +534,20 @@ fn fetch_bytes(
         if read == 0 {
             break;
         }
-        bytes.extend_from_slice(&chunk[..read]);
-        let done = bytes.len() as u64;
+        let bytes = &chunk[..read];
+        hasher.update(bytes);
+        file.write_all(bytes)
+            .with_context(|| format!("could not write {}", path.display()))?;
+        done += read as u64;
         if done - reported >= REPORT_EVERY {
             reported = done;
             on_progress(done, total);
         }
     }
-    on_progress(bytes.len() as u64, total);
-    Ok(bytes)
+    file.flush()
+        .with_context(|| format!("could not write {}", path.display()))?;
+    on_progress(done, total);
+    Ok(hex_digest(&hasher.finalize()))
 }
 
 fn checksum_for(checksums: &str, asset_name: &str) -> Option<String> {
@@ -559,10 +566,14 @@ fn checksum_for(checksums: &str, asset_name: &str) -> Option<String> {
     })
 }
 
+#[cfg(test)]
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
+    hex_digest(&Sha256::digest(bytes))
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         use std::fmt::Write as _;
         let _ = write!(hex, "{byte:02x}");
     }

@@ -15,7 +15,7 @@ use tokio::{
 
 use crate::{
     db::{Db, Document},
-    import::{import_pdf_bytes, import_pdf_reference},
+    import::{import_pdf_reference, import_staged_pdf_file, staging_pdf_path},
     message::Message,
 };
 
@@ -493,42 +493,61 @@ async fn download_object(
     etag: &str,
     scope: &str,
 ) -> Result<Document> {
-    tracing::debug!(key, "reading object from the bucket");
-    let bytes = bucket.get(key).await?;
-    tracing::debug!(key, bytes = bytes.len(), "object read");
     let file_name = file_name_of(key);
-    // A mounted object already lives on this machine: register it in place
-    // instead of copying it into the library.
-    let mounted = bucket
-        .config()
-        .is_mounted()
-        .then(|| Path::new(bucket.config().mount_path.trim()).join(key));
     // Hashing and PDF parsing are CPU work; run them on the blocking pool so
     // other downloads keep flowing.
     let import_db = db.clone();
-    let import_dir = library_dir.to_path_buf();
     let remote_key = key.to_string();
     let import_scope = scope.to_string();
-    let document = tokio::task::spawn_blocking(move || match mounted {
-        Some(path) => import_pdf_reference(
-            bytes,
-            &path,
-            &file_name,
-            &import_db,
-            Some(remote_key),
-            Some(&import_scope),
-        ),
-        None => import_pdf_bytes(
-            bytes,
-            &file_name,
-            &import_dir,
-            &import_db,
-            Some(remote_key),
-            Some(&import_scope),
-        ),
-    })
-    .await
-    .context("the import task failed")??;
+    let document = if bucket.config().is_mounted() {
+        // A mounted object already lives on this machine: register it in
+        // place instead of copying it into the library.
+        let path = Path::new(bucket.config().mount_path.trim()).join(key);
+        tracing::debug!(key, path = %path.display(), "reading mounted object");
+        tokio::task::spawn_blocking(move || {
+            import_pdf_reference(
+                &path,
+                &file_name,
+                &import_db,
+                Some(remote_key),
+                Some(&import_scope),
+            )
+        })
+        .await
+        .context("the import task failed")??
+    } else {
+        tracing::debug!(key, "downloading object to a staging file");
+        let staged = staging_pdf_path(library_dir);
+        if let Err(error) = bucket.download_to_file(key, &staged).await {
+            let _ = tokio::fs::remove_file(&staged).await;
+            return Err(error);
+        }
+        tracing::debug!(key, "object downloaded");
+        let staged_for_task = staged.clone();
+        let import_dir = library_dir.to_path_buf();
+        let imported = tokio::task::spawn_blocking(move || {
+            import_staged_pdf_file(
+                &staged_for_task,
+                &file_name,
+                &import_dir,
+                &import_db,
+                Some(remote_key),
+                Some(&import_scope),
+            )
+        })
+        .await;
+        match imported {
+            Ok(Ok(document)) => document,
+            Ok(Err(error)) => {
+                let _ = tokio::fs::remove_file(&staged).await;
+                return Err(error);
+            }
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&staged).await;
+                return Err(anyhow!("the import task failed: {error}"));
+            }
+        }
+    };
     db.record_sync(
         scope,
         key,

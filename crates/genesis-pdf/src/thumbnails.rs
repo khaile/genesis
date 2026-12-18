@@ -10,7 +10,7 @@ use gpui_kit::RenderImage;
 use hayro::{RenderCache, RenderSettings, hayro_interpret::InterpreterSettings, hayro_syntax::Pdf};
 use tokio::sync::mpsc as async_mpsc;
 
-use crate::pdf::{render_image_from_rgba, render_page_slice};
+use crate::pdf::{render_image_from_rgba_image, render_page_slice};
 
 /// Rendered width of a cover. Displayed at ~46×56 logical pixels, so this
 /// leaves room for 2× displays.
@@ -141,23 +141,19 @@ fn load_thumbnail(path: &Path, cache_path: &Path) -> Result<Arc<RenderImage>> {
         ),
         0.0,
     );
-    let image = render_image_from_rgba(
-        pixmap.width() as u32,
-        pixmap.height() as u32,
-        pixmap.data_as_u8_slice(),
-    )
-    .ok_or_else(|| anyhow!("invalid thumbnail pixels"))?;
-
+    let width = u32::from(pixmap.width());
+    let height = u32::from(pixmap.height());
     // Cache the RGBA pixels as PNG. The page is opaque (white background), so
     // premultiplied alpha is not a problem here.
-    if let Some(buffer) = image::RgbaImage::from_raw(
-        pixmap.width() as u32,
-        pixmap.height() as u32,
-        pixmap.data_as_u8_slice().to_vec(),
-    ) && let Err(error) = buffer.save_with_format(cache_path, image::ImageFormat::Png)
-    {
+    let rgba = pixmap.take_rgba8(vello_cpu::peniko::ImageAlphaType::AlphaPremultiplied);
+    let Some(buffer) = image::RgbaImage::from_raw(width, height, rgba) else {
+        return Err(anyhow!("invalid thumbnail pixels"));
+    };
+    if let Err(error) = buffer.save_with_format(cache_path, image::ImageFormat::Png) {
         tracing::warn!(%error, "could not cache the cover thumbnail");
     }
+    let image =
+        render_image_from_rgba_image(buffer).ok_or_else(|| anyhow!("invalid thumbnail pixels"))?;
     Ok(image)
 }
 
@@ -165,7 +161,5 @@ fn load_cached(path: &Path) -> Result<Arc<RenderImage>> {
     let bytes = std::fs::read(path)?;
     let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?;
     let rgba = decoded.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    render_image_from_rgba(width, height, rgba.as_raw())
-        .ok_or_else(|| anyhow!("invalid cached thumbnail"))
+    render_image_from_rgba_image(rgba).ok_or_else(|| anyhow!("invalid cached thumbnail"))
 }

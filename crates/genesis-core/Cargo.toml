@@ -11,12 +11,13 @@ anyhow.workspace = true
 dirs.workspace = true
 genesis-types = { path = "../genesis-types" }
 hayro.workspace = true
+memmap2.workspace = true
 rusqlite.workspace = true
 rust-s3.workspace = true
 serde.workspace = true
 sha2.workspace = true
 tracing.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 ureq.workspace = true
 
 [dev-dependencies]
