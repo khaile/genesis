@@ -64,13 +64,19 @@ impl ObjectStore {
         }
     }
 
-    pub async fn get(&self, key: &str) -> Result<Vec<u8>> {
+    /// Stream an object to `destination` without loading it into memory,
+    /// returning the number of bytes written.
+    pub async fn download_to_file(&self, key: &str, destination: &Path) -> Result<u64> {
         match self {
-            Self::S3(store) => store.get(key).await,
+            Self::S3(store) => store.download_to_file(key, destination).await,
             Self::Local(store) => {
                 let store = store.clone();
                 let key = key.to_string();
-                blocking("reading a mounted object", move || store.get(&key)).await
+                let destination = destination.to_path_buf();
+                blocking("downloading a mounted object", move || {
+                    store.download_to_file(&key, &destination)
+                })
+                .await
             }
         }
     }
@@ -245,16 +251,25 @@ impl S3Store {
         }
     }
 
-    async fn get(&self, key: &str) -> Result<Vec<u8>> {
+    /// Stream an object from the bucket straight to `destination`, so a large
+    /// PDF is never held in memory whole.
+    async fn download_to_file(&self, key: &str, destination: &Path) -> Result<u64> {
         let bucket = self.bucket()?;
-        let response = bucket
-            .get_object(key)
+        let mut response = bucket
+            .get_object_stream(key)
             .await
             .map_err(|error| anyhow!("download failed: {error}"))?;
-        if !is_success(response.status_code()) {
-            bail!("download returned HTTP {}", response.status_code());
+
+        if !is_success(response.status_code) {
+            bail!("download returned HTTP {}", response.status_code);
         }
-        Ok(response.into_bytes().to_vec())
+
+        let result = stream_to_file(&mut response, destination).await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(destination).await;
+        }
+
+        result
     }
 
     async fn put(&self, key: &str, bytes: &[u8]) -> Result<ObjectMeta> {
@@ -263,14 +278,17 @@ impl S3Store {
             .put_object_with_content_type(key, bytes, "application/pdf")
             .await
             .map_err(|error| anyhow!("upload failed: {error}"))?;
+
         if !is_success(response.status_code()) {
             bail!("upload returned HTTP {}", response.status_code());
         }
+
         let etag = response
             .headers()
             .get("etag")
             .map(|value| value.trim_matches('"').to_string())
             .unwrap_or_default();
+
         Ok(ObjectMeta {
             key: key.to_string(),
             etag,
@@ -289,6 +307,7 @@ impl S3Store {
             .await
             .with_context(|| format!("inspecting {}", path.display()))?
             .len();
+
         if size <= s3::bucket::CHUNK_SIZE as u64 {
             let bytes = tokio::fs::read(path)
                 .await
@@ -303,9 +322,11 @@ impl S3Store {
             .put_object_stream_with_content_type(&mut file, key, "application/pdf")
             .await
             .map_err(|error| anyhow!("upload failed: {error}"))?;
+
         if !is_success(response.status_code()) {
             bail!("upload returned HTTP {}", response.status_code());
         }
+
         // A streamed upload response carries no etag; read it back instead.
         self.head(key)
             .await?
@@ -318,6 +339,7 @@ impl S3Store {
             .delete_object(key)
             .await
             .map_err(|error| anyhow!("delete failed: {error}"))?;
+
         if !is_success(response.status_code()) {
             bail!("delete returned HTTP {}", response.status_code());
         }
@@ -330,9 +352,11 @@ impl S3Store {
             .copy_object_internal(from, to)
             .await
             .map_err(|error| anyhow!("copy failed: {error}"))?;
+
         if !is_success(status) {
             bail!("copy returned HTTP {status}");
         }
+
         Ok(())
     }
 }
@@ -438,9 +462,16 @@ impl LocalStore {
             .then(|| object_meta(key.to_string(), &metadata))
     }
 
+    #[cfg(test)]
     fn get(&self, key: &str) -> Result<Vec<u8>> {
         let path = self.path(key);
         fs::read(&path).with_context(|| format!("reading {}", path.display()))
+    }
+
+    fn download_to_file(&self, key: &str, destination: &Path) -> Result<u64> {
+        let path = self.path(key);
+        copy_file(&path, destination)
+            .with_context(|| format!("copying {} to {}", path.display(), destination.display()))
     }
 
     /// Write through a hidden staging file and rename, so a crash never leaves
@@ -569,9 +600,40 @@ impl LocalStore {
 /// in the UI.
 const KIB: usize = 1024;
 
-/// Chunk size for copying files through a mount without loading them into
-/// memory.
+/// Chunk size for copying files through a mount or a download without loading
+/// them into memory.
 const COPY_BUFFER_BYTES: usize = 256 * KIB;
+
+/// Copy an async byte stream to `destination` in bounded chunks.
+async fn stream_to_file(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    destination: &Path,
+) -> Result<u64> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut file = tokio::fs::File::create(destination)
+        .await
+        .with_context(|| format!("writing {}", destination.display()))?;
+    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    let mut written = 0u64;
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .await
+            .map_err(|error| anyhow!("download failed: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buffer[..read])
+            .await
+            .with_context(|| format!("writing {}", destination.display()))?;
+        written += read as u64;
+    }
+    file.flush()
+        .await
+        .with_context(|| format!("writing {}", destination.display()))?;
+    Ok(written)
+}
 
 /// Copy file contents with plain reads and writes.
 ///
@@ -699,8 +761,8 @@ impl Bucket {
         self.store.head(key).await
     }
 
-    pub async fn get(&self, key: &str) -> Result<Vec<u8>> {
-        self.store.get(key).await
+    pub async fn download_to_file(&self, key: &str, destination: &Path) -> Result<u64> {
+        self.store.download_to_file(key, destination).await
     }
 
     pub async fn put_file(&self, key: &str, path: &Path) -> Result<ObjectMeta> {

@@ -1,0 +1,34 @@
+[package]
+name = "genesis-bench"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Before/after memory benchmarks for Genesis"
+
+[lib]
+path = "src/lib.rs"
+bench = false
+
+[[bench]]
+name = "memory"
+harness = false
+
+[dependencies]
+anyhow.workspace = true
+genesis-core = { path = "../genesis-core" }
+genesis-pdf = { path = "../genesis-pdf" }
+genesis-ui = { path = "../genesis-ui", features = ["bench-hooks"] }
+gpui-kit.workspace = true
+hayro.workspace = true
+image.workspace = true
+libc = "0.2"
+memmap2.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+ureq.workspace = true
+vello_cpu.workspace = true
+
+[lints]
+workspace = true

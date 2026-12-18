@@ -19,6 +19,7 @@ use hayro::{
 use tokio::sync::mpsc as async_mpsc;
 use vello_cpu::{
     Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit, color::palette::css::WHITE,
+    peniko::ImageAlphaType,
 };
 
 use crate::{
@@ -41,6 +42,9 @@ const MAX_SEARCH_MATCHES: usize = 2000;
 /// megabytes, so the cache is budgeted by bytes rather than entries. It holds
 /// a few tiles, so scrolling back through the visible region stays instant.
 const BITMAP_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Page text layers kept cached. Extracting text is slow, but each dense page
+/// can hold many glyphs, so the cache is bounded to a few recent pages.
+const TEXT_CACHE_PAGES: usize = 4;
 
 /// One vertical slice of a rendered page, at full display width.
 #[derive(Clone)]
@@ -408,16 +412,29 @@ pub(crate) fn render_page_slice<'a>(
     pixmap
 }
 
-/// Convert vello's premultiplied RGBA pixels into the BGRA `RenderImage` GPUI
-/// uploads to the GPU.
-pub(crate) fn render_image_from_rgba(
+/// Consume a vello pixmap and turn its premultiplied RGBA pixels into the BGRA
+/// `RenderImage` GPUI uploads to the GPU, reusing the pixmap's pixel buffer.
+pub(crate) fn render_image_from_pixmap(pixmap: Pixmap) -> Option<Arc<RenderImage>> {
+    let width = u32::from(pixmap.width());
+    let height = u32::from(pixmap.height());
+    let rgba = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
+    render_image_from_rgba_buffer(width, height, rgba)
+}
+
+/// Turn an owned RGBA image into the BGRA `RenderImage` GPUI uploads, swapping
+/// red and blue in place.
+pub(crate) fn render_image_from_rgba_image(rgba: image::RgbaImage) -> Option<Arc<RenderImage>> {
+    let (width, height) = rgba.dimensions();
+    render_image_from_rgba_buffer(width, height, rgba.into_raw())
+}
+
+fn render_image_from_rgba_buffer(
     width: u32,
     height: u32,
-    rgba: &[u8],
+    mut bgra: Vec<u8>,
 ) -> Option<Arc<RenderImage>> {
-    // GPUI uploads BGRA. Copy once, then swap R and B in place: a second
-    // full-size buffer would double the transient memory of every render.
-    let mut bgra = rgba.to_vec();
+    // GPUI uploads BGRA, so swap R and B in place rather than allocating a
+    // second full-size buffer.
     for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
@@ -447,9 +464,11 @@ struct LoadedDoc {
     bitmaps: HashMap<(u32, u32, u32), CachedTile>,
     bitmap_bytes: usize,
     bitmap_budget: usize,
-    /// Text layers by page. Extracting text is far slower than a tile render,
-    /// so it is done once per page and shared by every width.
+    /// Text layers by page, in least-recently-used order. Extracting text is
+    /// far slower than a tile render, so recent pages stay cached across
+    /// widths, but old pages are evicted to bound memory.
     texts: HashMap<u32, Arc<Vec<TextGlyph>>>,
+    text_order: VecDeque<u32>,
 }
 
 struct CachedTile {
@@ -474,6 +493,7 @@ impl LoadedDoc {
             bitmap_bytes: 0,
             bitmap_budget: BITMAP_CACHE_BYTES,
             texts: HashMap::new(),
+            text_order: VecDeque::new(),
         })
     }
 
@@ -519,8 +539,8 @@ impl LoadedDoc {
         let key = (page_index, width, tile_index);
         if let Some(cached) = self.bitmaps.get(&key) {
             let image = cached.image.clone();
-            let text = self.texts.get(&page_index).cloned().unwrap_or_default();
             self.touch_bitmap(key);
+            let text = self.text_for(page_index);
             return Ok((
                 PageTile {
                     index: tile_index,
@@ -564,7 +584,7 @@ impl LoadedDoc {
 
         let pixmap_width = u32::from(pixmap.width());
         let pixmap_height = u32::from(pixmap.height());
-        let image = render_image_from_rgba(pixmap_width, pixmap_height, pixmap.data_as_u8_slice())
+        let image = render_image_from_pixmap(pixmap)
             .ok_or_else(|| "renderer produced an invalid pixel buffer".to_string())?;
         let bytes = pixmap_width as usize * pixmap_height as usize * 4;
         self.remember_bitmap(
@@ -608,23 +628,34 @@ impl LoadedDoc {
         (matches, (end < count).then_some(end))
     }
 
-    /// The page's text layer, extracted on first use.
+    /// The page's text layer, extracted on first use and kept among the most
+    /// recently used pages.
     fn text_for(&mut self, page_index: u32) -> Arc<Vec<TextGlyph>> {
-        if let Some(text) = self.texts.get(&page_index) {
-            return text.clone();
+        if let Some(text) = self.texts.get(&page_index).cloned() {
+            self.touch_text(page_index);
+            return text;
         }
-        let pages = self.pdf.pages();
-        let text = pages
-            .get(page_index as usize)
-            .map(|page| {
-                Arc::new(
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract_text(page)))
-                        .unwrap_or_default(),
-                )
-            })
-            .unwrap_or_default();
+        let text = page_text(&self.pdf, page_index);
         self.texts.insert(page_index, text.clone());
+        self.touch_text(page_index);
+        while self.texts.len() > TEXT_CACHE_PAGES {
+            let Some(oldest) = self.text_order.pop_front() else {
+                break;
+            };
+            self.texts.remove(&oldest);
+        }
         text
+    }
+
+    fn touch_text(&mut self, page_index: u32) {
+        if let Some(index) = self
+            .text_order
+            .iter()
+            .position(|cached| *cached == page_index)
+        {
+            self.text_order.remove(index);
+        }
+        self.text_order.push_back(page_index);
     }
 
     /// Insert a rendered tile, evicting least recently used tiles while the
@@ -690,11 +721,31 @@ mod tests {
     }
 
     fn pdf_with_size(width: f32, height: f32) -> Vec<u8> {
-        let objects = [
+        build_pdf(&[
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
             format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] >>"),
+        ])
+    }
+
+    fn pdf_with_pages(page_count: usize) -> Vec<u8> {
+        let kids: Vec<String> = (0..page_count)
+            .map(|index| format!("{} 0 R", index + 3))
+            .collect();
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            format!(
+                "<< /Type /Pages /Kids [{}] /Count {page_count} >>",
+                kids.join(" ")
+            ),
         ];
+        for _ in 0..page_count {
+            objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_string());
+        }
+        build_pdf(&objects)
+    }
+
+    fn build_pdf(objects: &[String]) -> Vec<u8> {
         let mut out = b"%PDF-1.4\n".to_vec();
         let mut offsets = Vec::new();
         for (index, object) in objects.iter().enumerate() {
@@ -756,6 +807,36 @@ mod tests {
     fn reports_out_of_range_pages() {
         let (mut doc, _dir) = loaded_doc();
         assert!(doc.render_tile(5, 100, 0).is_err());
+    }
+
+    #[test]
+    fn bounds_the_page_text_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.pdf");
+        let page_count = TEXT_CACHE_PAGES + 4;
+        std::fs::write(&path, pdf_with_pages(page_count)).unwrap();
+        let mut doc = LoadedDoc::load("many", &path).unwrap();
+
+        // Visit pages 0 through 6, leaving pages 3..=6 cached.
+        let newest = (TEXT_CACHE_PAGES + 3) as u32;
+        for page in 0..newest {
+            doc.text_for(page);
+        }
+        assert_eq!(doc.texts.len(), TEXT_CACHE_PAGES);
+        assert!(!doc.texts.contains_key(&0));
+        assert!(!doc.texts.contains_key(&1));
+        assert!(!doc.texts.contains_key(&2));
+        assert!(doc.texts.contains_key(&(TEXT_CACHE_PAGES as u32 - 1)));
+
+        // Reusing the oldest cached page keeps it in cache, so the next insert
+        // evicts the page that became least recent instead.
+        let touched = TEXT_CACHE_PAGES as u32 - 1;
+        doc.text_for(touched);
+        let next = newest;
+        doc.text_for(next);
+        assert!(doc.texts.contains_key(&touched));
+        assert!(!doc.texts.contains_key(&(touched + 1)));
+        assert!(doc.texts.contains_key(&next));
     }
 
     #[test]
