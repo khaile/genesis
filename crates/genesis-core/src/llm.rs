@@ -130,6 +130,9 @@ struct ChatRequest<'a> {
     model: &'a str,
     messages: Vec<ChatMessage<'a>>,
     stream: bool,
+    /// Keep reasoning models (such as Qwen3.5) from spending minutes in
+    /// hidden reasoning before answering a short explanation request.
+    reasoning_effort: &'static str,
 }
 
 #[derive(Serialize)]
@@ -167,7 +170,7 @@ struct ModelEntry {
 /// it proves the endpoint is reachable and the credentials (if any) work,
 /// without loading a model.
 ///
-/// Blocks for the duration of the request; call it on a background executor.
+/// Blocks for the duration of the request; run it off the UI thread.
 pub fn list_models(config: &LlmConfig) -> Result<Vec<String>> {
     config.validate_endpoint()?;
     let mut call = agent().get(&config.models_url());
@@ -189,13 +192,16 @@ pub struct ExplainRequest<'a> {
     pub document_title: &'a str,
     /// The selected text.
     pub passage: &'a str,
+    /// Character offset of the passage in `page_text`, used to choose the
+    /// selected occurrence when the passage repeats on the page.
+    pub passage_offset: usize,
     /// Text of the page the passage was selected on, for context.
     pub page_text: &'a str,
 }
 
 /// Ask the local model to explain the selected passage, using the rest of its
-/// page as context. Blocks for the duration of the request; call it on a
-/// background executor.
+/// page as context. Blocks for the duration of the request; run it off the UI
+/// thread.
 pub fn explain(config: &LlmConfig, request: ExplainRequest<'_>) -> Result<String> {
     config.validate()?;
     let selected = request.passage.trim();
@@ -203,7 +209,12 @@ pub fn explain(config: &LlmConfig, request: ExplainRequest<'_>) -> Result<String
     if passage.is_empty() {
         bail!("nothing is selected");
     }
-    let page = page_window(request.page_text, selected, MAX_PAGE_CHARS);
+    let page = page_window(
+        request.page_text,
+        selected,
+        request.passage_offset,
+        MAX_PAGE_CHARS,
+    );
     let mut prompt = String::new();
     if !request.document_title.trim().is_empty() {
         prompt.push_str(&format!("Document: {}\n\n", request.document_title.trim()));
@@ -225,6 +236,7 @@ pub fn explain(config: &LlmConfig, request: ExplainRequest<'_>) -> Result<String
             },
         ],
         stream: false,
+        reasoning_effort: "none",
     };
 
     let mut call = agent().post(&config.chat_url());
@@ -330,15 +342,18 @@ fn truncate(text: &str, max_chars: usize) -> String {
     truncated
 }
 
-/// Keep at most `max_chars` of `page`, centered on `passage` when it appears
-/// there, so truncating a long page does not cut away the context around the
-/// selection.
-fn page_window(page: &str, passage: &str, max_chars: usize) -> String {
+/// Keep at most `max_chars` of `page`, centered on the selected occurrence of
+/// `passage` when it appears there, so truncating a long page does not cut
+/// away the context around the selection.
+fn page_window(page: &str, passage: &str, passage_offset: usize, max_chars: usize) -> String {
     let total = page.chars().count();
     if total <= max_chars {
         return page.to_string();
     }
-    let Some(offset) = page.find(passage).filter(|_| !passage.is_empty()) else {
+    let Some(offset) = (!passage.is_empty())
+        .then(|| nearest_occurrence(page, passage, passage_offset))
+        .flatten()
+    else {
         return truncate(page, max_chars);
     };
     let before = page[..offset].chars().count();
@@ -357,6 +372,14 @@ fn page_window(page: &str, passage: &str, max_chars: usize) -> String {
         window.push_str("\n…");
     }
     window
+}
+
+/// Byte offset of the occurrence of `passage` in `page` closest to the
+/// character position `near`.
+fn nearest_occurrence(page: &str, passage: &str, near: usize) -> Option<usize> {
+    page.match_indices(passage)
+        .min_by_key(|(byte, _)| page[..*byte].chars().count().abs_diff(near))
+        .map(|(byte, _)| byte)
 }
 
 #[cfg(test)]
@@ -405,7 +428,8 @@ mod tests {
     #[test]
     fn a_long_page_keeps_the_window_around_the_passage() {
         let page = format!("{}TARGET{}", "a ".repeat(500), " z".repeat(500));
-        let window = page_window(&page, "TARGET", 100);
+        let target = page.find("TARGET").unwrap();
+        let window = page_window(&page, "TARGET", page[..target].chars().count(), 100);
         assert!(window.contains("TARGET"), "window was: {window}");
         assert!(window.starts_with('…'));
         assert!(window.ends_with('…'));
@@ -413,7 +437,22 @@ mod tests {
         assert!(window.chars().count() <= 104);
 
         // A short page passes through untouched, needle or not.
-        assert_eq!(page_window("short page", "x", 100), "short page");
+        assert_eq!(page_window("short page", "x", 0, 100), "short page");
+    }
+
+    #[test]
+    fn a_long_page_centers_on_the_selected_duplicate() {
+        let page = format!(
+            "TARGET {}TARGET {}",
+            "first ".repeat(30),
+            "second ".repeat(30)
+        );
+        assert!(page.chars().count() > 120);
+        let second = page.rfind("TARGET").unwrap();
+        let second_offset = page[..second].chars().count();
+        let window = page_window(&page, "TARGET", second_offset, 120);
+        assert!(window.contains("TARGET second"), "window was: {window}");
+        assert!(!window.contains("TARGET first"), "window was: {window}");
     }
 
     #[test]
@@ -494,6 +533,7 @@ mod tests {
             ExplainRequest {
                 document_title: "A Book",
                 passage: "Hello there",
+                passage_offset: 0,
                 page_text: "Hello there, and welcome aboard.",
             },
         )
@@ -507,6 +547,10 @@ mod tests {
         );
         assert!(
             request.contains("\"model\": \"test-model\""),
+            "request was: {request}"
+        );
+        assert!(
+            request.contains("\"reasoning_effort\": \"none\""),
             "request was: {request}"
         );
         assert!(request.contains("Hello there"));
@@ -531,6 +575,7 @@ mod tests {
             ExplainRequest {
                 document_title: "A Book",
                 passage: "Hello there",
+                passage_offset: 0,
                 page_text: "Hello there",
             },
         )

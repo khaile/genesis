@@ -145,21 +145,55 @@ impl TextFlow {
             if glyph < start || glyph > end {
                 continue;
             }
-            match self.kinds[index] {
-                Kind::Text => out.push(*ch),
-                Kind::Space => {
-                    if !out.ends_with([' ', '\n']) {
-                        out.push(' ');
-                    }
+            self.push_char(&mut out, index, *ch);
+        }
+        out.trim().to_string()
+    }
+
+    /// The text between two glyph indices, and its character offset in the
+    /// whole page's [`TextFlow::text`].
+    ///
+    /// The offset distinguishes repeated passages: callers can pick the
+    /// occurrence that was actually selected.
+    #[must_use]
+    pub fn text_with_offset(&self, start: usize, end: usize) -> (String, usize) {
+        let text = self.text(start, end);
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let Some(first) = self.chars.iter().enumerate().position(|(index, _)| {
+            self.kinds[index] == Kind::Text
+                && self.glyphs[index] >= start
+                && self.glyphs[index] <= end
+        }) else {
+            return (text, 0);
+        };
+        // Emit everything before the selection's first visible character the
+        // same way the whole page does, then skip the leading whitespace that
+        // `text` trims away.
+        let mut prefix = String::new();
+        for (index, ch) in self.chars[..first].iter().enumerate() {
+            self.push_char(&mut prefix, index, *ch);
+        }
+        (text, prefix.trim_start().chars().count())
+    }
+
+    fn push_char(&self, out: &mut String, index: usize, ch: char) {
+        match self.kinds[index] {
+            Kind::Text => out.push(ch),
+            Kind::Space => {
+                if !out.ends_with([' ', '\n']) {
+                    out.push(' ');
                 }
-                Kind::Line => {
-                    if !out.ends_with('\n') {
-                        out.push('\n');
-                    }
+            }
+            Kind::Line => {
+                if !out.ends_with('\n') {
+                    out.push('\n');
                 }
             }
         }
-        out.trim().to_string()
     }
 }
 
@@ -254,5 +288,24 @@ mod tests {
         ];
         let flow = TextFlow::new(&glyphs);
         assert_eq!(flow.text(0, 1), "end\nnext");
+    }
+
+    #[test]
+    fn text_offset_finds_the_selected_occurrence() {
+        let glyphs = vec![
+            glyph("  alpha ", PageRect::new(0.1, 0.1, 0.2, 0.12)),
+            glyph("beta ", PageRect::new(0.2, 0.1, 0.3, 0.12)),
+            glyph("alpha ", PageRect::new(0.3, 0.1, 0.4, 0.12)),
+            glyph("gamma", PageRect::new(0.4, 0.1, 0.5, 0.12)),
+        ];
+        let flow = TextFlow::new(&glyphs);
+        let page = flow.text(0, 3);
+        assert_eq!(page, "alpha beta alpha gamma");
+        assert_eq!(flow.text_with_offset(0, 0), ("alpha".to_string(), 0));
+        assert_eq!(flow.text_with_offset(2, 2), ("alpha".to_string(), 11));
+        assert_eq!(flow.text_with_offset(1, 2), ("beta alpha".to_string(), 6));
+        // A selection with no visible characters has nothing to locate.
+        let blank = TextFlow::new(&[glyph("   ", PageRect::new(0.1, 0.1, 0.2, 0.12))]);
+        assert_eq!(blank.text_with_offset(0, 0), (String::new(), 0));
     }
 }

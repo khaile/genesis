@@ -1,11 +1,12 @@
 //! Settings, bucket configuration, and sync controls.
 
+use super::llm::TestJob;
 use super::{GenesisApp, SettingsState, StatusKind, View};
 use crate::fonts::FontConfig;
 use crate::theme;
 use crate::update::CheckNotice;
 use genesis_core::config::BucketConfig;
-use genesis_core::llm::{LlmConfig, list_models};
+use genesis_core::llm::LlmConfig;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::searchable_list::SearchableVec;
@@ -115,6 +116,7 @@ impl GenesisApp {
                     .masked(true)
             }),
             llm_testing: false,
+            llm_test_id: 0,
             auto_check_updates: self.auto_check_updates,
         });
         self.view = View::Settings;
@@ -238,45 +240,18 @@ impl GenesisApp {
             return;
         }
         let model = config.model.trim().to_string();
+        self.llm_test_sequence += 1;
+        let test_id = self.llm_test_sequence;
         if let Some(settings) = self.settings.as_mut() {
             settings.llm_testing = true;
+            settings.llm_test_id = test_id;
         }
         self.set_status(t!("status.llm_testing"), StatusKind::Info, cx);
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { list_models(&config) })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if let Some(settings) = app.settings.as_mut() {
-                    settings.llm_testing = false;
-                }
-                match result {
-                    Ok(models) => {
-                        if !model.is_empty() && !models.contains(&model) {
-                            app.set_status(
-                                t!("status.llm_model_missing", model = model),
-                                StatusKind::Error,
-                                cx,
-                            );
-                        } else {
-                            app.set_status(
-                                t!("status.llm_connected", count = models.len()),
-                                StatusKind::Success,
-                                cx,
-                            );
-                        }
-                    }
-                    Err(error) => app.set_status(
-                        t!("status.llm_test_failed", error = format!("{error:#}")),
-                        StatusKind::Error,
-                        cx,
-                    ),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.llm.test_connection(TestJob {
+            test_id,
+            config,
+            model,
+        });
         cx.notify();
     }
 

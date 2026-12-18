@@ -2,6 +2,7 @@
 
 mod actions;
 mod library;
+mod llm;
 mod reader;
 mod settings;
 
@@ -49,28 +50,7 @@ use genesis_pdf::{
     thumbnails::ThumbnailEvents,
     toc::TocEntry,
 };
-
-/// Default width of the reader's contents/bookmarks sidebar.
-pub(crate) const SIDEBAR_WIDTH: f32 = 288.0;
-
-/// Narrowest the reader's sidebar can be dragged to.
-pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 180.0;
-
-/// Keep the reading area at least this wide when the sidebar is dragged out.
-const READER_MIN_WIDTH: f32 = 320.0;
-
-/// Clamp a dragged sidebar edge at window x-coordinate `x` to sensible bounds.
-fn clamp_sidebar_width(x: f32, viewport: f32) -> f32 {
-    let max = (viewport - READER_PADDING - READER_MIN_WIDTH).max(SIDEBAR_MIN_WIDTH);
-    x.clamp(SIDEBAR_MIN_WIDTH, max)
-}
-
-/// Horizontal padding of the reader's page area (32px on each side).
-pub(crate) const READER_PADDING: f32 = 64.0;
-
-/// Zoom bounds, as a multiplier of the reading area's width.
-const MIN_ZOOM: f32 = 0.1;
-const MAX_ZOOM: f32 = 4.0;
+use llm::{LlmEvents, LlmWorker};
 
 /// How often an enabled auto check looks for a newer release.
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -274,6 +254,9 @@ pub(crate) struct ExplainState {
     pub text: String,
     /// Page the passage was selected on; the card only shows on that page.
     pub page: u32,
+    /// Character offset of the passage in its page's text, used to choose
+    /// the selected occurrence when the passage repeats on the page.
+    pub passage_offset: usize,
     /// Glyph rectangle of the selection head in page fractions, used to
     /// place the card next to the passage.
     pub anchor: PageRect,
@@ -331,6 +314,8 @@ pub(crate) struct SettingsState {
     pub llm_api_key: Entity<InputState>,
     /// A local model connection test is running.
     pub llm_testing: bool,
+    /// Sequence number of the running connection test; 0 when none.
+    pub llm_test_id: u64,
     /// Check for updates automatically (edited here, applied on save).
     pub auto_check_updates: bool,
 }
@@ -342,6 +327,7 @@ pub struct GenesisApp {
     /// Version display and in-place update flow shown in About.
     pub(crate) update: Entity<UpdateController>,
     pub(crate) renderer: PdfRenderer,
+    pub(crate) llm: LlmWorker,
     /// Search, paging, and covers for the library screen.
     pub(crate) library_view: LibraryView,
     pub(crate) library_search: Entity<InputState>,
@@ -367,6 +353,8 @@ pub struct GenesisApp {
     generation: u64,
     /// Bumped per explain request so late answers are dropped.
     explain_sequence: u64,
+    /// Bumped per connection test so late answers are dropped.
+    llm_test_sequence: u64,
     status_sequence: u64,
     toast_sequence: u64,
 }
@@ -441,11 +429,13 @@ impl GenesisApp {
         })
         .detach();
         let (renderer, render_events) = PdfRenderer::start();
+        let (llm, llm_events) = LlmWorker::start();
 
         Self::spawn_render_pump(render_events, window, cx);
         Self::spawn_library_pump(library_events, window, cx);
         Self::spawn_thumbnail_pump(thumbnail_events, window, cx);
         Self::spawn_open_url_pump(open_urls, window, cx);
+        Self::spawn_llm_pump(llm_events, window, cx);
 
         cx.observe_window_bounds(window, |this, window, cx| {
             this.handle_resize(window, cx);
@@ -457,6 +447,7 @@ impl GenesisApp {
             prefs,
             update,
             renderer,
+            llm,
             library_view,
             library_search,
             view: View::Library,
@@ -474,6 +465,7 @@ impl GenesisApp {
             focus_handle: cx.focus_handle(),
             generation: 0,
             explain_sequence: 0,
+            llm_test_sequence: 0,
             status_sequence: 0,
             toast_sequence: 0,
         };
@@ -550,6 +542,19 @@ impl GenesisApp {
             while let Some(event) = events.next().await {
                 let updated =
                     this.update_in(cx, |app, _window, cx| app.handle_library_event(event, cx));
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn spawn_llm_pump(mut events: LlmEvents, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = events.next().await {
+                let updated =
+                    this.update_in(cx, |app, _window, cx| app.handle_llm_event(event, cx));
                 if updated.is_err() {
                     break;
                 }
@@ -791,9 +796,7 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        READER_CONTEXT, READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, file_url_to_path,
-    };
+    use super::{READER_CONTEXT, file_url_to_path};
     use gpui_kit::{KeyBindingContextPredicate, KeyContext};
     use std::path::PathBuf;
 
@@ -804,19 +807,6 @@ mod tests {
         let input = KeyContext::parse("Input").unwrap();
         assert!(predicate.eval(std::slice::from_ref(&reader)));
         assert!(!predicate.eval(&[reader, input]));
-    }
-
-    #[test]
-    fn sidebar_width_stays_within_bounds() {
-        assert_eq!(clamp_sidebar_width(20.0, 1400.0), SIDEBAR_MIN_WIDTH);
-        assert_eq!(clamp_sidebar_width(320.0, 1400.0), 320.0);
-        // Leave at least 320px of reading area plus the page padding.
-        assert_eq!(
-            clamp_sidebar_width(1200.0, 1400.0),
-            1400.0 - READER_PADDING - 320.0
-        );
-        // On a tiny window the minimum wins over the reading area.
-        assert_eq!(clamp_sidebar_width(500.0, 400.0), SIDEBAR_MIN_WIDTH);
     }
 
     #[test]

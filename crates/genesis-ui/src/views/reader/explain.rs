@@ -39,6 +39,7 @@ impl GenesisApp {
         let ExplainState {
             text,
             page: _,
+            passage_offset: _,
             anchor,
             request_id,
             status,
