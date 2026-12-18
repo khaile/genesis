@@ -19,6 +19,7 @@ icon_assets!(
         Pencil,
         PlugZap,
         Search,
+        Sparkles,
         Trash
     ]
 );
@@ -65,6 +66,7 @@ mod tests {
         assert!(AppAssets.load("icons/trash.svg").unwrap().is_some());
         assert!(AppAssets.load("icons/pencil.svg").unwrap().is_some());
         assert!(AppAssets.load("icons/search.svg").unwrap().is_some());
+        assert!(AppAssets.load("icons/sparkles.svg").unwrap().is_some());
         assert!(AppAssets.load("icons/cloud.svg").unwrap().is_some());
         assert!(AppAssets.load("icons/locate-fixed.svg").unwrap().is_some());
         assert!(

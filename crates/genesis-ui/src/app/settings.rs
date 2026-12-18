@@ -1,10 +1,12 @@
 //! Settings, bucket configuration, and sync controls.
 
+use super::llm::TestJob;
 use super::{GenesisApp, SettingsState, StatusKind, View};
 use crate::fonts::FontConfig;
 use crate::theme;
 use crate::update::CheckNotice;
 use genesis_core::config::BucketConfig;
+use genesis_core::llm::LlmConfig;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::searchable_list::SearchableVec;
@@ -36,6 +38,7 @@ impl GenesisApp {
         self.font = FontConfig::load(&self.prefs).unwrap_or_default();
         self.apply_font(cx);
         let config = self.bucket_config.clone();
+        let llm = LlmConfig::load(&self.prefs).unwrap_or_default();
 
         let families = self.font_families.clone();
         let selected = families
@@ -96,6 +99,24 @@ impl GenesisApp {
             use_mount: config.mount,
             font_family,
             _font_family_subscription,
+            llm_endpoint: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(t!("settings.llm_endpoint_placeholder"))
+                    .default_value(llm.endpoint)
+            }),
+            llm_model: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(t!("settings.llm_model_placeholder"))
+                    .default_value(llm.model)
+            }),
+            llm_api_key: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(t!("settings.llm_api_key_placeholder"))
+                    .default_value(llm.api_key)
+                    .masked(true)
+            }),
+            llm_testing: false,
+            llm_test_id: 0,
             auto_check_updates: self.auto_check_updates,
         });
         self.view = View::Settings;
@@ -118,8 +139,20 @@ impl GenesisApp {
         }
     }
 
+    pub(crate) fn collect_llm_config(&self, cx: &App) -> LlmConfig {
+        match self.settings.as_ref() {
+            Some(settings) => LlmConfig {
+                endpoint: settings.llm_endpoint.read(cx).value().trim().to_string(),
+                model: settings.llm_model.read(cx).value().trim().to_string(),
+                api_key: settings.llm_api_key.read(cx).value().trim().to_string(),
+            },
+            None => LlmConfig::default(),
+        }
+    }
+
     pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
         let config = self.collect_bucket_config(cx);
+        let llm = self.collect_llm_config(cx);
         let auto_check = self
             .settings
             .as_ref()
@@ -128,6 +161,7 @@ impl GenesisApp {
         let result = config
             .save(&self.prefs)
             .and_then(|()| self.font.save(&self.prefs))
+            .and_then(|()| llm.save(&self.prefs))
             .and_then(|()| crate::update::save_auto_check(&self.prefs, auto_check));
         match result {
             Ok(()) => {
@@ -182,6 +216,43 @@ impl GenesisApp {
         self.sync_running = true;
         self.set_status(t!("status.sync_contacting"), StatusKind::Info, cx);
         self.library.sync();
+    }
+
+    /// Ask the local model server which models it has, as a connection test.
+    pub(crate) fn test_llm_connection(&mut self, cx: &mut Context<Self>) {
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.llm_testing)
+        {
+            return;
+        }
+        let config = self.collect_llm_config(cx);
+        if config.endpoint.trim().is_empty() {
+            self.set_status(
+                t!(
+                    "status.llm_test_failed",
+                    error = t!("settings.llm_endpoint_missing")
+                ),
+                StatusKind::Error,
+                cx,
+            );
+            return;
+        }
+        let model = config.model.trim().to_string();
+        self.llm_test_sequence += 1;
+        let test_id = self.llm_test_sequence;
+        if let Some(settings) = self.settings.as_mut() {
+            settings.llm_testing = true;
+            settings.llm_test_id = test_id;
+        }
+        self.set_status(t!("status.llm_testing"), StatusKind::Info, cx);
+        self.llm.test_connection(TestJob {
+            test_id,
+            config,
+            model,
+        });
+        cx.notify();
     }
 
     pub(crate) fn test_connection(&mut self, cx: &mut Context<Self>) {

@@ -145,30 +145,64 @@ impl TextFlow {
             if glyph < start || glyph > end {
                 continue;
             }
-            match self.kinds[index] {
-                Kind::Text => out.push(*ch),
-                Kind::Space => {
-                    if !out.ends_with([' ', '\n']) {
-                        out.push(' ');
-                    }
+            self.push_char(&mut out, index, *ch);
+        }
+        out.trim().to_string()
+    }
+
+    /// The text between two glyph indices, and its character offset in the
+    /// whole page's [`TextFlow::text`].
+    ///
+    /// The offset distinguishes repeated passages: callers can pick the
+    /// occurrence that was actually selected.
+    #[must_use]
+    pub fn text_with_offset(&self, start: usize, end: usize) -> (String, usize) {
+        let text = self.text(start, end);
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let Some(first) = self.chars.iter().enumerate().position(|(index, _)| {
+            self.kinds[index] == Kind::Text
+                && self.glyphs[index] >= start
+                && self.glyphs[index] <= end
+        }) else {
+            return (text, 0);
+        };
+        // Emit everything before the selection's first visible character the
+        // same way the whole page does, then skip the leading whitespace that
+        // `text` trims away.
+        let mut prefix = String::new();
+        for (index, ch) in self.chars[..first].iter().enumerate() {
+            self.push_char(&mut prefix, index, *ch);
+        }
+        (text, prefix.trim_start().chars().count())
+    }
+
+    fn push_char(&self, out: &mut String, index: usize, ch: char) {
+        match self.kinds[index] {
+            Kind::Text => out.push(ch),
+            Kind::Space => {
+                if !out.ends_with([' ', '\n']) {
+                    out.push(' ');
                 }
-                Kind::Line => {
-                    if !out.ends_with('\n') {
-                        out.push('\n');
-                    }
+            }
+            Kind::Line => {
+                if !out.ends_with('\n') {
+                    out.push('\n');
                 }
             }
         }
-        out.trim().to_string()
     }
 }
 
 /// How two adjacent glyphs are separated: a line change wins over a word gap.
 fn break_between(previous: &TextGlyph, glyph: &TextGlyph) -> Option<Kind> {
-    let height = (previous.rect[3] - previous.rect[1]).max(0.001);
-    if (glyph.rect[1] - previous.rect[1]).abs() > height * 0.6 {
+    let height = previous.rect.height().max(0.001);
+    if (glyph.rect.top_left_y - previous.rect.top_left_y).abs() > height * 0.6 {
         Some(Kind::Line)
-    } else if glyph.rect[0] - previous.rect[2] > height * 0.25 {
+    } else if glyph.rect.top_left_x - previous.rect.bottom_right_x > height * 0.25 {
         Some(Kind::Space)
     } else {
         None
@@ -178,8 +212,9 @@ fn break_between(previous: &TextGlyph, glyph: &TextGlyph) -> Option<Kind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use genesis_types::PageRect;
 
-    fn glyph(text: &str, rect: [f32; 4]) -> TextGlyph {
+    fn glyph(text: &str, rect: PageRect) -> TextGlyph {
         TextGlyph {
             text: text.to_string(),
             rect,
@@ -189,16 +224,16 @@ mod tests {
     /// Two words on one line, separated by a gap.
     fn one_line() -> Vec<TextGlyph> {
         vec![
-            glyph("Hello", [0.1, 0.1, 0.2, 0.12]),
-            glyph("world", [0.4, 0.1, 0.5, 0.12]),
+            glyph("Hello", PageRect::new(0.1, 0.1, 0.2, 0.12)),
+            glyph("world", PageRect::new(0.4, 0.1, 0.5, 0.12)),
         ]
     }
 
     /// One word per line.
     fn two_lines() -> Vec<TextGlyph> {
         vec![
-            glyph("first", [0.1, 0.1, 0.2, 0.12]),
-            glyph("second", [0.1, 0.3, 0.2, 0.32]),
+            glyph("first", PageRect::new(0.1, 0.1, 0.2, 0.12)),
+            glyph("second", PageRect::new(0.1, 0.3, 0.2, 0.32)),
         ]
     }
 
@@ -237,8 +272,8 @@ mod tests {
     #[test]
     fn explicit_whitespace_collapses() {
         let glyphs = vec![
-            glyph("one ", [0.1, 0.1, 0.2, 0.12]),
-            glyph(" two", [0.2, 0.1, 0.3, 0.12]),
+            glyph("one ", PageRect::new(0.1, 0.1, 0.2, 0.12)),
+            glyph(" two", PageRect::new(0.2, 0.1, 0.3, 0.12)),
         ];
         let flow = TextFlow::new(&glyphs);
         assert_eq!(flow.text(0, 1), "one two");
@@ -248,10 +283,29 @@ mod tests {
     #[test]
     fn a_line_break_replaces_a_preceding_space() {
         let glyphs = vec![
-            glyph("end ", [0.1, 0.1, 0.2, 0.12]),
-            glyph("next", [0.1, 0.3, 0.2, 0.32]),
+            glyph("end ", PageRect::new(0.1, 0.1, 0.2, 0.12)),
+            glyph("next", PageRect::new(0.1, 0.3, 0.2, 0.32)),
         ];
         let flow = TextFlow::new(&glyphs);
         assert_eq!(flow.text(0, 1), "end\nnext");
+    }
+
+    #[test]
+    fn text_offset_finds_the_selected_occurrence() {
+        let glyphs = vec![
+            glyph("  alpha ", PageRect::new(0.1, 0.1, 0.2, 0.12)),
+            glyph("beta ", PageRect::new(0.2, 0.1, 0.3, 0.12)),
+            glyph("alpha ", PageRect::new(0.3, 0.1, 0.4, 0.12)),
+            glyph("gamma", PageRect::new(0.4, 0.1, 0.5, 0.12)),
+        ];
+        let flow = TextFlow::new(&glyphs);
+        let page = flow.text(0, 3);
+        assert_eq!(page, "alpha beta alpha gamma");
+        assert_eq!(flow.text_with_offset(0, 0), ("alpha".to_string(), 0));
+        assert_eq!(flow.text_with_offset(2, 2), ("alpha".to_string(), 11));
+        assert_eq!(flow.text_with_offset(1, 2), ("beta alpha".to_string(), 6));
+        // A selection with no visible characters has nothing to locate.
+        let blank = TextFlow::new(&[glyph("   ", PageRect::new(0.1, 0.1, 0.2, 0.12))]);
+        assert_eq!(blank.text_with_offset(0, 0), (String::new(), 0));
     }
 }

@@ -8,4 +8,4 @@ mod document;
 mod pdf;
 
 pub use document::{Bookmark, Document, LibraryEntry, ReadingState};
-pub use pdf::{SearchMatch, TextGlyph, TocEntry};
+pub use pdf::{PageRect, SearchMatch, TextGlyph, TocEntry};

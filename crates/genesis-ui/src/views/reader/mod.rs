@@ -1,0 +1,406 @@
+//! The page reader.
+
+use gpui_kit::{
+    ClickEvent, Context, Div, DragMoveEvent, MouseButton, SharedString, Window,
+    assets::IconName,
+    component::{
+        Disableable as _, Icon, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::Input,
+        scroll::ScrollableElement as _,
+        spinner::Spinner,
+    },
+    div,
+    prelude::*,
+    px, white,
+};
+use rust_i18n::t;
+
+use crate::{
+    app::GenesisApp,
+    components::{ButtonCursorExt, button, icon_button, serif_heading},
+    theme,
+};
+
+mod explain;
+mod header;
+mod outline;
+mod page;
+mod sidebar;
+
+use page::{GlyphRange, MatchMark, PageMarks, TileSpan, selectable_page};
+use sidebar::SidebarResize;
+
+/// Selection popup button box, a little larger than the stock small icon
+/// button (24px).
+const POPUP_BUTTON: f32 = 26.0;
+/// Icon inside a popup button, a little larger than the stock small icon (14px).
+const POPUP_ICON: f32 = 15.0;
+/// Vertical padding that keeps the popup button square around its icon.
+const POPUP_BUTTON_PAD: f32 = 5.5;
+/// Estimated popup width, for placing it on the page.
+const POPUP_WIDTH: f32 = 70.4;
+/// Estimated popup height, for placing it on the page.
+const POPUP_HEIGHT: f32 = 33.0;
+
+impl GenesisApp {
+    pub(crate) fn render_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let Some(reader) = self.reader.as_ref() else {
+            return div();
+        };
+        let page = reader.page;
+        let zoom = reader.zoom;
+        let tiles = reader.tiles.clone();
+        let spans: Vec<(f32, f32)> = reader.layout.spans().collect();
+        let text = reader.text.clone();
+        let selection = reader.selection.map(|selection| {
+            let (start, end) = selection.range();
+            GlyphRange::new(start, end)
+        });
+        let selection_head = reader.selection.map(|selection| selection.head);
+        let selecting = reader.selecting;
+        let marks = PageMarks {
+            selection,
+            matches: reader
+                .find
+                .as_ref()
+                .map(|find| {
+                    find.matches
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, matched)| matched.page == page)
+                        .map(|(index, matched)| MatchMark {
+                            range: GlyphRange::new(matched.start, matched.end),
+                            active: Some(index) == find.current,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        let display = reader.display;
+        let loading = reader.loading;
+        let error = reader.error.clone();
+        let bookmarks = reader.bookmarks.clone();
+        let toc = reader.toc.clone();
+        let explain = reader.explain.clone();
+        let sidebar_tab = reader.sidebar_tab;
+        let show_sidebar = reader.show_sidebar;
+        let stored_sidebar_width = reader.sidebar_width;
+        let scroll_id = format!("reader-scroll-{page}");
+
+        let viewport = f32::from(window.bounds().size.width);
+        let page_area_width = self.page_area_width(viewport);
+        let placeholder_width = if display.width > 0.0 {
+            display.width
+        } else {
+            page_area_width * zoom
+        };
+        let placeholder_height = if display.height > 0.0 {
+            display.height
+        } else {
+            placeholder_width * 1.32
+        };
+
+        let page_area = if let Some(error) = error {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_4()
+                .w_full()
+                .py(px(80.))
+                .child(serif_heading(t!("reader.render_failed"), 24., 28.).text_color(theme::ink()))
+                .child(
+                    div()
+                        .max_w(px(560.))
+                        .text_center()
+                        .text_size(theme::rem(12.5))
+                        .line_height(theme::rem(19.))
+                        .text_color(theme::muted())
+                        .child(error),
+                )
+                .child(
+                    button("reader-retry")
+                        .icon(IconName::RefreshCw)
+                        .label(t!("common.try_again"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.retry_page_render(window, cx);
+                        })),
+                )
+                .into_any_element()
+        } else if !spans.is_empty() {
+            let mut column = div().flex().flex_col();
+            for (index, (top, bottom)) in spans.iter().enumerate() {
+                let tile_height = (display.height * (bottom - top)).max(1.0);
+                match tiles.get(index).and_then(|tile| tile.clone()) {
+                    Some(image) => {
+                        column = column.child(selectable_page(
+                            image,
+                            display.width,
+                            tile_height,
+                            text.clone(),
+                            marks.clone(),
+                            TileSpan::new(*top, *bottom),
+                            cx.entity(),
+                        ));
+                    }
+                    None => {
+                        let mut cell = div().w(px(display.width)).h(px(tile_height)).bg(white());
+                        if loading && index == 0 {
+                            cell = cell
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Spinner::new());
+                        }
+                        column = column.child(cell);
+                    }
+                }
+            }
+            let mut page_column = div().relative().shadow_lg().bg(white()).child(column);
+            if !selecting
+                && selection.is_some_and(|range| range.len() > 1)
+                && let Some(glyph) = selection_head.and_then(|head| text.get(head))
+            {
+                const GAP: f32 = 4.0;
+                // Sit next to the end of the selection: to the right of the
+                // cursor when there is room, otherwise to its left.
+                let right = glyph.rect.bottom_right_x * display.width + GAP;
+                let left = if right + POPUP_WIDTH <= display.width - 8.0 {
+                    right
+                } else {
+                    (glyph.rect.top_left_x * display.width - POPUP_WIDTH - GAP)
+                        .clamp(8.0, (display.width - POPUP_WIDTH - 8.0).max(8.0))
+                };
+                // Hover just above the line, or just below it when the
+                // selection starts at the top of the page.
+                let above = glyph.rect.top_left_y * display.height - POPUP_HEIGHT - GAP;
+                let top = if above >= 8.0 {
+                    above
+                } else {
+                    (glyph.rect.bottom_right_y * display.height + GAP)
+                        .min((display.height - POPUP_HEIGHT - 8.0).max(8.0))
+                };
+                page_column = page_column.child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        // Keep the page's own mouse handlers from replacing the
+                        // selection under the popup.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(self.popup_button(
+                                    "copy-selection-popup",
+                                    IconName::Copy,
+                                    t!("reader.copy"),
+                                    Self::on_copy_popup_click,
+                                    cx,
+                                ))
+                                .child(self.popup_button(
+                                    "explain-selection-popup",
+                                    IconName::Sparkles,
+                                    t!("reader.explain_selection"),
+                                    Self::on_explain_popup_click,
+                                    cx,
+                                )),
+                        ),
+                );
+            }
+            if let Some(explain) = explain.filter(|explain| explain.page == page) {
+                page_column = page_column.child(self.explain_card(explain, display, cx));
+            }
+            div()
+                .flex()
+                .justify_center()
+                .min_w_full()
+                .child(page_column)
+                .into_any_element()
+        } else {
+            let label = if loading {
+                t!("reader.rendering_page", page = page + 1).into_owned()
+            } else {
+                t!("reader.no_page").into_owned()
+            };
+            div()
+                .flex()
+                .justify_center()
+                .min_w_full()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(placeholder_width))
+                        .h(px(placeholder_height))
+                        .bg(theme::surface())
+                        .border_1()
+                        .border_color(theme::border())
+                        .text_size(theme::rem(12.5))
+                        .text_color(theme::faint())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_3()
+                                .when(loading, |this| this.child(Spinner::new()))
+                                .child(label),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        let scroll_handle = reader.scroll_handle.clone();
+        let needs_h_scroll = display.width > page_area_width + 0.5;
+        let page_scroll = div()
+            .id(scroll_id)
+            .flex_1()
+            .min_h_0()
+            .track_scroll(&scroll_handle)
+            .on_scroll(cx.listener(Self::handle_scroll))
+            .overflow_scroll()
+            .bg(theme::canvas())
+            .px(px(32.))
+            .py(px(36.))
+            .child(page_area)
+            .vertical_scrollbar(&scroll_handle);
+        let page_scroll = if needs_h_scroll {
+            page_scroll.horizontal_scrollbar(&scroll_handle)
+        } else {
+            page_scroll
+        };
+
+        let sidebar = show_sidebar.then(|| {
+            self.sidebar(
+                &toc,
+                &bookmarks,
+                sidebar_tab,
+                page,
+                stored_sidebar_width,
+                cx,
+            )
+        });
+
+        div()
+            .key_context("Reader")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(self.reader_header(cx))
+            .child(self.find_bar(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .on_drag_move::<SidebarResize>(cx.listener(
+                        |this, event: &DragMoveEvent<SidebarResize>, window, cx| {
+                            this.resize_sidebar(f32::from(event.event.position.x), window, cx);
+                        },
+                    ))
+                    .children(sidebar)
+                    .child(page_scroll),
+            )
+            .child(self.status_bar(t!("reader.status_hint")))
+    }
+    /// One button of the selection popup: a 10%-larger box around a
+    /// 10%-larger icon than the stock small icon button.
+    fn popup_button(
+        &self,
+        id: &'static str,
+        icon: IconName,
+        label: impl Into<SharedString>,
+        handler: fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let label: SharedString = label.into();
+        button(id)
+            .cursor_pointer()
+            .tooltip(label.clone())
+            .accessibility_label(label)
+            .with_size(px(POPUP_BUTTON))
+            .py(px(POPUP_BUTTON_PAD))
+            .child(Icon::new(icon).with_size(px(POPUP_ICON)).cursor_pointer())
+            .on_click(cx.listener(handler))
+    }
+
+    fn find_bar(&mut self, cx: &mut Context<Self>) -> Div {
+        let Some(find) = self.reader.as_ref().and_then(|reader| reader.find.as_ref()) else {
+            return div();
+        };
+        let input = find.input.clone();
+        let total = find.matches.len();
+        let current = find.current.map(|current| current + 1).unwrap_or(0);
+        let searching = find.searching;
+        let query = find.query.clone();
+        let label = if query.is_empty() {
+            String::new()
+        } else if total == 0 {
+            if searching {
+                t!("reader.find_searching").into_owned()
+            } else {
+                t!("reader.find_no_matches").into_owned()
+            }
+        } else if searching {
+            t!(
+                "reader.find_count_searching",
+                current = current,
+                total = total
+            )
+            .into_owned()
+        } else {
+            t!("reader.find_count", current = current, total = total).into_owned()
+        };
+        let has_matches = total > 0;
+        div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_1()
+            .px(px(20.))
+            .py(px(6.))
+            .child(Input::new(&input).cleanable(true).w(px(200.)))
+            .child(
+                div()
+                    .min_w(px(64.))
+                    .text_center()
+                    .text_size(theme::rem(12.))
+                    .text_color(theme::muted())
+                    .child(label),
+            )
+            .child(
+                icon_button(
+                    "find-prev",
+                    IconName::ChevronUp,
+                    t!("reader.previous_match"),
+                )
+                .ghost()
+                .disabled(!has_matches)
+                .cursor_if_enabled(has_matches)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.step_match(-1, window, cx);
+                })),
+            )
+            .child(
+                icon_button("find-next", IconName::ChevronDown, t!("reader.next_match"))
+                    .ghost()
+                    .disabled(!has_matches)
+                    .cursor_if_enabled(has_matches)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.step_match(1, window, cx);
+                    })),
+            )
+            .child(
+                icon_button("find-close", IconName::Close, t!("reader.close_find"))
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| this.close_find(cx))),
+            )
+    }
+}

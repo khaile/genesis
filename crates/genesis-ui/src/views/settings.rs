@@ -56,6 +56,15 @@ impl GenesisApp {
             ),
             None => return div(),
         };
+        let (llm_endpoint, llm_model, llm_api_key, llm_testing) = match self.settings.as_ref() {
+            Some(settings) => (
+                settings.llm_endpoint.clone(),
+                settings.llm_model.clone(),
+                settings.llm_api_key.clone(),
+                settings.llm_testing,
+            ),
+            None => return div(),
+        };
         let font_size = self.font.size;
         let syncing = self.sync_running;
 
@@ -171,6 +180,53 @@ impl GenesisApp {
                                                     ),
                                             ),
                                     ),
+                            )
+                            .child(h_divider())
+                            .child(section_intro(
+                                t!("settings.llm_title"),
+                                t!("settings.llm_body"),
+                            ))
+                            .child(
+                                Form::new()
+                                    .columns(2)
+                                    .child(
+                                        Field::new()
+                                            .label(t!("settings.llm_endpoint").into_owned())
+                                            .description(
+                                                t!("settings.llm_endpoint_desc").into_owned(),
+                                            )
+                                            .col_span(2)
+                                            .child(Input::new(&llm_endpoint)),
+                                    )
+                                    .child(
+                                        Field::new()
+                                            .label(t!("settings.llm_model").into_owned())
+                                            .description(t!("settings.llm_model_desc").into_owned())
+                                            .child(Input::new(&llm_model)),
+                                    )
+                                    .child(
+                                        Field::new()
+                                            .label(t!("settings.llm_api_key").into_owned())
+                                            .description(
+                                                t!("settings.llm_api_key_desc").into_owned(),
+                                            )
+                                            .child(Input::new(&llm_api_key).mask_toggle()),
+                                    ),
+                            )
+                            .child(
+                                div().flex().justify_end().child(
+                                    button("settings-test-llm")
+                                        .icon(IconName::PlugZap)
+                                        .cursor_if_enabled(!llm_testing)
+                                        .label(t!("settings.test_connection").into_owned())
+                                        .loading(llm_testing)
+                                        .disabled(llm_testing)
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, _window, cx| {
+                                                this.test_llm_connection(cx);
+                                            },
+                                        )),
+                                ),
                             )
                             .child(h_divider())
                             .child(section_intro(
@@ -321,6 +377,39 @@ impl GenesisApp {
                                 "bucket-help",
                                 t!("settings.bucket_help").into_owned(),
                             ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap_3()
+                                    .child(
+                                        button("settings-test")
+                                            .icon(IconName::PlugZap)
+                                            .label(t!("settings.test_connection").into_owned())
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, _window, cx| {
+                                                    this.test_connection(cx);
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        button("settings-sync")
+                                            .icon(IconName::RefreshCw)
+                                            .cursor_if_enabled(!syncing)
+                                            .label(if syncing {
+                                                t!("common.syncing")
+                                            } else {
+                                                t!("settings.sync_now")
+                                            })
+                                            .loading(syncing)
+                                            .disabled(syncing)
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, window, cx| {
+                                                    this.start_sync(window, cx);
+                                                },
+                                            )),
+                                    ),
+                            )
                             .child(h_divider())
                             .child(section_intro(
                                 t!("settings.updates_title"),
@@ -395,27 +484,10 @@ impl GenesisApp {
                             .items_center()
                             .gap_3()
                             .child(
-                                button("settings-test")
-                                    .icon(IconName::PlugZap)
-                                    .label(t!("settings.test_connection").into_owned())
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                        this.test_connection(cx);
-                                    })),
-                            )
-                            .child(
-                                button("settings-sync")
-                                    .icon(IconName::RefreshCw)
-                                    .cursor_if_enabled(!syncing)
-                                    .label(if syncing {
-                                        t!("common.syncing")
-                                    } else {
-                                        t!("settings.sync_now")
-                                    })
-                                    .loading(syncing)
-                                    .disabled(syncing)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.start_sync(window, cx);
-                                    })),
+                                button("settings-close")
+                                    .icon(IconName::Close)
+                                    .label(t!("common.close").into_owned())
+                                    .on_click(cx.listener(Self::on_back_click)),
                             )
                             .child(
                                 button("settings-save")

@@ -1,9 +1,10 @@
 //! Keyboard and menu action handlers.
 
 use super::{
-    About, BackToLibrary, CheckForUpdates, CopySelection, Find, FirstPage, GenesisApp, LastPage,
-    NextPage, OpenFile, OpenSettings, PrevPage, Quit, SidebarTab, SyncNow, ToggleBookmark,
-    ToggleBookmarksPanel, ToggleContentsPanel, ToggleFullscreen, ZoomIn, ZoomOut, ZoomReset,
+    About, BackToLibrary, CheckForUpdates, CopySelection, ExplainSelection, Find, FirstPage,
+    GenesisApp, LastPage, NextPage, OpenFile, OpenSettings, PrevPage, Quit, SidebarTab, SyncNow,
+    ToggleBookmark, ToggleBookmarksPanel, ToggleContentsPanel, ToggleFullscreen, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -21,6 +22,15 @@ impl GenesisApp {
         cx: &mut Context<Self>,
     ) {
         self.copy_selection(cx);
+    }
+
+    pub(super) fn handle_explain_selection(
+        &mut self,
+        _: &ExplainSelection,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.explain_selection(cx);
     }
 
     pub(super) fn handle_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {

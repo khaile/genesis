@@ -51,6 +51,8 @@ pub enum LibraryEvent {
     Status(Message),
     /// A non-fatal problem; the operation may still succeed or be retried.
     Problem(Message),
+    /// A connection test succeeded, with a human-readable summary.
+    Tested(Message),
     /// One file in a multi-file transfer finished or started.
     Progress {
         /// Files handled so far, including the current one.

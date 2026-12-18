@@ -377,7 +377,7 @@ pub(super) async fn test_connection(core: &Core, events: &EventSink) -> Result<(
     let objects = bucket.list(&prefix).await?;
     emit(
         events,
-        LibraryEvent::Status(Message::local(
+        LibraryEvent::Tested(Message::local(
             "sync.connected",
             [
                 ("location", bucket.config().location_label()),

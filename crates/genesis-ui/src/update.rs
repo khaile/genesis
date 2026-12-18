@@ -850,6 +850,8 @@ impl AboutView {
 
 impl Render for AboutView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        const WINDOW_SIZE: f32 = 75.0;
+
         div()
             .size_full()
             .flex()
@@ -858,7 +860,11 @@ impl Render for AboutView {
             .justify_center()
             .gap_4()
             .bg(theme::paper())
-            .child(img(crate::assets::APP_ICON).w(px(96.)).h(px(96.)))
+            .child(
+                img(crate::assets::APP_ICON)
+                    .w(px(WINDOW_SIZE))
+                    .h(px(WINDOW_SIZE)),
+            )
             .child(
                 div()
                     .font_family(theme::SERIF)

@@ -60,7 +60,7 @@ unwrap_used = "warn"
 
 [package]
 name = "genesis"
-version = "0.1.9"
+version = "0.1.10"
 edition.workspace = true
 license.workspace = true
 
