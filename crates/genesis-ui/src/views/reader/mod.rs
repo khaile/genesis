@@ -28,7 +28,7 @@ mod outline;
 mod page;
 mod sidebar;
 
-use page::{PageMarks, selectable_page};
+use page::{GlyphRange, MatchMark, PageMarks, TileSpan, selectable_page};
 use sidebar::SidebarResize;
 
 /// Selection popup button box, a little larger than the stock small icon
@@ -53,7 +53,10 @@ impl GenesisApp {
         let tiles = reader.tiles.clone();
         let spans: Vec<(f32, f32)> = reader.layout.spans().collect();
         let text = reader.text.clone();
-        let selection = reader.selection.map(|selection| selection.range());
+        let selection = reader.selection.map(|selection| {
+            let (start, end) = selection.range();
+            GlyphRange::new(start, end)
+        });
         let selection_head = reader.selection.map(|selection| selection.head);
         let selecting = reader.selecting;
         let marks = PageMarks {
@@ -66,8 +69,9 @@ impl GenesisApp {
                         .iter()
                         .enumerate()
                         .filter(|(_, matched)| matched.page == page)
-                        .map(|(index, matched)| {
-                            (matched.start, matched.end, Some(index) == find.current)
+                        .map(|(index, matched)| MatchMark {
+                            range: GlyphRange::new(matched.start, matched.end),
+                            active: Some(index) == find.current,
                         })
                         .collect()
                 })
@@ -138,7 +142,7 @@ impl GenesisApp {
                             tile_height,
                             text.clone(),
                             marks.clone(),
-                            (*top, *bottom),
+                            TileSpan::new(*top, *bottom),
                             cx.entity(),
                         ));
                     }
@@ -157,7 +161,7 @@ impl GenesisApp {
             }
             let mut page_column = div().relative().shadow_lg().bg(white()).child(column);
             if !selecting
-                && selection.is_some_and(|(start, end)| end > start)
+                && selection.is_some_and(|range| range.len() > 1)
                 && let Some(glyph) = selection_head.and_then(|head| text.get(head))
             {
                 const GAP: f32 = 4.0;

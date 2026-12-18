@@ -12,60 +12,132 @@ use genesis_pdf::text_layer::TextGlyph;
 
 use crate::{app::GenesisApp, theme};
 
+/// An inclusive range of glyph indices into a page's text layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct GlyphRange {
+    start: usize,
+    end: usize,
+}
+
+impl GlyphRange {
+    /// Build a range, ordering the ends so either drag direction reads the
+    /// same.
+    pub(super) fn new(start: usize, end: usize) -> Self {
+        Self {
+            start: start.min(end),
+            end: start.max(end),
+        }
+    }
+
+    /// How many glyphs the range covers.
+    pub(super) fn len(&self) -> usize {
+        self.end.saturating_sub(self.start) + 1
+    }
+
+    /// The glyphs the range covers.
+    fn glyphs<'a>(&self, glyphs: &'a [TextGlyph]) -> impl Iterator<Item = &'a TextGlyph> {
+        glyphs.iter().take(self.end + 1).skip(self.start)
+    }
+}
+
+/// A tile's vertical slice of a page, as fractions of the page height.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TileSpan {
+    top: f32,
+    bottom: f32,
+}
+
+impl TileSpan {
+    pub(super) fn new(top: f32, bottom: f32) -> Self {
+        Self { top, bottom }
+    }
+
+    /// The slice's height, never zero so it can divide.
+    fn height(&self) -> f32 {
+        (self.bottom - self.top).max(f32::EPSILON)
+    }
+
+    /// Whether a page fraction lies inside the slice.
+    fn contains(&self, y: f32) -> bool {
+        y >= self.top && y < self.bottom
+    }
+
+    /// Where a page fraction sits in the slice: 0 at its top, 1 at its bottom.
+    fn local(&self, y: f32) -> f32 {
+        (y - self.top) / self.height()
+    }
+
+    /// The page fraction at a position in the slice, the inverse of `local`.
+    fn at(&self, local: f32) -> f32 {
+        self.top + local * self.height()
+    }
+}
+
 /// Paint one inclusive glyph range, merging neighbours into line runs so the
 /// highlight has no seams between glyphs.
-#[allow(clippy::too_many_arguments)]
 fn paint_glyph_range(
     window: &mut Window,
     glyphs: &[TextGlyph],
-    (start, end): (usize, usize),
-    (tile_top, tile_bottom): (f32, f32),
-    span: f32,
+    range: GlyphRange,
+    tile: TileSpan,
     bounds: Bounds<Pixels>,
     color: gpui_kit::Hsla,
 ) {
     let width = f32::from(bounds.size.width);
     let height = f32::from(bounds.size.height);
     let mut runs: Vec<[f32; 4]> = Vec::new();
-    for glyph in glyphs.iter().take(end + 1).skip(start) {
+
+    for glyph in range.glyphs(glyphs) {
         let center = (glyph.rect[1] + glyph.rect[3]) / 2.0;
-        if center < tile_top || center >= tile_bottom {
+        if !tile.contains(center) {
             continue;
         }
+
         let [x0, y0, x1, y1] = glyph.rect;
         if let Some(run) = runs.last_mut() {
             let same_line = y0 < run[3] && y1 > run[1];
             let gap = x0 - run[2];
             // Bridge spaces inside a line, but not a column gutter.
             let bridge = (run[3] - run[1]).max(y1 - y0);
+
             if same_line && gap <= bridge {
                 run[0] = run[0].min(x0);
                 run[1] = run[1].min(y0);
                 run[2] = run[2].max(x1);
                 run[3] = run[3].max(y1);
+
                 continue;
             }
         }
+
         runs.push([x0, y0, x1, y1]);
     }
+
     for [x0, y0, x1, y1] in runs {
-        let top = (y0 - tile_top) / span;
-        let bottom = (y1 - tile_top) / span;
+        let top = tile.local(y0);
+        let bottom = tile.local(y1);
         let origin = point(
             bounds.left() + px(x0 * width),
             bounds.top() + px(top * height),
         );
+
         let quad_size = size(px((x1 - x0) * width), px((bottom - top) * height));
         window.paint_quad(fill(Bounds::new(origin, quad_size), color));
     }
 }
 
+/// One search hit on a page.
+#[derive(Clone, Copy)]
+pub(super) struct MatchMark {
+    pub(super) range: GlyphRange,
+    pub(super) active: bool,
+}
+
 /// Text ranges painted over a page tile: the user's selection and search hits.
 #[derive(Clone, Default)]
 pub(super) struct PageMarks {
-    pub(super) selection: Option<(usize, usize)>,
-    /// Inclusive glyph ranges, with whether each match is the active one.
-    pub(super) matches: Vec<(usize, usize, bool)>,
+    pub(super) selection: Option<GlyphRange>,
+    pub(super) matches: Vec<MatchMark>,
 }
 
 /// A rendered page with an invisible text layer: drag to select, ⌘C to copy.
@@ -75,10 +147,9 @@ pub(super) fn selectable_page(
     display_height: f32,
     glyphs: Arc<Vec<TextGlyph>>,
     marks: PageMarks,
-    (tile_top, tile_bottom): (f32, f32),
+    tile: TileSpan,
     entity: Entity<GenesisApp>,
 ) -> Canvas<Bounds<Pixels>> {
-    let span = (tile_bottom - tile_top).max(f32::EPSILON);
     canvas(
         move |bounds, _window, _cx| bounds,
         move |bounds, _prepaint, window, _cx| {
@@ -90,33 +161,27 @@ pub(super) fn selectable_page(
 
             // Search hits first, the active one on top, then the selection.
             for active in [false, true] {
-                for (start, end, is_active) in marks.matches.iter() {
-                    if *is_active != active {
+                for mark in marks.matches.iter() {
+                    if mark.active != active {
                         continue;
                     }
+
                     let color = if active {
                         theme::accent_soft(0.45)
                     } else {
                         theme::accent_soft(0.16)
                     };
-                    paint_glyph_range(
-                        window,
-                        &glyphs,
-                        (*start, *end),
-                        (tile_top, tile_bottom),
-                        span,
-                        bounds,
-                        color,
-                    );
+
+                    paint_glyph_range(window, &glyphs, mark.range, tile, bounds, color);
                 }
             }
+
             if let Some(selection) = marks.selection {
                 paint_glyph_range(
                     window,
                     &glyphs,
                     selection,
-                    (tile_top, tile_bottom),
-                    span,
+                    tile,
                     bounds,
                     theme::accent_soft(0.28),
                 );
@@ -135,7 +200,7 @@ pub(super) fn selectable_page(
                 {
                     return;
                 }
-                let index = hit_test(&down_glyphs, bounds, event.position, tile_top, span);
+                let index = hit_test(&down_glyphs, bounds, event.position, tile);
                 down_entity.update(cx, |app, cx| app.begin_selection(index, cx));
             });
 
@@ -155,18 +220,21 @@ pub(super) fn selectable_page(
                         && reader.selection.is_some_and(|selection| {
                             move_glyphs.get(selection.anchor).is_none_or(|glyph| {
                                 let center = (glyph.rect[1] + glyph.rect[3]) / 2.0;
-                                center >= tile_top && center < tile_bottom
+                                tile.contains(center)
                             })
                         })
                 });
+
                 if !anchor_here {
                     return;
                 }
+
                 let position = point(
                     event.position.x.clamp(bounds.left(), bounds.right()),
                     event.position.y.clamp(bounds.top(), bounds.bottom()),
                 );
-                let index = hit_test(&move_glyphs, bounds, position, tile_top, span);
+
+                let index = hit_test(&move_glyphs, bounds, position, tile);
                 move_entity.update(cx, |app, cx| app.extend_selection(index, cx));
             });
 
@@ -189,17 +257,17 @@ fn hit_test(
     glyphs: &[TextGlyph],
     bounds: Bounds<Pixels>,
     position: Point<Pixels>,
-    tile_top: f32,
-    span: f32,
+    tile: TileSpan,
 ) -> usize {
     if glyphs.is_empty() {
         return 0;
     }
+
     let width = f32::from(bounds.size.width).max(1.0);
     let height = f32::from(bounds.size.height).max(1.0);
     let x = (f32::from(position.x - bounds.left()) / width).clamp(0.0, 1.0);
     let local_y = (f32::from(position.y - bounds.top()) / height).clamp(0.0, 1.0);
-    let y = tile_top + local_y * span;
+    let y = tile.at(local_y);
 
     let mut best: Option<(usize, f32)> = None;
     for (index, glyph) in glyphs.iter().enumerate() {
@@ -210,6 +278,7 @@ fn hit_test(
             }
         }
     }
+
     if let Some((index, _)) = best {
         return index;
     }
@@ -228,6 +297,7 @@ fn hit_test(
 
 fn glyph_distance(glyph: &TextGlyph, x: f32, y: f32) -> f32 {
     let (center_x, center_y) = glyph.center();
+
     let horizontal = if x < glyph.rect[0] {
         glyph.rect[0] - x
     } else if x > glyph.rect[2] {
@@ -235,5 +305,6 @@ fn glyph_distance(glyph: &TextGlyph, x: f32, y: f32) -> f32 {
     } else {
         0.0
     };
+
     (center_y - y).abs() * 4.0 + horizontal + (center_x - x).abs() * 0.05
 }
