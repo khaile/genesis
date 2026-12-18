@@ -62,7 +62,6 @@ The project is a Cargo workspace:
 - `crates/genesis-core` – documents, library state, preferences, and bucket
   sync.
 - `crates/genesis-pdf` – page layout, rendering, text, and covers.
-- `crates/genesis-profile` – before/after memory profiles.
 
 Use `cargo nextest run --workspace` to run every crate's tests.
 
@@ -78,20 +77,6 @@ sudo apt install build-essential clang pkg-config \
   libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shm0-dev \
   libvulkan-dev
 ```
-
-## Memory profiling
-
-Run the before/after memory profile in release mode:
-
-```sh
-cargo run --release -p genesis-profile
-```
-
-Each scenario runs its pre-optimization implementation (`before`) and the
-current production path (`after`) in separate child processes, reporting peak
-RSS and elapsed time. `--runs N` controls repetitions (the median is shown),
-and `--scenario NAME` selects one of `import`, `sync-mount`,
-`update-download`, `text-cache`, or `render-copy`.
 
 ## Sync with a Hugging Face bucket
 

@@ -6,10 +6,6 @@ license.workspace = true
 publish = false
 description = "The GPUI application layer for Genesis"
 
-[features]
-# Exposes the update downloader to the memory profile crate.
-profile-hooks = []
-
 [dependencies]
 anyhow.workspace = true
 genesis-core = { path = "../genesis-core" }

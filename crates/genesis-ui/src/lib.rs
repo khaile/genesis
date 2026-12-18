@@ -17,16 +17,3 @@ mod library_view;
 pub mod theme;
 mod update;
 pub mod views;
-
-/// Hooks used by the memory profile suite.
-#[cfg(feature = "profile-hooks")]
-#[doc(hidden)]
-pub mod profile_hooks {
-    use std::path::Path;
-
-    /// Stream a URL to `path` with the updater's downloader and return the
-    /// SHA-256 hex digest of the content.
-    pub fn fetch_update_to_file(url: &str, path: &Path) -> anyhow::Result<String> {
-        crate::update::profile_fetch_to_file(url, path)
-    }
-}
