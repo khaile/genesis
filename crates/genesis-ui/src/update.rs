@@ -446,17 +446,14 @@ fn release_update(release: &GitHubRelease, current: &Version) -> Result<Option<U
     if version <= *current {
         return Ok(None);
     }
-    let asset_name = platform_asset_name(&release.tag_name)?;
-    let asset = release
-        .assets
-        .iter()
-        .find(|asset| asset.name == asset_name)
-        .ok_or_else(|| {
-            anyhow!(
-                "release {} has no {asset_name} download for this platform",
-                release.tag_name
-            )
-        })?;
+    let asset_names = platform_asset_names(&release.tag_name)?;
+    let asset = select_asset(&release.assets, &asset_names).ok_or_else(|| {
+        anyhow!(
+            "release {} has no {} download for this platform",
+            release.tag_name,
+            asset_names.join(" or ")
+        )
+    })?;
     let checksums_url = release
         .assets
         .iter()
@@ -470,27 +467,43 @@ fn release_update(release: &GitHubRelease, current: &Version) -> Result<Option<U
         })?;
     Ok(Some(UpdateInfo {
         version,
-        asset_name,
+        asset_name: asset.name.clone(),
         asset_url: asset.browser_download_url.clone(),
         checksums_url,
     }))
 }
 
-fn platform_asset_name(tag: &str) -> Result<String> {
-    platform_asset_name_for(std::env::consts::OS, std::env::consts::ARCH, tag)
+fn platform_asset_names(tag: &str) -> Result<Vec<String>> {
+    platform_asset_names_for(std::env::consts::OS, std::env::consts::ARCH, tag)
 }
 
-fn platform_asset_name_for(os: &str, arch: &str, tag: &str) -> Result<String> {
+/// The first release asset whose name is one of `names`.
+fn select_asset<'a>(assets: &'a [GitHubAsset], names: &[String]) -> Option<&'a GitHubAsset> {
+    assets.iter().find(|asset| names.contains(&asset.name))
+}
+
+/// Every asset name a release may have published for this platform, most
+/// current first. macOS releases before the naming cleanup prefixed the
+/// version with `v`, so both spellings are accepted.
+fn platform_asset_names_for(os: &str, arch: &str, tag: &str) -> Result<Vec<String>> {
     let version = tag.trim_start_matches('v');
     match os {
-        "macos" => Ok(format!("{}-{tag}-macos-universal.zip", brand::NAME)),
+        "macos" => {
+            let current = format!("{}-{version}-macos-universal.zip", brand::NAME);
+            let legacy = format!("{}-{tag}-macos-universal.zip", brand::NAME);
+            Ok(if legacy == current {
+                vec![current]
+            } else {
+                vec![current, legacy]
+            })
+        }
         "linux" => {
             let target = match arch {
                 "x86_64" => "x86_64-unknown-linux-gnu",
                 "aarch64" => "aarch64-unknown-linux-gnu",
                 other => bail!("unsupported Linux architecture: {other}"),
             };
-            Ok(format!("{}-{version}-{target}.tar.gz", brand::NAME))
+            Ok(vec![format!("{}-{version}-{target}.tar.gz", brand::NAME)])
         }
         other => bail!("unsupported operating system: {other}"),
     }

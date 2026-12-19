@@ -23,29 +23,64 @@ fn release(tag: &str, assets: &[(&str, &str)]) -> GitHubRelease {
 
 #[test]
 fn asset_names_match_the_release_workflow() {
+    let macos = vec![
+        "genesis-1.2.3-macos-universal.zip".to_string(),
+        "genesis-v1.2.3-macos-universal.zip".to_string(),
+    ];
     assert_eq!(
-        platform_asset_name_for("macos", "aarch64", "v1.2.3").unwrap(),
-        "genesis-v1.2.3-macos-universal.zip"
+        platform_asset_names_for("macos", "aarch64", "v1.2.3").unwrap(),
+        macos
     );
     assert_eq!(
-        platform_asset_name_for("macos", "x86_64", "v1.2.3").unwrap(),
-        "genesis-v1.2.3-macos-universal.zip"
+        platform_asset_names_for("macos", "x86_64", "v1.2.3").unwrap(),
+        macos
+    );
+    // A tag without the leading v yields a single name.
+    assert_eq!(
+        platform_asset_names_for("macos", "aarch64", "1.2.3").unwrap(),
+        vec!["genesis-1.2.3-macos-universal.zip".to_string()]
     );
     assert_eq!(
-        platform_asset_name_for("linux", "x86_64", "v1.2.3").unwrap(),
-        "genesis-1.2.3-x86_64-unknown-linux-gnu.tar.gz"
+        platform_asset_names_for("linux", "x86_64", "v1.2.3").unwrap(),
+        vec!["genesis-1.2.3-x86_64-unknown-linux-gnu.tar.gz".to_string()]
     );
     assert_eq!(
-        platform_asset_name_for("linux", "aarch64", "v1.2.3").unwrap(),
-        "genesis-1.2.3-aarch64-unknown-linux-gnu.tar.gz"
+        platform_asset_names_for("linux", "aarch64", "v1.2.3").unwrap(),
+        vec!["genesis-1.2.3-aarch64-unknown-linux-gnu.tar.gz".to_string()]
     );
-    assert!(platform_asset_name_for("linux", "riscv64", "v1.2.3").is_err());
-    assert!(platform_asset_name_for("windows", "x86_64", "v1.2.3").is_err());
+    assert!(platform_asset_names_for("linux", "riscv64", "v1.2.3").is_err());
+    assert!(platform_asset_names_for("windows", "x86_64", "v1.2.3").is_err());
+}
+
+#[test]
+fn legacy_macos_asset_names_are_still_accepted() {
+    let names = platform_asset_names_for("macos", "aarch64", "v9.9.9").unwrap();
+    let legacy = [GitHubAsset {
+        name: "genesis-v9.9.9-macos-universal.zip".into(),
+        browser_download_url: "https://example.com/legacy".into(),
+    }];
+    assert_eq!(
+        select_asset(&legacy, &names).unwrap().browser_download_url,
+        "https://example.com/legacy"
+    );
+
+    let current = [GitHubAsset {
+        name: "genesis-9.9.9-macos-universal.zip".into(),
+        browser_download_url: "https://example.com/current".into(),
+    }];
+    assert_eq!(
+        select_asset(&current, &names).unwrap().browser_download_url,
+        "https://example.com/current"
+    );
 }
 
 #[test]
 fn only_newer_releases_offer_an_update() {
-    let asset = platform_asset_name("v9.9.9").unwrap();
+    let asset = platform_asset_names("v9.9.9")
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
     let assets = [
         (asset.as_str(), "https://example.com/asset"),
         ("SHA256SUMS", "https://example.com/SHA256SUMS"),
@@ -73,7 +108,11 @@ fn only_newer_releases_offer_an_update() {
 
 #[test]
 fn releases_without_a_checksum_or_asset_are_rejected() {
-    let asset = platform_asset_name("v9.9.9").unwrap();
+    let asset = platform_asset_names("v9.9.9")
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
     let current = Version::parse("1.0.0").unwrap();
     let no_checksum = [(asset.as_str(), "https://example.com/asset")];
     assert!(release_update(&release("v9.9.9", &no_checksum), &current).is_err());

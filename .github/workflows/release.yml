@@ -63,7 +63,7 @@ jobs:
 
           codesign --force --deep --sign - "$APP"
           ditto -c -k --keepParent "$APP" \
-            "dist/genesis-${GITHUB_REF_NAME}-macos-universal.zip"
+            "dist/genesis-${VERSION}-macos-universal.zip"
 
       - uses: actions/upload-artifact@v7
         with:
