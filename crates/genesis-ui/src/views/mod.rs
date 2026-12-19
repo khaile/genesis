@@ -50,7 +50,7 @@ impl GenesisApp {
             .right(div().text_color(theme::faint()).child(hint.into()))
     }
 
-    /// The floating toast in the top-right corner, if one is showing. It
+    /// The floating toast in the bottom-right corner, if one is showing. It
     /// mirrors the default notification look (type icon, message, card) and is
     /// drawn above every view, so update messages reach the reader and Settings
     /// too. Actionable toasts carry a button and a close control.
@@ -82,7 +82,8 @@ impl GenesisApp {
         Some(
             div()
                 .absolute()
-                .top(px(5.))
+                // Bottom-right, clearing the 32px status bar of each view.
+                .bottom(px(37.))
                 .right(px(5.))
                 .max_w(px(380.))
                 .flex()
