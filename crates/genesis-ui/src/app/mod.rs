@@ -53,7 +53,7 @@ use genesis_pdf::{
 };
 use llm::{LlmEvents, LlmWorker};
 
-/// How often an enabled auto check looks for a newer release.
+/// How often an enabled auto-update looks for a newer release.
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 actions!(
@@ -170,7 +170,7 @@ pub(crate) struct Status {
     pub kind: StatusKind,
 }
 
-/// A transient message shown in the top-right corner of the window.
+/// A transient message shown in the bottom-right corner of the window.
 #[derive(Clone, Debug)]
 pub(crate) struct Toast {
     /// Text to show.
@@ -447,7 +447,7 @@ impl GenesisApp {
             AppMenuBar::new(cx)
         });
         let auto_update = load_auto_update(&prefs);
-        // The header's update icon follows the controller's status.
+        // The toast's progress bar follows the controller's status.
         cx.observe(&update, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&update, |this, _, event: &UpdateEvent, cx| match event {
             UpdateEvent::Toast {
@@ -522,7 +522,7 @@ impl GenesisApp {
     }
 
     /// Check for updates at launch and then once per hour, for as long as
-    /// auto check is on. The loop keeps running while the setting is off (it
+    /// auto-update is on. The loop keeps running while the setting is off (it
     /// just skips the check), so toggling it in Settings needs no restart.
     fn spawn_auto_update_check(&self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
@@ -678,7 +678,7 @@ impl GenesisApp {
         cx.notify();
     }
 
-    /// Show a toast in the top-right corner, replacing the previous one. A
+    /// Show a toast in the bottom-right corner, replacing the previous one. A
     /// toast without an action hides itself after a few seconds; one with an
     /// action stays until the user acts on it or dismisses it.
     pub(crate) fn show_toast(

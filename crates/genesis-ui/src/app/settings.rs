@@ -190,8 +190,8 @@ impl GenesisApp {
                 self.font = FontConfig::load(&self.prefs).unwrap_or_default();
                 self.auto_update = auto_update;
                 if auto_update {
-                    // A fresh check so the header icon reflects the setting
-                    // right away (no-op while one is already running).
+                    // A fresh check so an update is picked up right away
+                    // (no-op while one is already running).
                     self.update
                         .update(cx, |update, cx| update.check(CheckNotice::Silent, true, cx));
                 }

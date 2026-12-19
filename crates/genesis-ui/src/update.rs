@@ -25,20 +25,16 @@ use crate::theme;
 /// Preference key for "update automatically".
 const KEY_AUTO_UPDATE: &str = "update.auto_update";
 
-/// Key used before automatic updates were introduced, still read so an
-/// existing choice carries over.
-const LEGACY_KEY_AUTO_CHECK: &str = "update.auto_check";
-
 /// Whether updates are checked, downloaded and installed automatically (at
-/// launch and hourly). Defaults to on.
+/// launch and hourly). Off by default: installing a release replaces the
+/// running app, so it is opt-in.
 pub(crate) fn load_auto_update(prefs: &Preferences) -> bool {
     prefs
         .get(KEY_AUTO_UPDATE)
         .ok()
         .flatten()
-        .or_else(|| prefs.get(LEGACY_KEY_AUTO_CHECK).ok().flatten())
         .map(|value| value != "0")
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 /// Persist the auto-update choice (`"1"` / `"0"`, like other boolean prefs).
@@ -154,12 +150,12 @@ impl UpdateSource for GitHubSource {
     }
 }
 
-/// Whether a check's outcome should be shown as a toast.
+/// Whether a check's progress and outcome should be shown as toasts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CheckNotice {
     /// Report quietly; background checks must not toast every hour.
     Silent,
-    /// Toast "up to date" and errors, for checks the user asked for.
+    /// Toast progress and the outcome, for checks the user asked for.
     Toast,
 }
 
@@ -1138,22 +1134,13 @@ mod tests {
     }
 
     #[test]
-    fn auto_update_is_on_by_default_and_round_trips() {
+    fn auto_update_is_off_by_default_and_round_trips() {
         let prefs = Preferences::open_in_memory().unwrap();
+        assert!(!load_auto_update(&prefs));
+        save_auto_update(&prefs, true).unwrap();
         assert!(load_auto_update(&prefs));
         save_auto_update(&prefs, false).unwrap();
         assert!(!load_auto_update(&prefs));
-        save_auto_update(&prefs, true).unwrap();
-        assert!(load_auto_update(&prefs));
-    }
-
-    #[test]
-    fn the_old_auto_check_choice_carries_over() {
-        let prefs = Preferences::open_in_memory().unwrap();
-        prefs.set(LEGACY_KEY_AUTO_CHECK, "0").unwrap();
-        assert!(!load_auto_update(&prefs));
-        save_auto_update(&prefs, true).unwrap();
-        assert!(load_auto_update(&prefs));
     }
 
     #[test]

@@ -66,6 +66,10 @@ impl GenesisApp {
         let action = toast.action;
         let updating = self.update.read(cx).is_updating();
         let progress = self.update.read(cx).progress_percent();
+        let progress_label = match progress {
+            Some(value) => format!("{} {}%", t!("update.downloading"), value.round() as u32),
+            None => t!("update.downloading").into_owned(),
+        };
         let action_button = action.map(|action| {
             let (icon, label) = match action {
                 UpdateAction::Install => (IconName::Download, t!("update.download")),
@@ -88,8 +92,10 @@ impl GenesisApp {
         Some(
             div()
                 .absolute()
-                // Bottom-right, clearing the 32px status bar of each view.
-                .bottom(px(37.))
+                // Bottom-right, above the footer controls (status bar plus
+                // Settings' buttons or the library pager) so a persistent
+                // toast never covers them.
+                .bottom(px(96.))
                 .right(px(5.))
                 // Keep clicks inside the toast from reaching controls painted
                 // underneath it (for example the library's next-page button).
@@ -129,7 +135,8 @@ impl GenesisApp {
                                             Progress::new("toast-progress")
                                                 .value(progress.unwrap_or(0.))
                                                 .loading(progress.is_none())
-                                                .color(theme::accent()),
+                                                .color(theme::accent())
+                                                .accessibility_label(progress_label.clone()),
                                         ),
                                     )
                                     .children(progress.map(|value| {
