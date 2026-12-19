@@ -113,7 +113,13 @@ mod tests {
             ThemePreference::System.mode(WindowAppearance::Light),
             Mode::Light
         );
-        assert_eq!(ThemePreference::Light.mode(WindowAppearance::Dark), Mode::Light);
-        assert_eq!(ThemePreference::Dark.mode(WindowAppearance::Light), Mode::Dark);
+        assert_eq!(
+            ThemePreference::Light.mode(WindowAppearance::Dark),
+            Mode::Light
+        );
+        assert_eq!(
+            ThemePreference::Dark.mode(WindowAppearance::Light),
+            Mode::Dark
+        );
     }
 }

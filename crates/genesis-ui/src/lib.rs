@@ -8,8 +8,8 @@
 
 rust_i18n::i18n!("locales", fallback = "en-US");
 
-pub mod appearance;
 pub mod app;
+pub mod appearance;
 pub mod assets;
 pub mod components;
 pub mod fonts;

@@ -129,7 +129,11 @@ impl GenesisApp {
                 ThemePreference::Dark => IconName::Moon,
             })
             .label(theme_label(preference));
-            let choice = if chosen { choice.primary() } else { choice.ghost() };
+            let choice = if chosen {
+                choice.primary()
+            } else {
+                choice.ghost()
+            };
             theme_buttons.push(choice.on_click(cx.listener(
                 move |this, _: &ClickEvent, window, cx| {
                     this.preview_theme(preference, window, cx);
@@ -159,12 +163,14 @@ impl GenesisApp {
                 row.text_color(theme::muted())
                     .hover(|style| style.bg(theme::surface()).text_color(theme::ink()))
             };
-            nav_items.push(row.on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                if let Some(settings) = this.settings.as_mut() {
-                    settings.tab = entry;
-                }
-                cx.notify();
-            })));
+            nav_items.push(
+                row.on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    if let Some(settings) = this.settings.as_mut() {
+                        settings.tab = entry;
+                    }
+                    cx.notify();
+                })),
+            );
         }
 
         let appearance = settings_body()
@@ -212,11 +218,11 @@ impl GenesisApp {
                                         )
                                         .ghost()
                                         .disabled(font_size <= MIN_SIZE)
-                                        .on_click(cx.listener(
-                                            |this, _: &ClickEvent, _window, cx| {
+                                        .on_click(
+                                            cx.listener(|this, _: &ClickEvent, _window, cx| {
                                                 this.change_font_size(-SIZE_STEP, cx);
-                                            },
-                                        )),
+                                            }),
+                                        ),
                                     )
                                     .child(
                                         div()
@@ -234,11 +240,11 @@ impl GenesisApp {
                                         )
                                         .ghost()
                                         .disabled(font_size >= MAX_SIZE)
-                                        .on_click(cx.listener(
-                                            |this, _: &ClickEvent, _window, cx| {
+                                        .on_click(
+                                            cx.listener(|this, _: &ClickEvent, _window, cx| {
                                                 this.change_font_size(SIZE_STEP, cx);
-                                            },
-                                        )),
+                                            }),
+                                        ),
                                     ),
                             ),
                     ),
