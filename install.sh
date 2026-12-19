@@ -121,8 +121,13 @@ ARCH=$(uname -m)
 TARGET=""
 case "$OS" in
     Darwin)
-        # Universal binary: covers both arm64 and x86_64.
-        ASSET="genesis-${TAG}-macos-universal.zip"
+        # Universal binary: covers both arm64 and x86_64. Current releases
+        # name the asset with the bare version; older ones used the tag
+        # (with its leading v), so fall back to that.
+        ASSET="genesis-${VERSION}-macos-universal.zip"
+        if ! curl -fsIL -o /dev/null "$BASE_URL/$ASSET" 2>/dev/null; then
+            ASSET="genesis-${TAG}-macos-universal.zip"
+        fi
         ;;
     Linux)
         case "$ARCH" in
