@@ -12,7 +12,7 @@ use gpui_kit::{
     px, size,
 };
 
-use crate::update::{AboutView, CheckNotice};
+use crate::update::{AboutView, CheckNotice, UpdateAction};
 
 impl GenesisApp {
     pub(super) fn handle_copy_selection(
@@ -149,8 +149,8 @@ impl GenesisApp {
         self.show_about(window, cx);
     }
 
-    /// Check quietly in the background: an available update shows up as the
-    /// header's download icon, and only "up to date" (or an error) toasts.
+    /// Check for an update and toast the outcome. With automatic updates on,
+    /// an available release is downloaded and installed right away.
     pub(super) fn handle_check_for_updates(
         &mut self,
         _: &CheckForUpdates,
@@ -158,8 +158,19 @@ impl GenesisApp {
         cx: &mut Context<Self>,
     ) {
         let _ = window;
-        self.update
-            .update(cx, |update, cx| update.check(CheckNotice::Toast, cx));
+        let auto_install = self.auto_update;
+        self.update.update(cx, |update, cx| {
+            update.check(CheckNotice::Toast, auto_install, cx)
+        });
+    }
+
+    /// The button on an update toast: install the available update or restart
+    /// into the installed one.
+    pub(crate) fn handle_toast_action(&mut self, action: UpdateAction, cx: &mut Context<Self>) {
+        match action {
+            UpdateAction::Install => self.update.update(cx, |update, cx| update.install(cx)),
+            UpdateAction::Restart => self.update.update(cx, |update, cx| update.restart(cx)),
+        }
     }
 
     /// The header's download icon: fetch and install the available update.

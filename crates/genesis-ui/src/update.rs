@@ -21,23 +21,28 @@ use sha2::{Digest, Sha256};
 use crate::app::{BuildInfo, StatusKind};
 use crate::theme;
 
-/// Preference key for "check for updates automatically".
-const KEY_AUTO_CHECK: &str = "update.auto_check";
+/// Preference key for "update automatically".
+const KEY_AUTO_UPDATE: &str = "update.auto_update";
 
-/// Whether updates are checked automatically (at launch and hourly).
-/// Defaults to on.
-pub(crate) fn load_auto_check(prefs: &Preferences) -> bool {
+/// Key used before automatic updates were introduced, still read so an
+/// existing choice carries over.
+const LEGACY_KEY_AUTO_CHECK: &str = "update.auto_check";
+
+/// Whether updates are checked, downloaded and installed automatically (at
+/// launch and hourly). Defaults to on.
+pub(crate) fn load_auto_update(prefs: &Preferences) -> bool {
     prefs
-        .get(KEY_AUTO_CHECK)
+        .get(KEY_AUTO_UPDATE)
         .ok()
         .flatten()
+        .or_else(|| prefs.get(LEGACY_KEY_AUTO_CHECK).ok().flatten())
         .map(|value| value != "0")
         .unwrap_or(true)
 }
 
-/// Persist the auto-check choice (`"1"` / `"0"`, like other boolean prefs).
-pub(crate) fn save_auto_check(prefs: &Preferences, enabled: bool) -> Result<()> {
-    prefs.set(KEY_AUTO_CHECK, if enabled { "1" } else { "0" })
+/// Persist the auto-update choice (`"1"` / `"0"`, like other boolean prefs).
+pub(crate) fn save_auto_update(prefs: &Preferences, enabled: bool) -> Result<()> {
+    prefs.set(KEY_AUTO_UPDATE, if enabled { "1" } else { "0" })
 }
 
 fn release_api_url() -> String {
@@ -95,6 +100,15 @@ impl Relaunch {
     }
 }
 
+/// What an update toast's action button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpdateAction {
+    /// Download and install the available update.
+    Install,
+    /// Restart into the installed update.
+    Restart,
+}
+
 /// Something the update flow asks the app to surface.
 #[derive(Clone, Debug)]
 pub(crate) enum UpdateEvent {
@@ -104,6 +118,8 @@ pub(crate) enum UpdateEvent {
         message: SharedString,
         /// Tone of the toast (info, success, error).
         kind: StatusKind,
+        /// An optional button that continues the update flow.
+        action: Option<UpdateAction>,
     },
 }
 
@@ -183,15 +199,47 @@ impl UpdateController {
     }
 
     /// Check GitHub for a release newer than this build. `notice` decides
-    /// whether the outcome is toasted (the user asked) or quiet (background).
-    /// An installed update stays in `Ready` until the app restarts, so
-    /// re-checking must not offer to install the same version again.
-    pub(crate) fn check(&mut self, notice: CheckNotice, cx: &mut Context<Self>) {
-        if matches!(
-            self.status,
-            UpdateStatus::Checking | UpdateStatus::Updating | UpdateStatus::Ready { .. }
-        ) {
-            return;
+    /// whether progress and the outcome are toasted (the user asked) or quiet
+    /// (background). When `auto_install` is set, an available update is
+    /// downloaded and installed right away. An installed update stays in
+    /// `Ready` until the app restarts, so re-checking must not offer to install
+    /// the same version again.
+    pub(crate) fn check(
+        &mut self,
+        notice: CheckNotice,
+        auto_install: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match self.status {
+            UpdateStatus::Checking => return,
+            UpdateStatus::Updating => {
+                if notice == CheckNotice::Toast {
+                    cx.emit(UpdateEvent::Toast {
+                        message: t!("update.downloading").into_owned().into(),
+                        kind: StatusKind::Info,
+                        action: None,
+                    });
+                }
+                return;
+            }
+            UpdateStatus::Ready { .. } => {
+                if notice == CheckNotice::Toast {
+                    cx.emit(UpdateEvent::Toast {
+                        message: t!("update.restart_ready").into_owned().into(),
+                        kind: StatusKind::Success,
+                        action: Some(UpdateAction::Restart),
+                    });
+                }
+                return;
+            }
+            _ => {}
+        }
+        if notice == CheckNotice::Toast {
+            cx.emit(UpdateEvent::Toast {
+                message: t!("update.checking").into_owned().into(),
+                kind: StatusKind::Info,
+                action: None,
+            });
         }
         self.status = UpdateStatus::Checking;
         cx.notify();
@@ -211,7 +259,18 @@ impl UpdateController {
                     return;
                 }
                 this.status = match result {
-                    Ok(Some(info)) => UpdateStatus::Available(info),
+                    Ok(Some(info)) => {
+                        if notice == CheckNotice::Toast && !auto_install {
+                            cx.emit(UpdateEvent::Toast {
+                                message: t!("update.available", version = info.version.to_string())
+                                    .into_owned()
+                                    .into(),
+                                kind: StatusKind::Info,
+                                action: Some(UpdateAction::Install),
+                            });
+                        }
+                        UpdateStatus::Available(info)
+                    }
                     Ok(None) => {
                         if notice == CheckNotice::Toast {
                             cx.emit(UpdateEvent::Toast {
@@ -219,6 +278,7 @@ impl UpdateController {
                                     .into_owned()
                                     .into(),
                                 kind: StatusKind::Info,
+                                action: None,
                             });
                         }
                         UpdateStatus::UpToDate
@@ -232,11 +292,15 @@ impl UpdateController {
                                     .into_owned()
                                     .into(),
                                 kind: StatusKind::Error,
+                                action: None,
                             });
                         }
                         UpdateStatus::Error
                     }
                 };
+                if auto_install && matches!(this.status, UpdateStatus::Available(_)) {
+                    this.install(cx);
+                }
                 cx.notify();
             });
         })
@@ -251,6 +315,13 @@ impl UpdateController {
         let info = info.clone();
         let version = info.version.clone();
         self.status = UpdateStatus::Updating;
+        cx.emit(UpdateEvent::Toast {
+            message: t!("update.downloading_version", version = version.to_string())
+                .into_owned()
+                .into(),
+            kind: StatusKind::Info,
+            action: None,
+        });
         cx.notify();
 
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -280,6 +351,7 @@ impl UpdateController {
                                 .into_owned()
                                 .into(),
                             kind: StatusKind::Success,
+                            action: Some(UpdateAction::Restart),
                         });
                         UpdateStatus::Ready { relaunch }
                     }
@@ -291,6 +363,7 @@ impl UpdateController {
                                 .into_owned()
                                 .into(),
                             kind: StatusKind::Error,
+                            action: None,
                         });
                         UpdateStatus::Error
                     }
@@ -317,6 +390,7 @@ impl UpdateController {
                         .into_owned()
                         .into(),
                     kind: StatusKind::Error,
+                    action: None,
                 });
                 self.status = UpdateStatus::Error;
                 cx.notify();
@@ -1038,13 +1112,22 @@ mod tests {
     }
 
     #[test]
-    fn auto_check_is_on_by_default_and_round_trips() {
+    fn auto_update_is_on_by_default_and_round_trips() {
         let prefs = Preferences::open_in_memory().unwrap();
-        assert!(load_auto_check(&prefs));
-        save_auto_check(&prefs, false).unwrap();
-        assert!(!load_auto_check(&prefs));
-        save_auto_check(&prefs, true).unwrap();
-        assert!(load_auto_check(&prefs));
+        assert!(load_auto_update(&prefs));
+        save_auto_update(&prefs, false).unwrap();
+        assert!(!load_auto_update(&prefs));
+        save_auto_update(&prefs, true).unwrap();
+        assert!(load_auto_update(&prefs));
+    }
+
+    #[test]
+    fn the_old_auto_check_choice_carries_over() {
+        let prefs = Preferences::open_in_memory().unwrap();
+        prefs.set(LEGACY_KEY_AUTO_CHECK, "0").unwrap();
+        assert!(!load_auto_update(&prefs));
+        save_auto_update(&prefs, true).unwrap();
+        assert!(load_auto_update(&prefs));
     }
 
     #[test]

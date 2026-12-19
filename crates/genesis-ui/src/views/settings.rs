@@ -79,7 +79,7 @@ impl GenesisApp {
             auto_sync,
             font_family,
             theme_preference,
-            auto_check_updates,
+            auto_update,
             tab,
         ) = match self.settings.as_ref() {
             Some(settings) => (
@@ -93,7 +93,7 @@ impl GenesisApp {
                 settings.auto_sync,
                 settings.font_family.clone(),
                 settings.theme_preference,
-                settings.auto_check_updates,
+                settings.auto_update,
                 settings.tab,
             ),
             None => return div(),
@@ -489,23 +489,23 @@ impl GenesisApp {
                             .child(
                                 div()
                                     .text_size(theme::rem(13.))
-                                    .child(t!("settings.auto_check_updates")),
+                                    .child(t!("settings.auto_update")),
                             )
                             .child(
                                 div()
                                     .text_size(theme::rem(11.5))
                                     .line_height(theme::rem(18.))
                                     .text_color(theme::muted())
-                                    .child(t!("settings.auto_check_updates_desc")),
+                                    .child(t!("settings.auto_update_desc")),
                             ),
                     )
                     .child(
-                        Switch::new("auto-check-updates")
-                            .checked(auto_check_updates)
+                        Switch::new("auto-update")
+                            .checked(auto_update)
                             .clickable()
                             .on_change(cx.listener(|this, checked, _window, cx| {
                                 if let Some(settings) = this.settings.as_mut() {
-                                    settings.auto_check_updates = *checked;
+                                    settings.auto_update = *checked;
                                 }
                                 cx.notify();
                             })),

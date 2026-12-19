@@ -5,7 +5,7 @@ pub mod reader;
 pub mod settings;
 
 use gpui_kit::{
-    Context, Div, SharedString,
+    ClickEvent, Context, Div, SharedString,
     assets::IconName,
     component::{Icon, Sizable as _, button::ButtonVariants as _, status_bar::StatusBar},
     div,
@@ -16,8 +16,9 @@ use rust_i18n::t;
 
 use crate::{
     app::{GenesisApp, StatusKind},
-    components::button,
+    components::{button, icon_button},
     theme,
+    update::UpdateAction,
 };
 
 impl GenesisApp {
@@ -50,15 +51,34 @@ impl GenesisApp {
     }
 
     /// The floating toast in the top-right corner, if one is showing. It
-    /// mirrors the default notification look (type icon, message, card) but
-    /// carries no close button: it hides itself after a few seconds.
-    pub(crate) fn toast_layer(&self) -> Option<Div> {
+    /// mirrors the default notification look (type icon, message, card) and is
+    /// drawn above every view, so update messages reach the reader and Settings
+    /// too. Actionable toasts carry a button and a close control.
+    pub(crate) fn toast_layer(&self, cx: &mut Context<Self>) -> Option<Div> {
         let toast = self.toast.as_ref()?;
         let (icon, color) = match toast.kind {
             StatusKind::Info => (IconName::Info, theme::muted()),
             StatusKind::Success => (IconName::CircleCheck, theme::success().into()),
             StatusKind::Error => (IconName::CircleX, theme::danger().into()),
         };
+        let action = toast.action;
+        let action_button = action.map(|action| {
+            button("toast-action")
+                .primary()
+                .label(match action {
+                    UpdateAction::Install => t!("update.download").into_owned(),
+                    UpdateAction::Restart => t!("update.restart_now").into_owned(),
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.handle_toast_action(action, cx);
+                }))
+        });
+        let dismiss = action.map(|_| {
+            icon_button("toast-dismiss", IconName::Close, t!("update.dismiss"))
+                .ghost()
+                .small()
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.dismiss_toast(cx)))
+        });
         Some(
             div()
                 .absolute()
@@ -81,7 +101,9 @@ impl GenesisApp {
                         .text_size(theme::rem(12.5))
                         .line_height(theme::rem(18.))
                         .child(toast.message.clone()),
-                ),
+                )
+                .children(action_button)
+                .children(dismiss),
         )
     }
 
