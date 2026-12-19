@@ -31,6 +31,7 @@ use rust_i18n::t;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::{
+    appearance::ThemePreference,
     fonts::FontConfig,
     i18n::{Locale, LocaleConfig},
     library_view::LibraryView,
@@ -293,8 +294,24 @@ impl Selection {
     }
 }
 
+/// Which category of Settings is shown in the content pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SettingsTab {
+    /// Interface font and theme.
+    #[default]
+    Appearance,
+    /// The AI assistant connection.
+    Assistant,
+    /// Storage bucket and sync.
+    Sync,
+    /// Application updates.
+    Updates,
+}
+
 pub(crate) struct SettingsState {
     pub namespace: Entity<InputState>,
+    /// Which category of Settings is shown.
+    pub tab: SettingsTab,
     pub bucket: Entity<InputState>,
     pub prefix: Entity<InputState>,
     pub mount_path: Entity<InputState>,
@@ -306,6 +323,8 @@ pub(crate) struct SettingsState {
     pub font_family: Entity<SelectState<SearchableVec<SharedString>>>,
     /// Keeps the font-family select wired to the app while Settings is open.
     pub _font_family_subscription: Subscription,
+    /// Light, dark, or follow the system (edited here, applied on save).
+    pub theme_preference: ThemePreference,
     /// Local model server endpoint (OpenAI-compatible base URL).
     pub llm_endpoint: Entity<InputState>,
     /// Model name the local server knows.
@@ -340,6 +359,8 @@ pub struct GenesisApp {
     pub(crate) bucket_config: BucketConfig,
     /// The interface font currently applied (possibly a Settings preview).
     pub(crate) font: FontConfig,
+    /// The theme choice currently applied (possibly a Settings preview).
+    pub(crate) theme_preference: ThemePreference,
     /// Every installed family, plus the configured one, for the font picker.
     pub(crate) font_families: Vec<SharedString>,
     /// Whether to check for updates at launch (see [`load_auto_check`]).
@@ -409,6 +430,8 @@ impl GenesisApp {
         .detach();
         let bucket_config = BucketConfig::load(&prefs).unwrap_or_default();
         let font = FontConfig::load(&prefs).unwrap_or_default();
+        let theme_preference = ThemePreference::load(&prefs);
+        theme::set_mode(theme_preference.mode(window.appearance()), cx);
         let font_families = available_font_families(cx, &font.family);
         let update = cx.new(|_| UpdateController::new(build));
         // Outside macOS the platform keeps the menus to itself, so the
@@ -442,6 +465,15 @@ impl GenesisApp {
         })
         .detach();
 
+        // While the choice is "System", follow the OS switching appearance.
+        cx.observe_window_appearance(window, |this, window, cx| {
+            if this.theme_preference == ThemePreference::System {
+                theme::set_mode(ThemePreference::System.mode(window.appearance()), cx);
+                this.apply_font(cx);
+            }
+        })
+        .detach();
+
         let mut app = Self {
             library,
             prefs,
@@ -457,6 +489,7 @@ impl GenesisApp {
             toast: None,
             bucket_config,
             font,
+            theme_preference,
             font_families,
             auto_check_updates,
             about_window: None,

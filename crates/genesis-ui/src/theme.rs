@@ -1,7 +1,15 @@
 //! Visual language for Genesis: warm paper, ink, and a single rust accent.
+//!
+//! The palette comes in a light and a dark variant. Which one is active is a
+//! process global set by [`set_mode`], so a view can ask for a color without
+//! holding a context.
+
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui_kit::{
-    App, FontWeight, Hsla, Rems, Rgba, SharedString, component::Theme, hsla, px, rems, rgb,
+    App, FontWeight, Hsla, Rems, Rgba, SharedString,
+    component::{Theme, ThemeMode},
+    hsla, px, rems, rgb,
 };
 
 /// Interface sans serif: every label, control, and body text in the app chrome.
@@ -26,82 +34,191 @@ pub const WEIGHT_MEDIUM: FontWeight = FontWeight::MEDIUM;
 /// Semibold text weight.
 pub const WEIGHT_SEMIBOLD: FontWeight = FontWeight::SEMIBOLD;
 
+/// Whether the interface is drawn in its light or dark palette.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// Warm paper with dark ink.
+    #[default]
+    Light,
+    /// Warm charcoal with light ink.
+    Dark,
+}
+
+/// The active [`Mode`], shared by every view in the process.
+static ACTIVE_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// The palette currently in use.
+#[must_use]
+pub fn mode() -> Mode {
+    if ACTIVE_MODE.load(Ordering::Relaxed) == 1 {
+        Mode::Dark
+    } else {
+        Mode::Light
+    }
+}
+
+/// Every color the interface draws with, in one active variant.
+#[derive(Clone, Copy)]
+struct Palette {
+    paper: Rgba,
+    surface: Rgba,
+    canvas: Rgba,
+    ink: Rgba,
+    muted: Hsla,
+    faint: Hsla,
+    accent: Rgba,
+    accent_hover: Rgba,
+    accent_active: Rgba,
+    border: Hsla,
+    border_strong: Hsla,
+    success: Rgba,
+    danger: Rgba,
+    danger_hover: Rgba,
+    danger_active: Rgba,
+    warning: Rgba,
+    info: Rgba,
+    card_shadow: Hsla,
+    overlay: Hsla,
+}
+
+impl Palette {
+    /// Warm paper, dark ink, rust accent.
+    fn light() -> Self {
+        Self {
+            paper: rgb(0xf5f2ea),
+            surface: rgb(0xfbf9f3),
+            canvas: rgb(0xe7e1d5),
+            ink: rgb(0x201e19),
+            muted: hsla(42.0 / 360.0, 0.08, 0.28, 0.62),
+            faint: hsla(42.0 / 360.0, 0.08, 0.28, 0.38),
+            accent: rgb(0xb44a2b),
+            accent_hover: rgb(0x9e3f24),
+            accent_active: rgb(0x8a361e),
+            border: hsla(42.0 / 360.0, 0.1, 0.2, 0.14),
+            border_strong: hsla(14.0 / 360.0, 0.62, 0.44, 0.65),
+            success: rgb(0x3f6b52),
+            danger: rgb(0xa3342a),
+            danger_hover: rgb(0x8f2c24),
+            danger_active: rgb(0x7a251e),
+            warning: rgb(0xb07a2a),
+            info: rgb(0x4a6b7a),
+            card_shadow: hsla(42.0 / 360.0, 0.12, 0.12, 0.12),
+            overlay: Hsla::black().opacity(0.35),
+        }
+    }
+
+    /// Warm charcoal, light ink, a slightly brighter rust accent.
+    fn dark() -> Self {
+        Self {
+            paper: rgb(0x1c1a17),
+            surface: rgb(0x24211d),
+            canvas: rgb(0x131210),
+            ink: rgb(0xebe5d8),
+            muted: hsla(42.0 / 360.0, 0.1, 0.78, 0.62),
+            faint: hsla(42.0 / 360.0, 0.1, 0.72, 0.38),
+            accent: rgb(0xcf6b48),
+            accent_hover: rgb(0xdc7d5a),
+            accent_active: rgb(0xe68f6e),
+            border: hsla(42.0 / 360.0, 0.1, 0.8, 0.16),
+            border_strong: hsla(14.0 / 360.0, 0.6, 0.58, 0.7),
+            success: rgb(0x77b491),
+            danger: rgb(0xdf7565),
+            danger_hover: rgb(0xe98a7b),
+            danger_active: rgb(0xf09f92),
+            warning: rgb(0xd6a04e),
+            info: rgb(0x82a9b9),
+            card_shadow: hsla(0.0, 0.0, 0.0, 0.45),
+            overlay: Hsla::black().opacity(0.6),
+        }
+    }
+}
+
+/// The palette for the active mode.
+fn palette() -> Palette {
+    match mode() {
+        Mode::Light => Palette::light(),
+        Mode::Dark => Palette::dark(),
+    }
+}
+
 /// Main window background.
 #[must_use]
 pub fn paper() -> Rgba {
-    rgb(0xf5f2ea)
+    palette().paper
 }
 
-/// Slightly lighter surface for cards and inputs.
+/// Slightly lifted surface for cards and inputs.
 #[must_use]
 pub fn surface() -> Rgba {
-    rgb(0xfbf9f3)
+    palette().surface
 }
 
 /// Recessed reading canvas behind a page.
 #[must_use]
 pub fn canvas() -> Rgba {
-    rgb(0xe7e1d5)
+    palette().canvas
 }
 
 /// Primary text.
 #[must_use]
 pub fn ink() -> Rgba {
-    rgb(0x201e19)
+    palette().ink
 }
 
 /// Secondary text.
 #[must_use]
 pub fn muted() -> Hsla {
-    hsla(42.0 / 360.0, 0.08, 0.28, 0.62)
+    palette().muted
 }
 
 /// Tertiary text, hints and metadata.
 #[must_use]
 pub fn faint() -> Hsla {
-    hsla(42.0 / 360.0, 0.08, 0.28, 0.38)
+    palette().faint
 }
 
 /// The single accent used for primary actions and focus.
 #[must_use]
 pub fn accent() -> Rgba {
-    rgb(0xb44a2b)
+    palette().accent
 }
 
 /// Accent at low alpha, for selections and tints.
 #[must_use]
 pub fn accent_soft(alpha: f32) -> Hsla {
-    hsla(14.0 / 360.0, 0.62, 0.44, alpha)
+    let accent = palette().accent;
+    let hsla: Hsla = accent.into();
+    hsla.opacity(alpha)
 }
 
 /// Hairline borders.
 #[must_use]
 pub fn border() -> Hsla {
-    hsla(42.0 / 360.0, 0.1, 0.2, 0.14)
+    palette().border
 }
 
 /// Stronger border for focused inputs.
 #[must_use]
 pub fn border_strong() -> Hsla {
-    hsla(14.0 / 360.0, 0.62, 0.44, 0.65)
+    palette().border_strong
 }
 
 /// Confirmation green.
 #[must_use]
 pub fn success() -> Rgba {
-    rgb(0x3f6b52)
+    palette().success
 }
 
 /// Destructive-action red.
 #[must_use]
 pub fn danger() -> Rgba {
-    rgb(0xa3342a)
+    palette().danger
 }
 
-/// Subtle elevation for white cards.
+/// Subtle elevation for cards.
 #[must_use]
 pub fn card_shadow() -> Hsla {
-    hsla(42.0 / 360.0, 0.12, 0.12, 0.12)
+    palette().card_shadow
 }
 
 /// Point the GPUI Kit theme at the interface font and size from Settings.
@@ -124,91 +241,125 @@ pub fn init(cx: &mut App) {
         theme.mono_font_size = px(13.);
         theme.radius = px(6.);
         theme.radius_lg = px(10.);
-
-        let ink = ink().into();
-        let paper = paper().into();
-        let surface = surface().into();
-        let canvas = canvas().into();
-        let accent = accent().into();
-        let border = border();
-        let muted = muted();
-
-        let colors = &mut theme.colors;
-        colors.background = paper;
-        colors.foreground = ink;
-        colors.border = border;
-        colors.input = border;
-        colors.ring = accent;
-        colors.caret = accent;
-        colors.selection = accent_soft(0.22);
-        colors.overlay = Hsla::black().opacity(0.35);
-
-        colors.primary = accent;
-        colors.primary_foreground = surface;
-        colors.primary_hover = rgb(0x9e3f24).into();
-        colors.primary_active = rgb(0x8a361e).into();
-
-        colors.button_primary = accent;
-        colors.button_primary_foreground = surface;
-        colors.button_primary_hover = rgb(0x9e3f24).into();
-        colors.button_primary_active = rgb(0x8a361e).into();
-        colors.button_secondary = surface;
-        colors.button_secondary_foreground = ink;
-        colors.button_secondary_hover = canvas;
-        colors.button_secondary_active = canvas;
-        colors.button_danger = danger().into();
-        colors.button_danger_foreground = surface;
-        colors.button_danger_hover = rgb(0x8f2c24).into();
-        colors.button_danger_active = rgb(0x7a251e).into();
-
-        colors.secondary = surface;
-        colors.secondary_foreground = ink;
-        colors.secondary_hover = canvas;
-        colors.secondary_active = canvas;
-
-        colors.muted = canvas;
-        colors.muted_foreground = muted;
-        colors.accent = surface;
-        colors.accent_foreground = ink;
-
-        colors.button = surface;
-        colors.button_foreground = ink;
-        colors.button_hover = paper;
-        colors.button_active = canvas;
-
-        colors.popover = surface;
-        colors.popover_foreground = ink;
-        colors.list = surface;
-        colors.list_hover = canvas;
-        colors.list_active = accent_soft(0.16);
-        colors.list_active_border = accent;
-        colors.list_even = paper;
-        colors.list_head = paper;
-
-        colors.sidebar = paper;
-        colors.sidebar_foreground = ink;
-        colors.sidebar_border = border;
-        colors.title_bar = paper;
-        colors.title_bar_border = border;
-        colors.status_bar = paper;
-        colors.status_bar_border = border;
-
-        colors.tab = paper;
-        colors.tab_active = surface;
-        colors.tab_foreground = muted;
-        colors.tab_active_foreground = ink;
-        colors.tab_bar = paper;
-
-        colors.danger = danger().into();
-        colors.success = success().into();
-        colors.warning = rgb(0xb07a2a).into();
-        colors.info = rgb(0x4a6b7a).into();
-        colors.link = accent;
-        colors.link_hover = rgb(0x9e3f24).into();
-
-        colors.scrollbar = Hsla::transparent_black();
-        colors.scrollbar_thumb = border;
-        colors.scrollbar_thumb_hover = muted;
-        colors.skeleton = canvas;
     });
+    apply(cx);
+}
+
+/// Switch the whole interface to `mode` and repaint every window.
+pub fn set_mode(mode: Mode, cx: &mut App) {
+    ACTIVE_MODE.store(
+        match mode {
+            Mode::Light => 0,
+            Mode::Dark => 1,
+        },
+        Ordering::Relaxed,
+    );
+    apply(cx);
+}
+
+/// Push the active palette into the GPUI Kit theme.
+///
+/// The mode is written first: setting it makes GPUI Kit load that mode's
+/// registered theme and replace the colors, so the palette is applied in a
+/// second update, after that load, rather than in the same closure.
+fn apply(cx: &mut App) {
+    let current = mode();
+    Theme::update(cx, |theme| {
+        theme.mode = match current {
+            Mode::Light => ThemeMode::Light,
+            Mode::Dark => ThemeMode::Dark,
+        };
+    });
+    Theme::update(cx, apply_palette);
+}
+
+/// Copy the active palette onto every GPUI Kit color role.
+fn apply_palette(theme: &mut Theme) {
+    let p = palette();
+
+    let ink = p.ink.into();
+    let paper = p.paper.into();
+    let surface = p.surface.into();
+    let canvas = p.canvas.into();
+    let accent = p.accent.into();
+    let border = p.border;
+    let muted = p.muted;
+
+    let colors = &mut theme.colors;
+    colors.background = paper;
+    colors.foreground = ink;
+    colors.border = border;
+    colors.input = border;
+    colors.ring = accent;
+    colors.caret = accent;
+    colors.selection = accent_soft(0.22);
+    colors.overlay = p.overlay;
+
+    colors.primary = accent;
+    colors.primary_foreground = surface;
+    colors.primary_hover = p.accent_hover.into();
+    colors.primary_active = p.accent_active.into();
+
+    colors.button_primary = accent;
+    colors.button_primary_foreground = surface;
+    colors.button_primary_hover = p.accent_hover.into();
+    colors.button_primary_active = p.accent_active.into();
+    colors.button_secondary = surface;
+    colors.button_secondary_foreground = ink;
+    colors.button_secondary_hover = canvas;
+    colors.button_secondary_active = canvas;
+    colors.button_danger = p.danger.into();
+    colors.button_danger_foreground = surface;
+    colors.button_danger_hover = p.danger_hover.into();
+    colors.button_danger_active = p.danger_active.into();
+
+    colors.secondary = surface;
+    colors.secondary_foreground = ink;
+    colors.secondary_hover = canvas;
+    colors.secondary_active = canvas;
+
+    colors.muted = canvas;
+    colors.muted_foreground = muted;
+    colors.accent = surface;
+    colors.accent_foreground = ink;
+
+    colors.button = surface;
+    colors.button_foreground = ink;
+    colors.button_hover = paper;
+    colors.button_active = canvas;
+
+    colors.popover = surface;
+    colors.popover_foreground = ink;
+    colors.list = surface;
+    colors.list_hover = canvas;
+    colors.list_active = accent_soft(0.16);
+    colors.list_active_border = accent;
+    colors.list_even = paper;
+    colors.list_head = paper;
+
+    colors.sidebar = paper;
+    colors.sidebar_foreground = ink;
+    colors.sidebar_border = border;
+    colors.title_bar = paper;
+    colors.title_bar_border = border;
+    colors.status_bar = paper;
+    colors.status_bar_border = border;
+
+    colors.tab = paper;
+    colors.tab_active = surface;
+    colors.tab_foreground = muted;
+    colors.tab_active_foreground = ink;
+    colors.tab_bar = paper;
+
+    colors.danger = p.danger.into();
+    colors.success = p.success.into();
+    colors.warning = p.warning.into();
+    colors.info = p.info.into();
+    colors.link = accent;
+    colors.link_hover = p.accent_hover.into();
+
+    colors.scrollbar = Hsla::transparent_black();
+    colors.scrollbar_thumb = border;
+    colors.scrollbar_thumb_hover = muted;
+    colors.skeleton = canvas;
 }
