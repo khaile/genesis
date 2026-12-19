@@ -36,7 +36,7 @@ use crate::{
     i18n::{Locale, LocaleConfig},
     library_view::LibraryView,
     theme,
-    update::{CheckNotice, UpdateController, UpdateEvent, load_auto_check},
+    update::{CheckNotice, UpdateAction, UpdateController, UpdateEvent, load_auto_update},
 };
 use genesis_core::{
     config::BucketConfig,
@@ -53,7 +53,7 @@ use genesis_pdf::{
 };
 use llm::{LlmEvents, LlmWorker};
 
-/// How often an enabled auto check looks for a newer release.
+/// How often an enabled auto-update looks for a newer release.
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 actions!(
@@ -170,13 +170,16 @@ pub(crate) struct Status {
     pub kind: StatusKind,
 }
 
-/// A transient message shown in the top-right corner of the window.
+/// A transient message shown in the bottom-right corner of the window.
 #[derive(Clone, Debug)]
 pub(crate) struct Toast {
     /// Text to show.
     pub message: SharedString,
     /// Tone of the message.
     pub kind: StatusKind,
+    /// An optional button that continues the update flow. Toasts with an
+    /// action stay until the user acts or dismisses them.
+    pub action: Option<UpdateAction>,
 }
 
 /// In-document find: query, results, and which match is active.
@@ -335,8 +338,8 @@ pub(crate) struct SettingsState {
     pub llm_testing: bool,
     /// Sequence number of the running connection test; 0 when none.
     pub llm_test_id: u64,
-    /// Check for updates automatically (edited here, applied on save).
-    pub auto_check_updates: bool,
+    /// Update automatically (edited here, applied on save).
+    pub auto_update: bool,
 }
 
 /// Root view and all shared application state.
@@ -363,8 +366,9 @@ pub struct GenesisApp {
     pub(crate) theme_preference: ThemePreference,
     /// Every installed family, plus the configured one, for the font picker.
     pub(crate) font_families: Vec<SharedString>,
-    /// Whether to check for updates at launch (see [`load_auto_check`]).
-    pub(crate) auto_check_updates: bool,
+    /// Whether to check for, download and install updates automatically (see
+    /// [`load_auto_update`]).
+    pub(crate) auto_update: bool,
     /// The open About window, focused instead of opening another.
     pub(crate) about_window: Option<AnyWindowHandle>,
     /// The in-window menu bar, where the platform has no global one (Linux).
@@ -442,12 +446,16 @@ impl GenesisApp {
             }
             AppMenuBar::new(cx)
         });
-        let auto_check_updates = load_auto_check(&prefs);
-        // The header's update icon follows the controller's status.
+        let auto_update = load_auto_update(&prefs);
+        // The toast's progress bar follows the controller's status.
         cx.observe(&update, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&update, |this, _, event: &UpdateEvent, cx| match event {
-            UpdateEvent::Toast { message, kind } => {
-                this.show_toast(message.clone(), *kind, cx);
+            UpdateEvent::Toast {
+                message,
+                kind,
+                action,
+            } => {
+                this.show_toast(message.clone(), *kind, *action, cx);
             }
         })
         .detach();
@@ -491,7 +499,7 @@ impl GenesisApp {
             font,
             theme_preference,
             font_families,
-            auto_check_updates,
+            auto_update,
             about_window: None,
             menu_bar,
             sync_running: false,
@@ -514,15 +522,15 @@ impl GenesisApp {
     }
 
     /// Check for updates at launch and then once per hour, for as long as
-    /// auto check is on. The loop keeps running while the setting is off (it
+    /// auto-update is on. The loop keeps running while the setting is off (it
     /// just skips the check), so toggling it in Settings needs no restart.
     fn spawn_auto_update_check(&self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 let updated = this.update_in(cx, |app, _window, cx| {
-                    if app.auto_check_updates {
+                    if app.auto_update {
                         app.update
-                            .update(cx, |update, cx| update.check(CheckNotice::Silent, cx));
+                            .update(cx, |update, cx| update.check(CheckNotice::Silent, true, cx));
                     }
                 });
                 if updated.is_err() {
@@ -670,19 +678,26 @@ impl GenesisApp {
         cx.notify();
     }
 
-    /// Show a toast in the top-right corner, replacing the previous one. It
-    /// hides itself after a few seconds, or when its close button is clicked.
+    /// Show a toast in the bottom-right corner, replacing the previous one. A
+    /// toast without an action hides itself after a few seconds; one with an
+    /// action stays until the user acts on it or dismisses it.
     pub(crate) fn show_toast(
         &mut self,
         message: impl Into<SharedString>,
         kind: StatusKind,
+        action: Option<UpdateAction>,
         cx: &mut Context<Self>,
     ) {
         self.toast = Some(Toast {
             message: message.into(),
             kind,
+            action,
         });
         self.toast_sequence += 1;
+        if action.is_some() {
+            cx.notify();
+            return;
+        }
         let sequence = self.toast_sequence;
         let timeout = if kind == StatusKind::Error { 12 } else { 6 };
         cx.spawn(async move |this, cx| {
@@ -690,13 +705,22 @@ impl GenesisApp {
                 .timer(Duration::from_secs(timeout))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.toast_sequence == sequence {
+                // An update in progress keeps its toast: the install will
+                // replace it with the result.
+                if app.toast_sequence == sequence && !app.update.read(cx).is_updating() {
                     app.toast = None;
                     cx.notify();
                 }
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    /// Hide the current toast and cancel its pending timeout.
+    pub(crate) fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        self.toast = None;
+        self.toast_sequence += 1;
         cx.notify();
     }
 }
@@ -719,7 +743,7 @@ impl Render for GenesisApp {
             View::Settings => "Settings",
         };
 
-        let toast = self.toast_layer();
+        let toast = self.toast_layer(cx);
 
         div()
             .relative()

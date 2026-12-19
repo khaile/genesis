@@ -5,9 +5,11 @@ pub mod reader;
 pub mod settings;
 
 use gpui_kit::{
-    Context, Div, SharedString,
+    ClickEvent, Context, Div, SharedString,
     assets::IconName,
-    component::{Icon, Sizable as _, button::ButtonVariants as _, status_bar::StatusBar},
+    component::{
+        Icon, Sizable as _, button::ButtonVariants as _, progress::Progress, status_bar::StatusBar,
+    },
     div,
     prelude::*,
     px,
@@ -16,8 +18,9 @@ use rust_i18n::t;
 
 use crate::{
     app::{GenesisApp, StatusKind},
-    components::button,
+    components::{button, icon_button},
     theme,
+    update::UpdateAction,
 };
 
 impl GenesisApp {
@@ -49,22 +52,55 @@ impl GenesisApp {
             .right(div().text_color(theme::faint()).child(hint.into()))
     }
 
-    /// The floating toast in the top-right corner, if one is showing. It
-    /// mirrors the default notification look (type icon, message, card) but
-    /// carries no close button: it hides itself after a few seconds.
-    pub(crate) fn toast_layer(&self) -> Option<Div> {
+    /// The floating toast in the bottom-right corner, if one is showing. It
+    /// mirrors the default notification look (type icon, message, card) and is
+    /// drawn above every view, so update messages reach the reader and Settings
+    /// too. Actionable toasts carry a button and a close control.
+    pub(crate) fn toast_layer(&self, cx: &mut Context<Self>) -> Option<Div> {
         let toast = self.toast.as_ref()?;
         let (icon, color) = match toast.kind {
             StatusKind::Info => (IconName::Info, theme::muted()),
             StatusKind::Success => (IconName::CircleCheck, theme::success().into()),
             StatusKind::Error => (IconName::CircleX, theme::danger().into()),
         };
+        let action = toast.action;
+        let updating = self.update.read(cx).is_updating();
+        let progress = self.update.read(cx).progress_percent();
+        let progress_label = match progress {
+            Some(value) => format!("{} {}%", t!("update.downloading"), value.round() as u32),
+            None => t!("update.downloading").into_owned(),
+        };
+        let action_button = action.map(|action| {
+            let (icon, label) = match action {
+                UpdateAction::Install => (IconName::Download, t!("update.download")),
+                UpdateAction::Restart => (IconName::RefreshCw, t!("update.restart_now")),
+            };
+            button("toast-action")
+                .primary()
+                .icon(icon)
+                .label(label.into_owned())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.handle_toast_action(action, cx);
+                }))
+        });
+        let dismiss = action.map(|_| {
+            icon_button("toast-dismiss", IconName::Close, t!("update.dismiss"))
+                .ghost()
+                .small()
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.dismiss_toast(cx)))
+        });
         Some(
             div()
                 .absolute()
-                .top(px(5.))
+                // Bottom-right, above the footer controls (status bar plus
+                // Settings' buttons or the library pager) so a persistent
+                // toast never covers them.
+                .bottom(px(96.))
                 .right(px(5.))
-                .max_w(px(380.))
+                // Keep clicks inside the toast from reaching controls painted
+                // underneath it (for example the library's next-page button).
+                .occlude()
+                .max_w(px(640.))
                 .flex()
                 .items_center()
                 .gap_2()
@@ -78,10 +114,42 @@ impl GenesisApp {
                 .child(
                     div()
                         .flex_1()
-                        .text_size(theme::rem(12.5))
-                        .line_height(theme::rem(18.))
-                        .child(toast.message.clone()),
-                ),
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(theme::rem(12.5))
+                                .line_height(theme::rem(18.))
+                                .child(toast.message.clone()),
+                        )
+                        .when(updating, |this| {
+                            this.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div().flex_1().child(
+                                            Progress::new("toast-progress")
+                                                .value(progress.unwrap_or(0.))
+                                                .loading(progress.is_none())
+                                                .color(theme::accent())
+                                                .accessibility_label(progress_label.clone()),
+                                        ),
+                                    )
+                                    .children(progress.map(|value| {
+                                        div()
+                                            .text_size(theme::rem(11.))
+                                            .text_color(theme::muted())
+                                            .child(format!("{}%", value.round() as u32))
+                                    })),
+                            )
+                        }),
+                )
+                .children(action_button)
+                .children(dismiss),
         )
     }
 

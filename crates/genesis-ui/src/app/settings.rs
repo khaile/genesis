@@ -137,7 +137,7 @@ impl GenesisApp {
             }),
             llm_testing: false,
             llm_test_id: 0,
-            auto_check_updates: self.auto_check_updates,
+            auto_update: self.auto_update,
         });
         self.view = View::Settings;
         cx.notify();
@@ -173,27 +173,27 @@ impl GenesisApp {
     pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
         let config = self.collect_bucket_config(cx);
         let llm = self.collect_llm_config(cx);
-        let auto_check = self
+        let auto_update = self
             .settings
             .as_ref()
-            .map(|settings| settings.auto_check_updates)
-            .unwrap_or(self.auto_check_updates);
+            .map(|settings| settings.auto_update)
+            .unwrap_or(self.auto_update);
         let result = config
             .save(&self.prefs)
             .and_then(|()| self.font.save(&self.prefs))
             .and_then(|()| self.theme_preference.save(&self.prefs))
             .and_then(|()| llm.save(&self.prefs))
-            .and_then(|()| crate::update::save_auto_check(&self.prefs, auto_check));
+            .and_then(|()| crate::update::save_auto_update(&self.prefs, auto_update));
         match result {
             Ok(()) => {
                 self.bucket_config = BucketConfig::from_preferences(&self.prefs).unwrap_or(config);
                 self.font = FontConfig::load(&self.prefs).unwrap_or_default();
-                self.auto_check_updates = auto_check;
-                if auto_check {
-                    // A fresh check so the header icon reflects the setting
-                    // right away (no-op while one is already running).
+                self.auto_update = auto_update;
+                if auto_update {
+                    // A fresh check so an update is picked up right away
+                    // (no-op while one is already running).
                     self.update
-                        .update(cx, |update, cx| update.check(CheckNotice::Silent, cx));
+                        .update(cx, |update, cx| update.check(CheckNotice::Silent, true, cx));
                 }
                 self.library.configure(self.bucket_config.clone());
                 // The bucket scope may have changed: re-read the database and

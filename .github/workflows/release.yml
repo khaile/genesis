@@ -63,7 +63,7 @@ jobs:
 
           codesign --force --deep --sign - "$APP"
           ditto -c -k --keepParent "$APP" \
-            "dist/genesis-${GITHUB_REF_NAME}-macos-universal.zip"
+            "dist/genesis-${VERSION}-macos-universal.zip"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -114,10 +114,40 @@ jobs:
           install -Dm755 packaging/install.sh "dist/$NAME/install.sh"
           tar -czf "dist/$NAME.tar.gz" -C dist "$NAME"
 
+      - name: Package AppImage
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          APPDIR="dist/Genesis.AppDir"
+          mkdir -p "$APPDIR/usr/bin" \
+                   "$APPDIR/usr/share/applications" \
+                   "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+          install -Dm755 target/release/genesis "$APPDIR/usr/bin/genesis"
+          install -Dm755 packaging/AppRun "$APPDIR/AppRun"
+          cp packaging/genesis.desktop "$APPDIR/genesis.desktop"
+          cp packaging/genesis.desktop "$APPDIR/usr/share/applications/"
+          cp assets/logo/genesis-icon-256.png "$APPDIR/genesis.png"
+          cp assets/logo/genesis-icon-256.png \
+            "$APPDIR/usr/share/icons/hicolor/256x256/apps/genesis.png"
+
+          case "${{ matrix.arch }}" in
+            x86_64) TOOL=appimagetool-x86_64.AppImage ;;
+            arm64) TOOL=appimagetool-aarch64.AppImage ;;
+            *) echo "unsupported architecture: ${{ matrix.arch }}" >&2; exit 1 ;;
+          esac
+          curl -fsSL -o appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/$TOOL"
+          chmod +x appimagetool
+          # Extract and run: the GitHub runner has no FUSE for the tool itself.
+          APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool \
+            "$APPDIR" "dist/genesis-${VERSION}-${{ matrix.target }}.AppImage"
+
       - uses: actions/upload-artifact@v7
         with:
           name: genesis-linux-${{ matrix.arch }}
-          path: dist/genesis-*.tar.gz
+          path: |
+            dist/genesis-*.tar.gz
+            dist/genesis-*.AppImage
           if-no-files-found: error
 
   release:
