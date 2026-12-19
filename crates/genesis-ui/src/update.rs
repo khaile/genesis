@@ -4,6 +4,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -125,6 +126,34 @@ pub(crate) enum UpdateEvent {
 
 impl EventEmitter<UpdateEvent> for UpdateController {}
 
+/// Progress sink for a download: bytes received and the total, when known.
+type Progress = tokio::sync::mpsc::UnboundedSender<(u64, Option<u64>)>;
+
+/// The network side of updates: finding a release and applying it.
+///
+/// Production talks to GitHub. Tests substitute a fake so the whole flow
+/// (check, install, restart) runs without network access or touching the
+/// running binary.
+trait UpdateSource: Send + Sync + 'static {
+    /// Find a release newer than `current`, if there is one.
+    fn check(&self, current: &Version) -> Result<Option<UpdateInfo>>;
+    /// Download, verify and install `info`, reporting progress.
+    fn install(&self, info: &UpdateInfo, progress: Progress) -> Result<Relaunch>;
+}
+
+/// The real source: GitHub releases, installed in place.
+struct GitHubSource;
+
+impl UpdateSource for GitHubSource {
+    fn check(&self, current: &Version) -> Result<Option<UpdateInfo>> {
+        check_latest(current)
+    }
+
+    fn install(&self, info: &UpdateInfo, progress: Progress) -> Result<Relaunch> {
+        install_update(info, progress)
+    }
+}
+
 /// Whether a check's outcome should be shown as a toast.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CheckNotice {
@@ -150,6 +179,8 @@ pub(crate) struct UpdateController {
     version: &'static str,
     commit: &'static str,
     current: Version,
+    /// Where releases come from and how they are applied.
+    source: Arc<dyn UpdateSource>,
     status: UpdateStatus,
     /// Bytes downloaded and the total size, while an update installs.
     progress: Option<(u64, Option<u64>)>,
@@ -157,10 +188,16 @@ pub(crate) struct UpdateController {
 
 impl UpdateController {
     pub(crate) fn new(build: BuildInfo) -> Self {
+        Self::with_source(build, Arc::new(GitHubSource))
+    }
+
+    /// Build a controller over a specific source. Tests pass a fake.
+    fn with_source(build: BuildInfo, source: Arc<dyn UpdateSource>) -> Self {
         Self {
             version: build.version,
             commit: build.commit,
             current: Version::parse(build.version).unwrap_or_else(|_| Version::new(0, 0, 0)),
+            source,
             status: UpdateStatus::Idle,
             progress: None,
         }
@@ -245,10 +282,11 @@ impl UpdateController {
         cx.notify();
 
         let current = self.current.clone();
+        let source = self.source.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { check_latest(&current) })
+                .spawn(async move { source.check(&current) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -314,6 +352,7 @@ impl UpdateController {
         };
         let info = info.clone();
         let version = info.version.clone();
+        let source = self.source.clone();
         self.status = UpdateStatus::Updating;
         cx.emit(UpdateEvent::Toast {
             message: t!("update.downloading_version", version = version.to_string())
@@ -340,7 +379,7 @@ impl UpdateController {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { install_update(&info, progress_tx) })
+                .spawn(async move { source.install(&info, progress_tx) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.progress = None;
@@ -458,9 +497,6 @@ fn check_latest(current: &Version) -> Result<Option<UpdateInfo>> {
         .context("GitHub returned an unexpected response")?;
     release_update(&release, current)
 }
-
-/// Progress sink for a download: bytes received and the total, when known.
-type Progress = tokio::sync::mpsc::UnboundedSender<(u64, Option<u64>)>;
 
 fn install_update(info: &UpdateInfo, progress: Progress) -> Result<Relaunch> {
     download_and_install(&http_agent(), info, progress)
@@ -1146,5 +1182,225 @@ mod tests {
         assert!(controller.has_update());
         controller.status = UpdateStatus::UpToDate;
         assert!(!controller.has_update());
+    }
+
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use gpui_kit::{AppContext, Entity, TestAppContext};
+
+    /// An update source that answers from memory, never touching the network
+    /// or the running binary.
+    #[derive(Default)]
+    struct FakeSource {
+        release: Mutex<Option<UpdateInfo>>,
+        install_error: Mutex<Option<String>>,
+        checks: AtomicUsize,
+        installs: AtomicUsize,
+    }
+
+    impl FakeSource {
+        fn with_release(version: &str) -> Self {
+            Self {
+                release: Mutex::new(Some(UpdateInfo {
+                    version: Version::parse(version).unwrap(),
+                    asset_name: "app.zip".into(),
+                    asset_url: "https://example.com/app.zip".into(),
+                    checksums_url: "https://example.com/SHA256SUMS".into(),
+                })),
+                ..Self::default()
+            }
+        }
+
+        fn failing_install(error: &str) -> Self {
+            Self {
+                install_error: Mutex::new(Some(error.to_string())),
+                ..Self::with_release("0.2.0")
+            }
+        }
+    }
+
+    impl UpdateSource for FakeSource {
+        fn check(&self, _current: &Version) -> Result<Option<UpdateInfo>> {
+            self.checks.fetch_add(1, Ordering::SeqCst);
+            Ok(self.release.lock().unwrap().clone())
+        }
+
+        fn install(&self, _info: &UpdateInfo, progress: Progress) -> Result<Relaunch> {
+            self.installs.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = self.install_error.lock().unwrap().as_deref() {
+                return Err(anyhow!(error.to_string()));
+            }
+            let _ = progress.send((50, Some(100)));
+            let _ = progress.send((100, Some(100)));
+            Ok(Relaunch {
+                executable: PathBuf::from("/nonexistent/genesis"),
+                app_bundle: None,
+            })
+        }
+    }
+
+    fn update_controller(
+        cx: &mut TestAppContext,
+        source: &Arc<FakeSource>,
+    ) -> Entity<UpdateController> {
+        let source: Arc<dyn UpdateSource> = source.clone();
+        cx.new(move |_| {
+            UpdateController::with_source(
+                BuildInfo {
+                    version: "0.1.0",
+                    commit: "test",
+                },
+                source,
+            )
+        })
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ToastRecord {
+        message: String,
+        kind: StatusKind,
+        action: Option<UpdateAction>,
+    }
+
+    fn record_toasts(
+        controller: &Entity<UpdateController>,
+        cx: &mut TestAppContext,
+    ) -> Arc<Mutex<Vec<ToastRecord>>> {
+        let toasts = Arc::new(Mutex::new(Vec::new()));
+        let sink = toasts.clone();
+        cx.update(|cx| {
+            cx.subscribe(controller, move |_, event: &UpdateEvent, _| {
+                let UpdateEvent::Toast {
+                    message,
+                    kind,
+                    action,
+                } = event;
+                sink.lock().unwrap().push(ToastRecord {
+                    message: message.to_string(),
+                    kind: *kind,
+                    action: *action,
+                });
+            })
+            .detach();
+        });
+        toasts
+    }
+
+    #[gpui_kit::test]
+    fn automatic_update_checks_installs_and_restarts_end_to_end(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let source = Arc::new(FakeSource::with_release("0.2.0"));
+        let controller = update_controller(cx, &source);
+        let toasts = record_toasts(&controller, cx);
+
+        controller.update(cx, |controller, cx| {
+            controller.check(CheckNotice::Toast, true, cx)
+        });
+        cx.run_until_parked();
+
+        assert_eq!(source.checks.load(Ordering::SeqCst), 1);
+        assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+        controller.update(cx, |controller, _| {
+            assert!(controller.is_ready_to_restart());
+            assert!(!controller.has_update());
+            assert_eq!(controller.progress_percent(), None);
+        });
+        {
+            let toasts = toasts.lock().unwrap();
+            assert!(
+                toasts.len() >= 3,
+                "expected progress and result toasts: {toasts:?}"
+            );
+            let last = toasts.last().unwrap();
+            assert_eq!(last.kind, StatusKind::Success);
+            assert_eq!(last.action, Some(UpdateAction::Restart));
+            assert!(toasts.iter().any(|toast| toast.message.contains("0.2.0")));
+        }
+
+        // There is no such executable, so restarting fails and is reported
+        // instead of quitting the test app.
+        controller.update(cx, |controller, cx| controller.restart(cx));
+        cx.run_until_parked();
+        controller.update(cx, |controller, _| {
+            assert!(matches!(controller.status, UpdateStatus::Error));
+        });
+        let toasts = toasts.lock().unwrap();
+        let last = toasts.last().unwrap();
+        assert_eq!(last.kind, StatusKind::Error);
+        assert_eq!(last.action, None);
+    }
+
+    #[gpui_kit::test]
+    fn manual_check_offers_install_then_restart(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let source = Arc::new(FakeSource::with_release("0.2.0"));
+        let controller = update_controller(cx, &source);
+        let toasts = record_toasts(&controller, cx);
+
+        controller.update(cx, |controller, cx| {
+            controller.check(CheckNotice::Toast, false, cx)
+        });
+        cx.run_until_parked();
+
+        assert_eq!(source.installs.load(Ordering::SeqCst), 0);
+        controller.update(cx, |controller, _| assert!(controller.has_update()));
+        assert_eq!(
+            toasts.lock().unwrap().last().unwrap().action,
+            Some(UpdateAction::Install)
+        );
+
+        controller.update(cx, |controller, cx| controller.install(cx));
+        cx.run_until_parked();
+
+        controller.update(cx, |controller, _| {
+            assert!(controller.is_ready_to_restart());
+        });
+        let toasts = toasts.lock().unwrap();
+        assert_eq!(toasts.last().unwrap().action, Some(UpdateAction::Restart));
+    }
+
+    #[gpui_kit::test]
+    fn checking_without_a_release_toasts_up_to_date(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let source = Arc::new(FakeSource::default());
+        let controller = update_controller(cx, &source);
+        let toasts = record_toasts(&controller, cx);
+
+        controller.update(cx, |controller, cx| {
+            controller.check(CheckNotice::Toast, false, cx)
+        });
+        cx.run_until_parked();
+
+        controller.update(cx, |controller, _| {
+            assert!(matches!(controller.status, UpdateStatus::UpToDate));
+        });
+        let toasts = toasts.lock().unwrap();
+        let last = toasts.last().unwrap();
+        assert_eq!(last.kind, StatusKind::Info);
+        assert_eq!(last.action, None);
+    }
+
+    #[gpui_kit::test]
+    fn failed_install_toasts_an_error(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let source = Arc::new(FakeSource::failing_install("disk full"));
+        let controller = update_controller(cx, &source);
+        let toasts = record_toasts(&controller, cx);
+
+        controller.update(cx, |controller, cx| {
+            controller.check(CheckNotice::Toast, true, cx)
+        });
+        cx.run_until_parked();
+
+        controller.update(cx, |controller, _| {
+            assert!(matches!(controller.status, UpdateStatus::Error));
+        });
+        let toasts = toasts.lock().unwrap();
+        let last = toasts.last().unwrap();
+        assert_eq!(last.kind, StatusKind::Error);
+        assert!(last.message.contains("disk full"));
     }
 }
