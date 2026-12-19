@@ -705,7 +705,9 @@ impl GenesisApp {
                 .timer(Duration::from_secs(timeout))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.toast_sequence == sequence {
+                // An update in progress keeps its toast: the install will
+                // replace it with the result.
+                if app.toast_sequence == sequence && !app.update.read(cx).is_updating() {
                     app.toast = None;
                     cx.notify();
                 }

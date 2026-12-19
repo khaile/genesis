@@ -7,7 +7,9 @@ pub mod settings;
 use gpui_kit::{
     ClickEvent, Context, Div, SharedString,
     assets::IconName,
-    component::{Icon, Sizable as _, button::ButtonVariants as _, status_bar::StatusBar},
+    component::{
+        Icon, Sizable as _, button::ButtonVariants as _, progress::Progress, status_bar::StatusBar,
+    },
     div,
     prelude::*,
     px,
@@ -62,6 +64,8 @@ impl GenesisApp {
             StatusKind::Error => (IconName::CircleX, theme::danger().into()),
         };
         let action = toast.action;
+        let updating = self.update.read(cx).is_updating();
+        let progress = self.update.read(cx).progress_percent();
         let action_button = action.map(|action| {
             button("toast-action")
                 .primary()
@@ -99,9 +103,38 @@ impl GenesisApp {
                 .child(
                     div()
                         .flex_1()
-                        .text_size(theme::rem(12.5))
-                        .line_height(theme::rem(18.))
-                        .child(toast.message.clone()),
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(theme::rem(12.5))
+                                .line_height(theme::rem(18.))
+                                .child(toast.message.clone()),
+                        )
+                        .when(updating, |this| {
+                            this.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div().flex_1().child(
+                                            Progress::new("toast-progress")
+                                                .value(progress.unwrap_or(0.))
+                                                .loading(progress.is_none())
+                                                .color(theme::accent()),
+                                        ),
+                                    )
+                                    .children(progress.map(|value| {
+                                        div()
+                                            .text_size(theme::rem(11.))
+                                            .text_color(theme::muted())
+                                            .child(format!("{}%", value.round() as u32))
+                                    })),
+                            )
+                        }),
                 )
                 .children(action_button)
                 .children(dismiss),
