@@ -1,4 +1,10 @@
+use super::install::*;
 use super::*;
+use sha2::{Digest as _, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn release(tag: &str, assets: &[(&str, &str)]) -> GitHubRelease {
     GitHubRelease {
@@ -382,4 +388,9 @@ fn failed_install_toasts_an_error(cx: &mut TestAppContext) {
     let last = toasts.last().unwrap();
     assert_eq!(last.kind, StatusKind::Error);
     assert!(last.message.contains("disk full"));
+}
+
+#[cfg(test)]
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex_digest(&Sha256::digest(bytes))
 }
