@@ -203,16 +203,6 @@ impl UpdateController {
         }
     }
 
-    /// Whether a newer release was found and can be installed.
-    pub(crate) fn has_update(&self) -> bool {
-        matches!(self.status, UpdateStatus::Available(_))
-    }
-
-    /// Whether an installed update is waiting for a restart.
-    pub(crate) fn is_ready_to_restart(&self) -> bool {
-        matches!(self.status, UpdateStatus::Ready { .. })
-    }
-
     /// Whether an update is being downloaded and installed right now.
     pub(crate) fn is_updating(&self) -> bool {
         matches!(self.status, UpdateStatus::Updating)
@@ -1167,21 +1157,20 @@ mod tests {
     }
 
     #[test]
-    fn only_an_available_update_is_flagged() {
+    fn progress_is_reported_as_a_clamped_percentage() {
         let mut controller = UpdateController::new(BuildInfo {
             version: "0.1.0",
             commit: "test",
         });
-        assert!(!controller.has_update());
-        controller.status = UpdateStatus::Available(UpdateInfo {
-            version: Version::new(9, 9, 9),
-            asset_name: "app.zip".into(),
-            asset_url: "https://example.com/app.zip".into(),
-            checksums_url: "https://example.com/SHA256SUMS".into(),
-        });
-        assert!(controller.has_update());
-        controller.status = UpdateStatus::UpToDate;
-        assert!(!controller.has_update());
+        assert_eq!(controller.progress_percent(), None);
+        controller.progress = Some((50, Some(100)));
+        assert_eq!(controller.progress_percent(), Some(50.));
+        controller.progress = Some((120, Some(100)));
+        assert_eq!(controller.progress_percent(), Some(100.));
+        controller.progress = Some((10, None));
+        assert_eq!(controller.progress_percent(), None);
+        controller.progress = Some((10, Some(0)));
+        assert_eq!(controller.progress_percent(), None);
     }
 
     use std::sync::{
@@ -1304,8 +1293,7 @@ mod tests {
         assert_eq!(source.checks.load(Ordering::SeqCst), 1);
         assert_eq!(source.installs.load(Ordering::SeqCst), 1);
         controller.update(cx, |controller, _| {
-            assert!(controller.is_ready_to_restart());
-            assert!(!controller.has_update());
+            assert!(matches!(controller.status, UpdateStatus::Ready { .. }));
             assert_eq!(controller.progress_percent(), None);
         });
         {
@@ -1346,7 +1334,9 @@ mod tests {
         cx.run_until_parked();
 
         assert_eq!(source.installs.load(Ordering::SeqCst), 0);
-        controller.update(cx, |controller, _| assert!(controller.has_update()));
+        controller.update(cx, |controller, _| {
+            assert!(matches!(controller.status, UpdateStatus::Available(_)))
+        });
         assert_eq!(
             toasts.lock().unwrap().last().unwrap().action,
             Some(UpdateAction::Install)
@@ -1356,7 +1346,7 @@ mod tests {
         cx.run_until_parked();
 
         controller.update(cx, |controller, _| {
-            assert!(controller.is_ready_to_restart());
+            assert!(matches!(controller.status, UpdateStatus::Ready { .. }));
         });
         let toasts = toasts.lock().unwrap();
         assert_eq!(toasts.last().unwrap().action, Some(UpdateAction::Restart));

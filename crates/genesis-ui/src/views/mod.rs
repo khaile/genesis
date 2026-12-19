@@ -67,12 +67,14 @@ impl GenesisApp {
         let updating = self.update.read(cx).is_updating();
         let progress = self.update.read(cx).progress_percent();
         let action_button = action.map(|action| {
+            let (icon, label) = match action {
+                UpdateAction::Install => (IconName::Download, t!("update.download")),
+                UpdateAction::Restart => (IconName::RefreshCw, t!("update.restart_now")),
+            };
             button("toast-action")
                 .primary()
-                .label(match action {
-                    UpdateAction::Install => t!("update.download").into_owned(),
-                    UpdateAction::Restart => t!("update.restart_now").into_owned(),
-                })
+                .icon(icon)
+                .label(label.into_owned())
                 .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                     this.handle_toast_action(action, cx);
                 }))
@@ -89,7 +91,7 @@ impl GenesisApp {
                 // Bottom-right, clearing the 32px status bar of each view.
                 .bottom(px(37.))
                 .right(px(5.))
-                .max_w(px(380.))
+                .max_w(px(640.))
                 .flex()
                 .items_center()
                 .gap_2()

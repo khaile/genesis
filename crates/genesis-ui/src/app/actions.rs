@@ -8,8 +8,7 @@ use super::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Bounds, ClickEvent, Context, TitlebarOptions, Window, WindowBounds, WindowKind, WindowOptions,
-    px, size,
+    Bounds, Context, TitlebarOptions, Window, WindowBounds, WindowKind, WindowOptions, px, size,
 };
 
 use crate::update::{AboutView, CheckNotice, UpdateAction};
@@ -171,28 +170,6 @@ impl GenesisApp {
             UpdateAction::Install => self.update.update(cx, |update, cx| update.install(cx)),
             UpdateAction::Restart => self.update.update(cx, |update, cx| update.restart(cx)),
         }
-    }
-
-    /// The header's download icon: fetch and install the available update.
-    pub(crate) fn on_update_click(
-        &mut self,
-        _: &ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let _ = window;
-        self.update.update(cx, |update, cx| update.install(cx));
-    }
-
-    /// The header's restart icon: relaunch into the installed update.
-    pub(crate) fn on_restart_click(
-        &mut self,
-        _: &ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let _ = window;
-        self.update.update(cx, |update, cx| update.restart(cx));
     }
 
     /// Show the About panel in its own small OS window (with the system
