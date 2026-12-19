@@ -91,6 +91,9 @@ impl GenesisApp {
                 // Bottom-right, clearing the 32px status bar of each view.
                 .bottom(px(37.))
                 .right(px(5.))
+                // Keep clicks inside the toast from reaching controls painted
+                // underneath it (for example the library's next-page button).
+                .occlude()
                 .max_w(px(640.))
                 .flex()
                 .items_center()
