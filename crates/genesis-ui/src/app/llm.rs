@@ -6,10 +6,10 @@
 //! a backlog of stale model requests. Each connection test runs on its own
 //! thread so a stale test cannot delay a newer one.
 
-use std::sync::mpsc;
-use std::thread;
+use std::time::{Duration, Instant};
+use std::{sync::mpsc, thread};
 
-use genesis_core::llm::{ExplainRequest, LlmConfig, explain, list_models};
+use genesis_core::llm::{ExplainRequest, LlmConfig, explain_streaming, list_models};
 use gpui_kit::Context;
 use rust_i18n::t;
 use tokio::sync::mpsc as async_mpsc;
@@ -35,6 +35,8 @@ pub(crate) struct TestJob {
 
 /// Result of a background model request.
 pub(crate) enum LlmEvent {
+    /// A piece of the answer, as it streams in.
+    ExplainDelta { request_id: u64, text: String },
     Explained {
         request_id: u64,
         result: Result<String, String>,
@@ -65,7 +67,13 @@ impl LlmWorker {
         let explain_tx = start_latest_worker("genesis-explain", {
             let event_tx = event_tx.clone();
             move |job: ExplainJob| {
-                let result = explain(
+                let request_id = job.request_id;
+                let delta_tx = event_tx.clone();
+                // Coalesce tokens so the card is not re-rendered for every
+                // single one: send what accumulated at most every 50 ms.
+                let mut pending = String::new();
+                let mut last_flush: Option<Instant> = None;
+                let result = explain_streaming(
                     &job.config,
                     ExplainRequest {
                         document_title: &job.document_title,
@@ -73,12 +81,23 @@ impl LlmWorker {
                         passage_offset: job.passage_offset,
                         page_text: &job.page_text,
                     },
+                    &mut |delta| {
+                        pending.push_str(delta);
+                        let due = last_flush
+                            .is_none_or(|last| last.elapsed() >= Duration::from_millis(50));
+
+                        if due {
+                            last_flush = Some(Instant::now());
+                            let _ = delta_tx.send(LlmEvent::ExplainDelta {
+                                request_id,
+                                text: std::mem::take(&mut pending),
+                            });
+                        }
+                    },
                 )
                 .map_err(|error| format!("{error:#}"));
-                let _ = event_tx.send(LlmEvent::Explained {
-                    request_id: job.request_id,
-                    result,
-                });
+
+                let _ = event_tx.send(LlmEvent::Explained { request_id, result });
             }
         });
 
@@ -162,6 +181,25 @@ impl GenesisApp {
     /// Apply a model worker's result to whichever request is still live.
     pub(super) fn handle_llm_event(&mut self, event: LlmEvent, cx: &mut Context<Self>) {
         match event {
+            LlmEvent::ExplainDelta { request_id, text } => {
+                let Some(explain) = self
+                    .reader
+                    .as_mut()
+                    .and_then(|reader| reader.explain.as_mut())
+                    .filter(|explain| explain.request_id == request_id)
+                else {
+                    return;
+                };
+
+                match &mut explain.status {
+                    ExplainStatus::Done(answer) => answer.push_str(&text),
+                    status @ ExplainStatus::Loading => *status = ExplainStatus::Done(text),
+                    ExplainStatus::Error(_) => return,
+                }
+
+                cx.notify();
+            }
+
             LlmEvent::Explained { request_id, result } => {
                 let Some(explain) = self
                     .reader
@@ -177,6 +215,7 @@ impl GenesisApp {
                 };
                 cx.notify();
             }
+
             LlmEvent::Tested {
                 test_id,
                 model,
@@ -189,9 +228,11 @@ impl GenesisApp {
                     }
                     current
                 });
+
                 if !accepted {
                     return;
                 }
+
                 match result {
                     Ok(models) => {
                         if !model.is_empty() && !lists_model(&models, &model) {
@@ -214,6 +255,7 @@ impl GenesisApp {
                         cx,
                     ),
                 }
+
                 cx.notify();
             }
         }

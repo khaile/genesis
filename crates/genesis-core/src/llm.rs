@@ -126,19 +126,37 @@ impl LlmConfig {
 }
 
 #[derive(Serialize)]
+struct ChatTemplateKwargs {
+    /// Turns hidden reasoning off, so a reasoning model (such as Qwen3.5)
+    /// answers a short explanation instead of thinking for minutes.
+    enable_thinking: bool,
+}
+
+#[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
     messages: Vec<ChatMessage<'a>>,
     stream: bool,
-    /// Keep reasoning models (such as Qwen3.5) from spending minutes in
-    /// hidden reasoning before answering a short explanation request.
-    reasoning_effort: &'static str,
+    /// Passed through to the chat template. llama.cpp only honors
+    /// `enable_thinking` from here, not as a top-level field.
+    chat_template_kwargs: ChatTemplateKwargs,
+    /// Nucleus sampling: keep the most likely tokens until this share of the
+    /// probability mass is covered, trimming the unlikely tail.
+    top_p: f32,
+    /// Top-k sampling: consider only this many of the most likely tokens at
+    /// each step.
+    top_k: u32,
+    /// Penalize tokens already used, so the answer moves on instead of
+    /// restating the same point.
+    presence_penalty: f32,
+    /// Penalty for repeating a token; 1.0 is neutral.
+    repetition_penalty: f32,
 }
 
 #[derive(Serialize)]
 struct ChatMessage<'a> {
     role: &'a str,
-    content: String,
+    content: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -154,6 +172,26 @@ struct ChatChoice {
 #[derive(Deserialize)]
 struct ChatReply {
     content: String,
+}
+
+/// One streamed chunk of a chat reply.
+#[derive(Deserialize)]
+struct ChatStreamChunk {
+    #[serde(default)]
+    choices: Vec<StreamChoice>,
+}
+
+#[derive(Deserialize)]
+struct StreamChoice {
+    #[serde(default)]
+    delta: StreamDelta,
+}
+
+#[derive(Default, Deserialize)]
+struct StreamDelta {
+    /// The new text, absent on chunks that only carry metadata.
+    #[serde(default)]
+    content: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -177,12 +215,14 @@ pub fn list_models(config: &LlmConfig) -> Result<Vec<String>> {
     if !config.api_key.trim().is_empty() {
         call = call.header("Authorization", format!("Bearer {}", config.api_key.trim()));
     }
+
     let mut response = call.call().map_err(http_error)?;
     ensure_success(&mut response)?;
     let reply: ModelsResponse = response
         .body_mut()
         .read_json()
         .map_err(|error| anyhow!("could not read the model list: {error}"))?;
+
     Ok(reply.data.into_iter().map(|model| model.id).collect())
 }
 
@@ -203,62 +243,75 @@ pub struct ExplainRequest<'a> {
 /// page as context. Blocks for the duration of the request; run it off the UI
 /// thread.
 pub fn explain(config: &LlmConfig, request: ExplainRequest<'_>) -> Result<String> {
+    explain_streaming(config, request, &mut |_| {})
+}
+
+/// Like [`explain`], but hands each piece of the answer to `on_delta` as it
+/// arrives.
+pub fn explain_streaming(
+    config: &LlmConfig,
+    request: ExplainRequest<'_>,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<String> {
     config.validate()?;
     let selected = request.passage.trim();
     let passage = truncate(selected, MAX_PASSAGE_CHARS);
     if passage.is_empty() {
         bail!("nothing is selected");
     }
+
     let page = page_window(
         request.page_text,
         selected,
         request.passage_offset,
         MAX_PAGE_CHARS,
     );
+
     let mut prompt = String::new();
     if !request.document_title.trim().is_empty() {
         prompt.push_str(&format!("Document: {}\n\n", request.document_title.trim()));
     }
+
     if !page.trim().is_empty() {
         prompt.push_str(&format!("Context from the current page:\n\n{page}\n\n"));
     }
+
     prompt.push_str(&format!("Selected passage:\n\n{passage}"));
+
     let request = ChatRequest {
         model: config.model.trim(),
         messages: vec![
             ChatMessage {
                 role: "system",
-                content: SYSTEM_PROMPT.to_string(),
+                content: SYSTEM_PROMPT,
             },
             ChatMessage {
                 role: "user",
-                content: prompt,
+                content: &prompt,
             },
         ],
-        stream: false,
-        reasoning_effort: "none",
+        stream: true,
+        chat_template_kwargs: ChatTemplateKwargs {
+            enable_thinking: false,
+        },
+        // Nucleus sampling: keep tokens until 80% of the probability mass is
+        // covered, trimming the unlikely tail without going fully greedy.
+        top_p: 0.8,
+        // Only the 20 most likely tokens are considered at each step.
+        top_k: 20,
+        // Penalize tokens already used, so the explanation moves on instead
+        // of restating the same point.
+        presence_penalty: 0.5,
+        // 1.0 is neutral: no extra penalty for repeating a token.
+        repetition_penalty: 1.0,
     };
+    let answer = post_chat(config, &request, on_delta)?;
 
-    let mut call = agent().post(&config.chat_url());
-    if !config.api_key.trim().is_empty() {
-        call = call.header("Authorization", format!("Bearer {}", config.api_key.trim()));
-    }
-    let mut response = call.send_json(&request).map_err(http_error)?;
-    ensure_success(&mut response)?;
-    let reply: ChatResponse = response
-        .body_mut()
-        .read_json()
-        .map_err(|error| anyhow!("could not read the model's reply: {error}"))?;
-    let answer = reply
-        .choices
-        .into_iter()
-        .next()
-        .map(|choice| choice.message.content)
-        .unwrap_or_default();
     let answer = normalize_answer(&answer);
     if answer.is_empty() {
         bail!("the model returned an empty answer");
     }
+
     Ok(answer)
 }
 
@@ -296,6 +349,7 @@ fn agent() -> ureq::Agent {
         .timeout_connect(Some(Duration::from_secs(5)))
         .timeout_global(Some(REQUEST_TIMEOUT))
         .build();
+
     ureq::Agent::new_with_config(config)
 }
 
@@ -317,6 +371,97 @@ fn ensure_success(response: &mut ureq::http::Response<ureq::Body>) -> Result<()>
         bail!("the model server answered HTTP {code}{hint}");
     }
     bail!("the model server answered HTTP {code}{hint}: {detail}")
+}
+
+/// Post one chat request and return the whole answer.
+///
+/// A `text/event-stream` reply is read as server-sent events and handed to
+/// `on_delta` piece by piece; any other reply is read as one JSON body.
+fn post_chat(
+    config: &LlmConfig,
+    request: &ChatRequest<'_>,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<String> {
+    let mut call = agent().post(&config.chat_url());
+    if !config.api_key.trim().is_empty() {
+        call = call.header("Authorization", format!("Bearer {}", config.api_key.trim()));
+    }
+    let mut response = call.send_json(request).map_err(http_error)?;
+    ensure_success(&mut response)?;
+
+    let streams = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"));
+    if streams {
+        let reader = std::io::BufReader::new(response.body_mut().as_reader());
+        return read_event_stream(reader, on_delta);
+    }
+
+    let reply: ChatResponse = response
+        .body_mut()
+        .read_json()
+        .map_err(|error| anyhow!("could not read the model's reply: {error}"))?;
+    Ok(reply
+        .choices
+        .into_iter()
+        .next()
+        .map(|choice| choice.message.content)
+        .unwrap_or_default())
+}
+
+/// Read a server-sent-event chat stream into one answer, handing each new
+/// piece of text to `on_delta`.
+fn read_event_stream(
+    mut reader: impl std::io::BufRead,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<String> {
+    let mut answer = String::new();
+    // The `data:` fields of the event being assembled. The SSE format allows
+    // an event to span several lines, joined with newlines.
+    let mut data = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| anyhow!("could not read the model's reply: {error}"))?;
+        let at_end = read == 0;
+        let text = line.trim_end_matches(['\r', '\n']);
+        // A blank line (or the end of the body) dispatches the event.
+        if at_end || text.is_empty() {
+            if !data.is_empty() {
+                let event = std::mem::take(&mut data);
+                if event.trim() == "[DONE]" {
+                    break;
+                }
+                let chunk: ChatStreamChunk = serde_json::from_str(&event)
+                    .map_err(|error| anyhow!("could not read the model's reply: {error}"))?;
+                for choice in chunk.choices {
+                    if let Some(content) =
+                        choice.delta.content.filter(|content| !content.is_empty())
+                    {
+                        answer.push_str(&content);
+                        on_delta(&content);
+                    }
+                }
+            }
+            if at_end {
+                break;
+            }
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+        // Other fields (`event:`, `id:`, `retry:`) and `:` comments carry
+        // nothing a chat chunk needs.
+    }
+    Ok(answer)
 }
 
 fn http_error(error: ureq::Error) -> anyhow::Error {
@@ -466,54 +611,66 @@ mod tests {
 
     /// Serve one HTTP request with `response_body`, returning the endpoint
     /// and a handle that yields the raw request once it was answered.
-    fn mock_server(response_body: &'static str) -> (String, std::thread::JoinHandle<String>) {
-        mock_server_with_status("200 OK", response_body)
+    fn mock_server(response_body: &'static str) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        mock_server_sequence(vec![("200 OK", "application/json", response_body)])
     }
 
-    /// Serve one HTTP request with `status` and `response_body`, returning the
-    /// endpoint and a handle that yields the raw request once it was answered.
+    /// Serve one HTTP request with `status` and `response_body`.
     fn mock_server_with_status(
         status: &'static str,
         response_body: &'static str,
-    ) -> (String, std::thread::JoinHandle<String>) {
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        mock_server_sequence(vec![(status, "application/json", response_body)])
+    }
+
+    /// Serve a sequence of `(status, content type, body)` responses,
+    /// returning the endpoint and a handle that yields each raw request once
+    /// it was answered.
+    fn mock_server_sequence(
+        responses: Vec<(&'static str, &'static str, &'static str)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{Read as _, Write as _};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                let read = stream.read(&mut chunk).unwrap();
-                if read == 0 {
-                    break;
+            let mut requests = Vec::new();
+            for (status, content_type, response_body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = stream.read(&mut chunk).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    let Some(headers_end) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = text[..headers_end]
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= headers_end + 4 + length {
+                        break;
+                    }
                 }
-                request.extend_from_slice(&chunk[..read]);
-                let text = String::from_utf8_lossy(&request);
-                let Some(headers_end) = text.find("\r\n\r\n") else {
-                    continue;
-                };
-                let length = text[..headers_end]
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .map(|value| value.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                if request.len() >= headers_end + 4 + length {
-                    break;
-                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                )
+                .unwrap();
+                requests.push(String::from_utf8_lossy(&request).into_owned());
             }
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                response_body.len(),
-                response_body
-            )
-            .unwrap();
-            String::from_utf8_lossy(&request).into_owned()
+            requests
         });
         (format!("http://{address}/v1"), handle)
     }
@@ -540,7 +697,8 @@ mod tests {
         .unwrap();
         assert_eq!(answer, "It means hello.");
 
-        let request = server.join().unwrap();
+        let requests = server.join().unwrap();
+        let request = &requests[0];
         assert!(
             request.starts_with("POST /v1/chat/completions "),
             "unexpected request line: {request}"
@@ -550,13 +708,66 @@ mod tests {
             "request was: {request}"
         );
         assert!(
-            request.contains("\"reasoning_effort\": \"none\""),
+            request.contains("\"enable_thinking\": false"),
             "request was: {request}"
         );
+        assert!(
+            !request.contains("reasoning_effort"),
+            "request was: {request}"
+        );
+        assert!(request.contains("\"top_p\": 0.8"), "request was: {request}");
+        assert!(request.contains("\"top_k\": 20"), "request was: {request}");
+        assert!(
+            request.contains("\"presence_penalty\": 0.5"),
+            "request was: {request}"
+        );
+        assert!(
+            request.contains("\"repetition_penalty\": 1.0"),
+            "request was: {request}"
+        );
+        assert!(!request.contains("temperature"), "request was: {request}");
         assert!(request.contains("Hello there"));
         assert!(request.contains("A Book"));
         assert!(request.contains("Context from the current page"));
         assert!(request.contains("welcome aboard"));
+    }
+
+    #[test]
+    fn explain_reads_a_streamed_reply() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"It means \"}}]}\n\n",
+            ": keep-alive\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (endpoint, server) = mock_server_sequence(vec![("200 OK", "text/event-stream", body)]);
+        let config = LlmConfig {
+            endpoint,
+            model: "test-model".into(),
+            api_key: String::new(),
+        };
+        let mut streamed = String::new();
+        let answer = explain_streaming(
+            &config,
+            ExplainRequest {
+                document_title: "",
+                passage: "Hello there",
+                passage_offset: 0,
+                page_text: "",
+            },
+            &mut |delta| streamed.push_str(delta),
+        )
+        .unwrap();
+        assert_eq!(answer, "It means hello.");
+        assert_eq!(streamed, "It means hello.");
+
+        let requests = server.join().unwrap();
+        assert!(
+            requests[0].contains("\"stream\": true"),
+            "request was: {}",
+            requests[0]
+        );
     }
 
     #[test]
@@ -598,7 +809,8 @@ mod tests {
             vec!["llama3.2", "qwen2.5-7b"]
         );
 
-        let request = server.join().unwrap();
+        let requests = server.join().unwrap();
+        let request = &requests[0];
         assert!(
             request.starts_with("GET /v1/models "),
             "unexpected request line: {request}"
