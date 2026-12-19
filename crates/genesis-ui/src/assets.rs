@@ -16,10 +16,14 @@ icon_assets!(
         CloudDownload,
         Download,
         LocateFixed,
+        Moon,
+        Palette,
         Pencil,
         PlugZap,
         Search,
         Sparkles,
+        Sun,
+        SunMoon,
         Trash
     ]
 );
@@ -76,6 +80,10 @@ mod tests {
                 .is_some()
         );
         assert!(AppAssets.load("icons/download.svg").unwrap().is_some());
+        assert!(AppAssets.load("icons/sun.svg").unwrap().is_some());
+        assert!(AppAssets.load("icons/moon.svg").unwrap().is_some());
+        assert!(AppAssets.load("icons/sun-moon.svg").unwrap().is_some());
+        assert!(AppAssets.load("icons/palette.svg").unwrap().is_some());
         assert!(AppAssets.load(APP_ICON).unwrap().is_some());
         assert!(
             AppAssets

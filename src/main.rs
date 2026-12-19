@@ -13,6 +13,7 @@ use genesis_core::{
 };
 use genesis_ui::{
     app::{AppServices, BuildInfo, GenesisApp, key_bindings, menus},
+    appearance::ThemePreference,
     assets::AppAssets,
     fonts::FontConfig,
     i18n::{LocaleConfig, apply},
@@ -111,6 +112,8 @@ fn init(cx: &mut App, prefs: &Preferences) {
     apply(locale);
     gpui_kit::init(cx);
     theme::init(cx);
+    let preference = ThemePreference::load(prefs);
+    theme::set_mode(preference.mode(cx.window_appearance()), cx);
 
     let font = FontConfig::load(prefs).unwrap_or_default();
     theme::set_font(font.family, font.size, cx);

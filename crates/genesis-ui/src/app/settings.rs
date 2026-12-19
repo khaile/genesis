@@ -1,7 +1,8 @@
 //! Settings, bucket configuration, and sync controls.
 
 use super::llm::TestJob;
-use super::{GenesisApp, SettingsState, StatusKind, View};
+use super::{GenesisApp, SettingsState, SettingsTab, StatusKind, View};
+use crate::appearance::ThemePreference;
 use crate::fonts::FontConfig;
 use crate::theme;
 use crate::update::CheckNotice;
@@ -33,9 +34,26 @@ impl GenesisApp {
         }
     }
 
+    /// Preview a theme choice immediately, before it is saved.
+    pub(crate) fn preview_theme(
+        &mut self,
+        preference: ThemePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.theme_preference = preference;
+        if let Some(settings) = self.settings.as_mut() {
+            settings.theme_preference = preference;
+        }
+        theme::set_mode(preference.mode(window.appearance()), cx);
+        // The mode's theme load can replace the fonts; put them back.
+        self.apply_font(cx);
+    }
+
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.bucket_config = BucketConfig::load(&self.prefs).unwrap_or_default();
         self.font = FontConfig::load(&self.prefs).unwrap_or_default();
+        self.theme_preference = ThemePreference::load(&self.prefs);
         self.apply_font(cx);
         let config = self.bucket_config.clone();
         let llm = LlmConfig::load(&self.prefs).unwrap_or_default();
@@ -64,6 +82,7 @@ impl GenesisApp {
         );
 
         self.settings = Some(SettingsState {
+            tab: SettingsTab::Appearance,
             namespace: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(t!("settings.namespace_placeholder"))
@@ -99,6 +118,7 @@ impl GenesisApp {
             use_mount: config.mount,
             font_family,
             _font_family_subscription,
+            theme_preference: self.theme_preference,
             llm_endpoint: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(t!("settings.llm_endpoint_placeholder"))
@@ -161,6 +181,7 @@ impl GenesisApp {
         let result = config
             .save(&self.prefs)
             .and_then(|()| self.font.save(&self.prefs))
+            .and_then(|()| self.theme_preference.save(&self.prefs))
             .and_then(|()| llm.save(&self.prefs))
             .and_then(|()| crate::update::save_auto_check(&self.prefs, auto_check));
         match result {
