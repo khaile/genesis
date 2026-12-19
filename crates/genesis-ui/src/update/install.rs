@@ -356,6 +356,14 @@ fn install_payload(extracted: &Path) -> Result<Relaunch> {
             brand::DISPLAY_NAME
         );
     }
+    if let Some(manager) = managed_install(
+        &exe,
+        std::env::var_os("APPIMAGE").is_some(),
+        std::env::var_os("FLATPAK_ID").is_some(),
+        std::env::var_os("SNAP").is_some(),
+    ) {
+        bail!("{}", managed_install_message(manager));
+    }
     let binary = find_extracted_binary(extracted).ok_or_else(|| {
         anyhow!(
             "the update archive did not contain a {} executable",
@@ -367,15 +375,21 @@ fn install_payload(extracted: &Path) -> Result<Relaunch> {
         .ok_or_else(|| anyhow!("could not find the directory containing {}", exe.display()))?;
     let stage = parent.join(format!(".{}-update-{}", brand::NAME, std::process::id()));
     let _ = fs::remove_file(&stage);
-    fs::copy(&binary, &stage)
-        .with_context(|| format!("could not stage the new executable in {}", parent.display()))?;
+    fs::copy(&binary, &stage).with_context(|| {
+        format!(
+            "could not stage the new executable in {} (do you have permission to write there? \
+             install.sh puts it in your home directory)",
+            parent.display()
+        )
+    })?;
     use std::os::unix::fs::PermissionsExt as _;
     fs::set_permissions(&stage, fs::Permissions::from_mode(0o755))?;
     if let Err(error) = fs::rename(&stage, &exe) {
         let _ = fs::remove_file(&stage);
         return Err(error).with_context(|| {
             format!(
-                "could not replace {} (the install may be read-only; reinstall with install.sh)",
+                "could not replace {} (the install may be read-only; reinstall with install.sh \
+                 or update it with the permissions it was installed with)",
                 exe.display()
             )
         });
@@ -426,6 +440,62 @@ fn update_desktop_files(exe: &Path, new_binary: &Path) {
         if let Err(error) = fs::copy(&source, &dest) {
             tracing::warn!(%error, path = %dest.display(), "could not update desktop file");
         }
+    }
+}
+
+/// A package format that owns the app and updates it itself.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ManagedInstall {
+    AppImage,
+    Flatpak,
+    Snap,
+}
+
+/// The package manager owning this copy, when it is not a plain install the
+/// app can update in place.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn managed_install(
+    exe: &Path,
+    appimage: bool,
+    flatpak: bool,
+    snap: bool,
+) -> Option<ManagedInstall> {
+    let mounted = exe.components().any(|component| {
+        component
+            .as_os_str()
+            .to_string_lossy()
+            .starts_with(".mount_")
+    });
+    if appimage || mounted {
+        Some(ManagedInstall::AppImage)
+    } else if flatpak || exe.starts_with("/app") {
+        Some(ManagedInstall::Flatpak)
+    } else if snap || exe.starts_with("/snap") {
+        Some(ManagedInstall::Snap)
+    } else {
+        None
+    }
+}
+
+/// What to do when the app is owned by a package manager.
+#[cfg(target_os = "linux")]
+fn managed_install_message(manager: ManagedInstall) -> String {
+    match manager {
+        ManagedInstall::AppImage => format!(
+            "{} is running from an AppImage, which is read-only; download the new AppImage \
+             or install the release with install.sh",
+            brand::DISPLAY_NAME
+        ),
+        ManagedInstall::Flatpak => format!(
+            "{} is managed by Flatpak; update it from your software center or with \
+             `flatpak update`",
+            brand::DISPLAY_NAME
+        ),
+        ManagedInstall::Snap => format!(
+            "{} is managed by Snap; update it with `snap refresh`",
+            brand::DISPLAY_NAME
+        ),
     }
 }
 

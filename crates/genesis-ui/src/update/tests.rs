@@ -182,6 +182,51 @@ fn cargo_builds_are_not_overwritten_in_place() {
 }
 
 #[test]
+fn managed_installs_are_not_updated_in_place() {
+    // The AppImage runtime mounts the payload under /tmp/.mount_*.
+    assert_eq!(
+        managed_install(
+            Path::new("/tmp/.mount_Genesis123/usr/bin/genesis"),
+            false,
+            false,
+            false
+        ),
+        Some(ManagedInstall::AppImage)
+    );
+    assert_eq!(
+        managed_install(Path::new("/home/me/Genesis.AppImage"), true, false, false),
+        Some(ManagedInstall::AppImage)
+    );
+    assert_eq!(
+        managed_install(Path::new("/app/bin/genesis"), false, false, false),
+        Some(ManagedInstall::Flatpak)
+    );
+    assert_eq!(
+        managed_install(
+            Path::new("/snap/genesis/12/bin/genesis"),
+            false,
+            false,
+            false
+        ),
+        Some(ManagedInstall::Snap)
+    );
+    // A plain per-user (or system) install is left for the normal path.
+    assert_eq!(
+        managed_install(
+            Path::new("/home/me/.local/bin/genesis"),
+            false,
+            false,
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        managed_install(Path::new("/usr/local/bin/genesis"), false, false, false),
+        None
+    );
+}
+
+#[test]
 fn auto_update_is_off_by_default_and_round_trips() {
     let prefs = Preferences::open_in_memory().unwrap();
     assert!(!load_auto_update(&prefs));
