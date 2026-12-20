@@ -64,6 +64,7 @@ pub fn run(initial_pdf: Option<PathBuf>, build: BuildInfo) {
     };
     let mut app = App::new(spec);
     let handle = app.handle();
+    app = app.on_key_capture(app::on_key_capture);
     app = app.init(move || GenesisApp::new(services, handle, initial_pdf));
     for item in menu_items() {
         app = app.menu_item(item);

@@ -2298,6 +2298,34 @@ impl GenesisApp {
         changed
     }
 
+    /// Capture-phase keys, heard before focused controls: the reader's copy and
+    /// explain shortcuts, which the selectable page would otherwise type into.
+    pub(crate) fn on_key_capture(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.dialog.is_some() || self.settings.is_some() || self.view != View::Reader {
+            return false;
+        }
+        // The find field is a real text field; leave its keys alone.
+        let find_open = self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| reader.find.is_some());
+        match &event.key {
+            Key::Command('c') if !find_open => {
+                self.copy_selection(tx);
+                true
+            }
+            Key::Command('e') => {
+                self.explain_selection(tx);
+                true
+            }
+            Key::Text(ch) if ch == "e" && !find_open => {
+                self.explain_selection(tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn on_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.dialog.is_some() {
             if event.key == Key::Escape {
@@ -2438,6 +2466,11 @@ pub fn poll(app: &mut GenesisApp, _t: f64, tx: &mut Tx) -> bool {
 /// Global key handler installed on the `AppSpec`.
 pub fn on_key(app: &mut GenesisApp, event: &KeyEvent, tx: &mut Tx) -> bool {
     app.on_key(event, tx)
+}
+
+/// Capture-phase key handler installed on the `App`.
+pub fn on_key_capture(app: &mut GenesisApp, event: &KeyEvent, tx: &mut Tx) -> bool {
+    app.on_key_capture(event, tx)
 }
 
 /// Installed font families, sorted, with the configured family kept even if
