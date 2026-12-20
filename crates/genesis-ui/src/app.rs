@@ -47,6 +47,23 @@ const READER_MIN_WIDTH: f32 = 320.0;
 /// Horizontal padding of the reader's page area (32px on each side).
 pub(crate) const READER_PADDING: f32 = 64.0;
 
+/// Height of the reader toolbar, in design pixels.
+pub(crate) const READER_TOOLBAR_HEIGHT: f32 = 56.0;
+
+/// Height of the find bar when it is open, in design pixels.
+pub(crate) const READER_FIND_BAR_HEIGHT: f32 = 42.0;
+
+/// Vertical space in the reader's scroll content above the page: the
+/// toolbar, the find bar when open, and the scroll area's own padding.
+pub(crate) fn reader_top_padding(scale: f32, find_open: bool) -> f32 {
+    let find = if find_open {
+        READER_FIND_BAR_HEIGHT
+    } else {
+        0.0
+    };
+    (READER_TOOLBAR_HEIGHT + find + 36.0) * scale
+}
+
 /// Zoom bounds, as a multiplier of the reading area's width.
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 4.0;
@@ -947,6 +964,7 @@ impl GenesisApp {
     /// Ask the renderer for the tiles currently on screen (plus one tile of
     /// margin), skipping ones that are already rendered or in flight.
     pub(crate) fn request_visible_tiles(&mut self, _tx: &mut Tx) {
+        let scale = self.text_scale();
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
@@ -960,11 +978,13 @@ impl GenesisApp {
         } else {
             reader.display_height.min(800.0)
         };
+        let top_padding = reader_top_padding(scale, reader.find.is_some());
         let (first, last) = tile_range_for(
             &reader.layout,
             reader.display_height,
             offset,
             viewport_height,
+            top_padding,
         );
         // In-flight requests outside the viewport may be skipped by the
         // worker without a result, so forget them here.
@@ -2493,14 +2513,15 @@ fn tile_range_for(
     display_height: f32,
     offset: f32,
     viewport_height: f32,
+    top_padding: f32,
 ) -> (u32, u32) {
     let tile_count = layout.tile_count();
     if tile_count == 0 {
         return (0, 0);
     }
     let total = display_height.max(1.0);
-    // The page column sits inside the scroll area's 36px vertical padding.
-    let top = (offset - 36.0).max(0.0);
+    // The page column sits below the toolbar, find bar, and scroll padding.
+    let top = (offset - top_padding).max(0.0);
     let bottom = (top + viewport_height.max(1.0)).min(total);
     let mut first = None;
     let mut last = 0;
@@ -2628,13 +2649,13 @@ mod tests {
         assert_eq!(layout.tile_count(), 10);
 
         // At the top, tiles 0 and 1 are visible.
-        assert_eq!(tile_range_for(&layout, 1000.0, 0.0, 200.0), (0, 1));
+        assert_eq!(tile_range_for(&layout, 1000.0, 0.0, 200.0, 36.0), (0, 1));
         // Halfway down, tiles 5 and 6 are visible.
-        assert_eq!(tile_range_for(&layout, 1000.0, 536.0, 200.0), (5, 6));
+        assert_eq!(tile_range_for(&layout, 1000.0, 536.0, 200.0, 36.0), (5, 6));
         // Beyond the end, fall back to the first tiles.
-        assert_eq!(tile_range_for(&layout, 1000.0, 5000.0, 200.0), (0, 1));
+        assert_eq!(tile_range_for(&layout, 1000.0, 5000.0, 200.0, 36.0), (0, 1));
         assert_eq!(
-            tile_range_for(&PageLayout::new(3200, 1.32), 1000.0, 0.0, 200.0),
+            tile_range_for(&PageLayout::new(3200, 1.32), 1000.0, 0.0, 200.0, 36.0),
             (0, 0)
         );
     }

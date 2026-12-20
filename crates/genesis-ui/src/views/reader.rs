@@ -39,19 +39,37 @@ impl GenesisApp {
         } else {
             None
         };
+        let find_height = if reader.find.is_some() {
+            crate::app::READER_FIND_BAR_HEIGHT * scale
+        } else {
+            0.0
+        };
         let body = row()
             .key("reader-body")
             .grow(1.0)
             .min_h(0.0)
             .children(sidebar)
-            .child(self.page_scroll(reader, scale));
+            .child(self.page_scroll(reader, find_height));
+        // The toolbar and find bar are painted after the scroll area and
+        // pinned over it: Rune paints a scroll viewport's overflowing content
+        // above earlier siblings, so putting them first would let a scrolled
+        // page cover them. The scroll content pads past them instead.
         col()
             .key("reader")
             .grow(1.0)
             .min_h(0.0)
-            .child(self.reader_toolbar(reader, scale))
-            .child(self.find_bar(reader, scale))
             .child(body)
+            .child(
+                self.reader_toolbar(reader, scale)
+                    .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                    .h(crate::app::READER_TOOLBAR_HEIGHT * scale),
+            )
+            .child(self.find_bar(reader, scale).pin(
+                Some(0.0),
+                Some(crate::app::READER_TOOLBAR_HEIGHT * scale),
+                Some(0.0),
+                None,
+            ))
             .child(components::status_bar(
                 self,
                 "← → pages · f fit · c contents · b bookmark · m bookmarks · e explain · ⌘F find · ⌘C copy · esc library",
@@ -558,8 +576,9 @@ impl GenesisApp {
     }
 
     /// The scrollable page: rendered tiles under a selectable text layer.
-    fn page_scroll(&self, reader: &ReaderState, _scale: f32) -> El {
+    fn page_scroll(&self, reader: &ReaderState, _find_height: f32) -> El {
         let scale = self.text_scale();
+        let top_padding = crate::app::reader_top_padding(scale, reader.find.is_some());
         let placeholder_width = if reader.display_width > 0.0 {
             reader.display_width
         } else {
@@ -689,6 +708,7 @@ impl GenesisApp {
                     display_height,
                     offset.max(0.0),
                     viewport_height,
+                    top_padding,
                 ));
                 signal.dirty = true;
             })
@@ -696,7 +716,8 @@ impl GenesisApp {
                 col()
                     .w_full()
                     .px(theme::rem(scale, 32.0))
-                    .py(theme::rem(scale, 36.0))
+                    .pt(top_padding)
+                    .pb(theme::rem(scale, 36.0))
                     .child(page_area),
             )
     }
@@ -733,16 +754,14 @@ impl GenesisApp {
             }
         }
 
+        // A box shadow here would be painted as an isolated layer that
+        // escapes the scroll viewport's clip and covers the toolbar, so the
+        // page gets a hairline border instead.
         let mut page_column = col()
             .key(format!("page-{}", reader.page))
             .w(display_width)
             .fill(rune::Color::WHITE)
-            .box_shadow(rune::Shadow::core_animation(
-                0.0,
-                theme::rem(scale, 6.0),
-                theme::rem(scale, 12.0),
-                theme::card_shadow(),
-            ))
+            .border(1.0, theme::border())
             .child(column);
 
         if let Some(layer) = &reader.layer {
@@ -919,14 +938,30 @@ impl GenesisApp {
             ),
             ExplainStatus::Done(answer) => el()
                 .key(format!("explain-answer-{}", explain.request_id))
-                .max_h(answer_height)
+                .w_full()
+                .h(answer_height)
                 .scroll(ScrollSpec::default())
+                .fill(theme::surface())
                 .padding(theme::rem(scale, 8.0))
                 .child(
-                    text(answer.clone())
-                        .wrap()
-                        .font(theme::body(scale, 13.0, theme::WEIGHT_REGULAR))
-                        .color(theme::ink()),
+                    col()
+                        .w_full()
+                        .shrink()
+                        // Rune measures a text leaf inside a scroll viewport
+                        // against the viewport's own height, so it shrinks
+                        // instead of overflowing and there is nothing to
+                        // scroll. Reserve the height the wrapped answer will
+                        // need (overestimating only leaves blank space at the
+                        // end of the scroll).
+                        .min_h(theme::rem(scale, answer_height_estimate(answer)))
+                        .child(
+                            text(answer.clone())
+                                .w_full()
+                                .max_w(theme::rem(scale, 408.0))
+                                .wrap()
+                                .font(theme::body(scale, 13.0, theme::WEIGHT_REGULAR))
+                                .color(theme::ink()),
+                        ),
                 ),
             ExplainStatus::Error(error) => col()
                 .gap(theme::rem(scale, 8.0))
@@ -1083,19 +1118,29 @@ fn active_toc_entry(toc: &[TocEntry], current_page: u32, selected: Option<usize>
         .next_back()
 }
 
+/// Height a wrapped answer needs, estimated from its length. The card is
+/// 440 points wide with 13-point text, so about 44 characters fit on a line.
+fn answer_height_estimate(answer: &str) -> f32 {
+    const CHARS_PER_LINE: f32 = 44.0;
+    const LINE_HEIGHT: f32 = 18.5;
+    let lines = (answer.chars().count() as f32 / CHARS_PER_LINE).ceil() + 1.0;
+    lines * LINE_HEIGHT + 16.0
+}
+
 /// Tiles of a laid-out page that intersect a viewport at `offset` (in points).
 fn tile_range(
     layout: &genesis_pdf::page_layout::PageLayout,
     display_height: f32,
     offset: f32,
     viewport_height: f32,
+    top_padding: f32,
 ) -> (u32, u32) {
     let tile_count = layout.tile_count();
     if tile_count == 0 {
         return (0, 0);
     }
     let total = display_height.max(1.0);
-    let top = (offset - 36.0).max(0.0);
+    let top = (offset - top_padding).max(0.0);
     let bottom = (top + viewport_height.max(1.0)).min(total);
     let mut first = None;
     let mut last = 0;
