@@ -31,6 +31,11 @@ mod sidebar;
 use page::{GlyphRange, MatchMark, PageMarks, TileSpan, selectable_page};
 use sidebar::SidebarResize;
 
+/// Horizontal padding around the page (32px on each side).
+const PAGE_PADDING_X: f32 = 32.0;
+/// Vertical padding around the page.
+const PAGE_PADDING_Y: f32 = 36.0;
+
 /// Selection popup button box, a little larger than the stock small icon
 /// button (24px).
 const POPUP_BUTTON: f32 = 26.0;
@@ -100,6 +105,13 @@ impl GenesisApp {
         } else {
             placeholder_width * 1.32
         };
+        // The page is padded inside the scroll area, so the padded box itself
+        // must cover the whole width: at fit it matches the viewport exactly,
+        // and a zoomed page makes it wider so the scroll area can reach both
+        // edges. Letting the padding live on the scroll area instead would add
+        // its width to the scrollable extent even at fit, because the overlaid
+        // scrollbar already spans the full viewport.
+        let page_box_width = page_area_width.max(placeholder_width) + PAGE_PADDING_X * 2.0;
 
         let page_area = if let Some(error) = error {
             div()
@@ -218,7 +230,6 @@ impl GenesisApp {
             div()
                 .flex()
                 .justify_center()
-                .min_w_full()
                 .child(page_column)
                 .into_any_element()
         } else {
@@ -230,7 +241,6 @@ impl GenesisApp {
             div()
                 .flex()
                 .justify_center()
-                .min_w_full()
                 .child(
                     div()
                         .flex()
@@ -266,9 +276,13 @@ impl GenesisApp {
             .on_scroll(cx.listener(Self::handle_scroll))
             .overflow_scroll()
             .bg(theme::canvas())
-            .px(px(32.))
-            .py(px(36.))
-            .child(page_area)
+            .child(
+                div()
+                    .w(px(page_box_width))
+                    .px(px(PAGE_PADDING_X))
+                    .py(px(PAGE_PADDING_Y))
+                    .child(page_area),
+            )
             .vertical_scrollbar(&scroll_handle);
         let page_scroll = if needs_h_scroll {
             page_scroll.horizontal_scrollbar(&scroll_handle)
