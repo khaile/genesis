@@ -7,6 +7,7 @@ use genesis_core::brand;
 use crate::{
     app::GenesisApp,
     components::{self, ButtonKind},
+    i18n::{t, tr},
     theme,
 };
 
@@ -14,7 +15,7 @@ impl GenesisApp {
     pub(crate) fn library_view_el(&self) -> El {
         let scale = self.text_scale();
         let syncing = self.sync_running;
-        let has_bucket = !self.bucket_config.bucket.is_empty();
+        let has_bucket = self.bucket_config.has_target();
 
         let mut page = col()
             .key("library")
@@ -170,9 +171,9 @@ impl GenesisApp {
                     .child(actions)
                     .child(
                         text(if has_bucket {
-                            self.bucket_config.bucket_id()
+                            self.bucket_config.location_label()
                         } else {
-                            "No bucket connected".to_string()
+                            t("library.no_bucket")
                         })
                         .font(theme::body(scale, 11.0, theme::WEIGHT_REGULAR))
                         .color(theme::faint()),
@@ -189,6 +190,14 @@ impl GenesisApp {
         let document_id = document.id.clone();
         let open_id = document.id.clone();
         let rename_id = document.id.clone();
+        let reveal_id = document.id.clone();
+        // A document shared with another bucket is shown here but belongs to
+        // its home bucket; renaming or removing it happens from that view.
+        let belongs_here = !self.bucket_config.has_target()
+            || document
+                .bucket
+                .as_deref()
+                .is_none_or(|bucket| bucket == self.bucket_config.scope_id());
         let opened = reading.updated_at > 0;
         let progress = if page_count > 0 && opened {
             ((reading.page as f32 + 1.0) / page_count as f32).clamp(0.0, 1.0)
@@ -196,14 +205,21 @@ impl GenesisApp {
             0.0
         };
         let meta = match (page_count, opened) {
-            (count, true) if count > 0 => {
-                format!("Page {} of {count}", reading.page + 1)
-            }
-            (count, _) if count > 0 => format!("{count} pages"),
-            _ => "Not opened yet".to_string(),
+            (count, true) if count > 0 => tr(
+                "library.meta_page",
+                &[
+                    ("page".to_string(), (reading.page + 1).to_string()),
+                    ("count".to_string(), count.to_string()),
+                ],
+            ),
+            (count, _) if count > 0 => tr(
+                "library.meta_pages",
+                &[("count".to_string(), count.to_string())],
+            ),
+            _ => t("library.meta_not_opened"),
         };
         let meta = if document.remote_key.is_some() {
-            format!("{meta} · synced")
+            tr("library.meta_synced", &[("meta".to_string(), meta)])
         } else {
             meta
         };
@@ -266,31 +282,50 @@ impl GenesisApp {
                                     .fill(theme::accent()),
                             ),
                     )
+                    .children(belongs_here.then(|| {
+                        row()
+                            .center_y()
+                            .gap(theme::rem(scale, 16.0))
+                            .child(
+                                components::icon_button(
+                                    format!("rename-{rename_id}"),
+                                    "✎",
+                                    "Rename File",
+                                    ButtonKind::Ghost,
+                                    scale,
+                                )
+                                .on_press(
+                                    move |app: &mut GenesisApp, _: &mut rune::Tx| {
+                                        app.confirm_rename_document(&rename_id)
+                                    },
+                                ),
+                            )
+                            .child(
+                                components::icon_button(
+                                    format!("remove-{document_id}"),
+                                    "✕",
+                                    "Remove from library",
+                                    ButtonKind::Ghost,
+                                    scale,
+                                )
+                                .on_press(
+                                    move |app: &mut GenesisApp, _: &mut rune::Tx| {
+                                        app.confirm_remove_document(&document_id)
+                                    },
+                                ),
+                            )
+                    }))
                     .child(
                         components::icon_button(
-                            format!("rename-{rename_id}"),
-                            "✎",
-                            "Rename File",
+                            format!("reveal-{reveal_id}"),
+                            "⌖",
+                            "Show file on this device",
                             ButtonKind::Ghost,
                             scale,
                         )
                         .on_press(
                             move |app: &mut GenesisApp, _: &mut rune::Tx| {
-                                app.confirm_rename_document(&rename_id)
-                            },
-                        ),
-                    )
-                    .child(
-                        components::icon_button(
-                            format!("remove-{document_id}"),
-                            "✕",
-                            "Remove from library",
-                            ButtonKind::Ghost,
-                            scale,
-                        )
-                        .on_press(
-                            move |app: &mut GenesisApp, _: &mut rune::Tx| {
-                                app.confirm_remove_document(&document_id)
+                                app.show_document_on_disk(&reveal_id)
                             },
                         ),
                     )

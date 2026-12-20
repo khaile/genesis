@@ -239,9 +239,8 @@ mod tests {
 
     #[test]
     fn nested_keys_are_flattened() {
-        let catalog = parse_catalog(
-            "settings:\n  title: \"Settings\"\n  nav:\n    sync: Sync & Storage\n",
-        );
+        let catalog =
+            parse_catalog("settings:\n  title: \"Settings\"\n  nav:\n    sync: Sync & Storage\n");
         assert_eq!(catalog["settings.title"], "Settings");
         assert_eq!(catalog["settings.nav.sync"], "Sync & Storage");
     }

@@ -3,26 +3,34 @@
 use std::{
     cell::RefCell,
     collections::HashSet,
+    ops::Range,
     path::PathBuf,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use rune::{AppHandle, FileDialogOptions, Key, KeyEvent, Pixels, PositionedText, TextEdit, Tx};
+use rune::{
+    AppHandle, FileDialogOptions, Key, KeyEvent, Pixels, PositionedText, SelectionChange, TextEdit,
+    Tx,
+};
 
-use crate::{fonts::FontConfig, library_view::LibraryView, update::UpdateController};
+use crate::{
+    appearance::ThemePreference, fonts::FontConfig, library_view::LibraryView,
+    update::UpdateController,
+};
 use genesis_core::{
     config::BucketConfig,
     db::{Bookmark, Document},
     library::{Library, LibraryEvent, LibraryEvents},
+    llm::LlmConfig,
     preferences::Preferences,
 };
 use genesis_pdf::{
     page_layout::{DEFAULT_ASPECT, PageLayout},
     pdf::{MAX_RENDER_WIDTH, PdfEvents, PdfRenderer, RenderOutcome, SearchMatch},
-    text_flow::inferred_break,
-    text_layer::TextGlyph,
+    text_flow::{TextFlow, inferred_break},
+    text_layer::{PageRect, TextGlyph},
     thumbnails::ThumbnailEvents,
     toc::TocEntry,
 };
@@ -53,7 +61,16 @@ fn clamp_sidebar_width(x: f32, viewport: f32) -> f32 {
 pub(crate) enum View {
     Library,
     Reader,
-    Settings,
+}
+
+/// The settings modal's categories, in sidebar order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SettingsTab {
+    #[default]
+    Appearance,
+    Assistant,
+    Sync,
+    Updates,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +84,24 @@ pub(crate) enum StatusKind {
 pub(crate) struct Status {
     pub text: String,
     pub kind: StatusKind,
+}
+
+/// An action a toast button can take, continuing the update flow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToastAction {
+    /// Download and install the available update.
+    Install,
+    /// Start the freshly installed build.
+    Restart,
+}
+
+/// A transient message shown in the bottom-right corner of the window.
+#[derive(Clone, Debug)]
+pub(crate) struct Toast {
+    pub message: String,
+    pub kind: StatusKind,
+    /// Toasts with an action stay until the user acts or dismisses them.
+    pub action: Option<ToastAction>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +134,38 @@ pub(crate) struct FindState {
     /// Bumped whenever the query changes; older worker results are ignored.
     pub search_id: u64,
     pub searching: bool,
+}
+
+/// The reader's current text selection, kept for the copy/explain popup.
+pub(crate) struct SelectionState {
+    /// Byte range in the page's text layer.
+    pub range: Range<usize>,
+    /// Rectangle of the glyph at the selection's moving end.
+    pub anchor: PageRect,
+    /// A press is still extending the selection.
+    pub dragging: bool,
+}
+
+/// The inline explanation card for a selected passage.
+pub(crate) struct ExplainState {
+    /// The selected passage.
+    pub text: String,
+    /// Glyph offset of the passage in the page text, for context windows.
+    pub passage_offset: usize,
+    /// Rectangle of the glyph the card is anchored to.
+    pub anchor: PageRect,
+    /// Page the passage was selected on.
+    pub page: u32,
+    /// Identifies this request; stale stream chunks are ignored.
+    pub request_id: u64,
+    pub status: ExplainStatus,
+}
+
+/// Where an explanation is in its request.
+pub(crate) enum ExplainStatus {
+    Loading,
+    Done(String),
+    Error(String),
 }
 
 /// A selectable text layer built from a page's glyphs.
@@ -151,6 +218,30 @@ impl PageTextLayer {
         let start = *self.glyph_bytes.get(start)? as usize;
         let end = *self.glyph_ends.get(end)? as usize;
         Some(start..end)
+    }
+
+    /// The glyph under a byte offset, if any.
+    pub(crate) fn glyph_at(&self, byte: usize) -> Option<usize> {
+        let index = self
+            .glyph_ends
+            .partition_point(|end| (*end as usize) <= byte);
+        (index < self.glyph_ends.len()).then_some(index)
+    }
+
+    /// The inclusive glyph range overlapping a byte range. `None` when the
+    /// range covers only inserted breaks, not glyphs.
+    pub(crate) fn glyphs_in(&self, range: Range<usize>) -> Option<(usize, usize)> {
+        if range.is_empty() {
+            return None;
+        }
+        let first = self
+            .glyph_ends
+            .partition_point(|end| (*end as usize) <= range.start);
+        let last = self
+            .glyph_bytes
+            .partition_point(|start| (*start as usize) < range.end)
+            .checked_sub(1)?;
+        (first <= last).then_some((first, last))
     }
 }
 
@@ -209,6 +300,10 @@ pub(crate) struct ReaderState {
     /// Width of the sidebar when shown, in logical pixels.
     pub sidebar_width: f32,
     pub find: Option<FindState>,
+    /// The current text selection, for the copy/explain popup.
+    pub selection: Option<SelectionState>,
+    /// The explanation card, if one was asked for on this document.
+    pub explain: Option<ExplainState>,
     /// Scroll position feedback shared with the page viewport.
     pub scroll: Rc<RefCell<ScrollSignal>>,
     /// The tile range last acted on, so scroll bookkeeping only rebuilds on change.
@@ -220,6 +315,7 @@ pub(crate) struct ReaderState {
 }
 
 pub(crate) struct SettingsState {
+    pub tab: SettingsTab,
     pub namespace: TextEdit,
     pub bucket: TextEdit,
     pub prefix: TextEdit,
@@ -232,6 +328,21 @@ pub(crate) struct SettingsState {
     pub font_family: String,
     pub font_filter: TextEdit,
     pub font_picker_open: bool,
+    pub theme_preference: ThemePreference,
+    pub llm_endpoint: TextEdit,
+    pub llm_model: TextEdit,
+    pub llm_api_key: TextEdit,
+    pub llm_api_key_revealed: bool,
+    pub llm_enable_thinking: bool,
+    pub llm_reasoning_effort: genesis_core::llm::ReasoningEffort,
+    pub llm_temperature: TextEdit,
+    pub llm_top_p: TextEdit,
+    pub llm_top_k: TextEdit,
+    pub llm_presence_penalty: TextEdit,
+    pub llm_repetition_penalty: TextEdit,
+    pub llm_testing: bool,
+    pub llm_test_id: u64,
+    pub auto_update: bool,
 }
 
 /// A modal card drawn over the current view.
@@ -261,6 +372,8 @@ pub struct GenesisApp {
     pub(crate) status: Option<Status>,
     pub(crate) bucket_config: BucketConfig,
     pub(crate) font: FontConfig,
+    /// The light/dark choice, previewed in Settings and saved on Save.
+    pub(crate) theme_preference: ThemePreference,
     /// Every installed family, plus the configured one, for the font picker.
     pub(crate) font_families: Vec<String>,
     pub(crate) sync_running: bool,
@@ -269,8 +382,14 @@ pub struct GenesisApp {
     pub(crate) app_icon: Option<Pixels>,
     /// Window width in points, from the root layout report.
     pub(crate) window_width: f32,
+    /// Window height in points, from the root layout report.
+    pub(crate) window_height: f32,
     /// Version display and the in-app update flow shown in About.
     pub(crate) update: UpdateController,
+    /// Whether updates are checked and installed in the background.
+    pub(crate) auto_update: bool,
+    /// The toast currently shown, if any.
+    pub(crate) toast: Option<Toast>,
     /// A document named on the command line, imported on the first frame.
     initial_pdf: Option<PathBuf>,
     /// Counts document opens; stale worker results carry an older number.
@@ -278,6 +397,11 @@ pub struct GenesisApp {
     /// Set by updates that change what the view draws; `poll` drains it.
     dirty: bool,
     status_sequence: u64,
+    toast_sequence: u64,
+    /// Counts model connection tests; stale results carry an older number.
+    llm_test_sequence: u64,
+    /// Counts explanation requests; stale stream chunks carry an older number.
+    explain_sequence: u64,
 }
 
 impl GenesisApp {
@@ -300,7 +424,10 @@ impl GenesisApp {
 
         let bucket_config = BucketConfig::load(&prefs).unwrap_or_default();
         let font = FontConfig::load(&prefs).unwrap_or_default();
+        let theme_preference = ThemePreference::load(&prefs);
+        theme_preference.apply();
         let font_families = available_font_families(&font.family);
+        let auto_update = crate::update::load_auto_update(&prefs);
         let update = UpdateController::new(build);
 
         let app = Self {
@@ -316,18 +443,28 @@ impl GenesisApp {
             status: None,
             bucket_config,
             font,
+            theme_preference,
             font_families,
             sync_running: false,
             dialog: None,
             app_icon: crate::assets::app_icon(),
             window_width: 1120.0,
+            window_height: 780.0,
             update,
+            auto_update,
+            toast: None,
             initial_pdf,
             generation: 0,
             dirty: false,
             status_sequence: 0,
+            toast_sequence: 0,
+            llm_test_sequence: 0,
+            explain_sequence: 0,
         };
         app.schedule_auto_sync();
+        if app.auto_update {
+            app.schedule_update_check(Duration::from_secs(2));
+        }
         app
     }
 
@@ -396,6 +533,107 @@ impl GenesisApp {
                     }
                 });
             }
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Toasts
+    // ------------------------------------------------------------------
+
+    /// Show a toast in the bottom-right corner, replacing the previous one. A
+    /// toast without an action hides itself after a few seconds; one with an
+    /// action stays until the user acts or dismisses it.
+    pub(crate) fn show_toast(
+        &mut self,
+        message: impl Into<String>,
+        kind: StatusKind,
+        action: Option<ToastAction>,
+    ) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            kind,
+            action,
+        });
+        self.toast_sequence += 1;
+        if action.is_some() {
+            return;
+        }
+        let sequence = self.toast_sequence;
+        let handle = self.handle.clone();
+        let timeout = if kind == StatusKind::Error { 10 } else { 6 };
+        let _ = rune::task::spawn_after(
+            "genesis-toast-timeout",
+            Duration::from_secs(timeout),
+            move || {
+                handle.update(move |app, tx| {
+                    if app.toast_sequence == sequence {
+                        app.toast = None;
+                        tx.request_poll();
+                    }
+                });
+            },
+        );
+    }
+
+    /// Hide the current toast.
+    pub(crate) fn dismiss_toast(&mut self, tx: &mut Tx) {
+        self.toast = None;
+        self.toast_sequence += 1;
+        tx.request_poll();
+    }
+
+    /// Continue the update flow from a toast button.
+    pub(crate) fn handle_toast_action(&mut self, action: ToastAction, tx: &mut Tx) {
+        match action {
+            ToastAction::Install => self.install_update(tx),
+            ToastAction::Restart => self.restart_after_update(tx),
+        }
+    }
+
+    /// Mirror the update controller's state into a toast.
+    pub(crate) fn toast_for_update(&mut self, tx: &mut Tx) {
+        use crate::update::UpdateStatus;
+        match &self.update.status {
+            UpdateStatus::Available(info) => {
+                let version = info.version.clone();
+                self.show_toast(
+                    format!("Version {version} is available."),
+                    StatusKind::Info,
+                    Some(ToastAction::Install),
+                );
+            }
+            UpdateStatus::Updating(version) => {
+                let version = version.clone();
+                self.show_toast(format!("Updating to {version}…"), StatusKind::Info, None);
+            }
+            UpdateStatus::Ready { version, .. } => {
+                let version = version.clone();
+                self.show_toast(
+                    format!("Version {version} is installed. Restart to use it."),
+                    StatusKind::Success,
+                    Some(ToastAction::Restart),
+                );
+            }
+            UpdateStatus::Error(error) => {
+                let error = error.clone();
+                self.show_toast(error, StatusKind::Error, None);
+            }
+            UpdateStatus::Idle | UpdateStatus::Checking | UpdateStatus::UpToDate => {}
+        }
+        tx.request_poll();
+    }
+
+    /// Check for updates in the background every hour while auto-update is on.
+    pub(crate) fn schedule_update_check(&self, delay: Duration) {
+        let handle = self.handle.clone();
+        let _ = rune::task::spawn_after("genesis-update-timer", delay, move || {
+            handle.update(|app, tx| {
+                if !app.auto_update {
+                    return;
+                }
+                app.check_for_updates(tx);
+                app.schedule_update_check(Duration::from_secs(60 * 60));
+            });
         });
     }
 
@@ -493,6 +731,26 @@ impl GenesisApp {
                 StatusKind::Error,
                 tx,
             ),
+        }
+    }
+
+    /// Show a document's PDF in the platform file manager.
+    pub(crate) fn show_document_on_disk(&mut self, document_id: &str) {
+        let document = self
+            .library_view
+            .rows()
+            .iter()
+            .find(|entry| entry.document.id == document_id)
+            .map(|entry| entry.document.clone());
+        let Some(document) = document else {
+            return;
+        };
+        let path = reveal_path(&document, &self.bucket_config);
+        if let Err(error) = reveal_in_file_manager(&path) {
+            self.status = Some(Status {
+                text: format!("Could not show {}: {error}", path.display()),
+                kind: StatusKind::Error,
+            });
         }
     }
 
@@ -597,6 +855,8 @@ impl GenesisApp {
             show_sidebar: false,
             sidebar_width: SIDEBAR_WIDTH,
             find: None,
+            selection: None,
+            explain: None,
             scroll: Rc::new(RefCell::new(ScrollSignal::default())),
             last_visible_range: None,
             viewport: [0.0, 0.0],
@@ -894,6 +1154,13 @@ impl GenesisApp {
         }
     }
 
+    /// Track the window height for overlays that size themselves from it.
+    pub(crate) fn set_window_height(&mut self, height: f32) {
+        if (self.window_height - height).abs() >= 0.5 {
+            self.window_height = height;
+        }
+    }
+
     // ------------------------------------------------------------------
     // Paging and zoom
     // ------------------------------------------------------------------
@@ -914,6 +1181,7 @@ impl GenesisApp {
                 .unwrap_or(reader.page_aspect);
             reader.text = Arc::new(Vec::new());
             reader.layer = None;
+            reader.selection = None;
             reader.requested_width = 0;
             reader.loading = true;
             reader.tiles.clear();
@@ -943,6 +1211,7 @@ impl GenesisApp {
                 .unwrap_or(reader.page_aspect);
             reader.text = Arc::new(Vec::new());
             reader.layer = None;
+            reader.selection = None;
             reader.requested_width = 0;
             reader.loading = true;
             reader.tiles.clear();
@@ -1002,17 +1271,14 @@ impl GenesisApp {
     }
 
     pub(crate) fn back_to_library(&mut self, tx: &mut Tx) {
-        // Leaving Settings without saving drops any font preview.
-        if self.settings.is_some() {
-            self.font = FontConfig::load(&self.prefs).unwrap_or_default();
-        }
+        // Leaving Settings without saving drops any font or theme preview.
+        self.close_settings(tx);
         let from_reader = self.view == View::Reader;
         self.persist_progress();
         self.view = View::Library;
         self.reader = None;
         // Drop any queued page rasterization for the document being closed.
         self.renderer.viewport("", 0, 0, 1, 0);
-        self.settings = None;
         self.dialog = None;
         if from_reader {
             self.library_view.reload_at_first_page();
@@ -1140,11 +1406,23 @@ impl GenesisApp {
     // Settings, sync and files
     // ------------------------------------------------------------------
 
-    pub(crate) fn open_settings(&mut self, tx: &mut Tx) {
+    pub(crate) fn open_settings_tab(&mut self, tab: SettingsTab, tx: &mut Tx) {
+        // Forget the page's last status: it belongs to the screen underneath.
+        self.status = None;
         self.bucket_config = BucketConfig::load(&self.prefs).unwrap_or_default();
         self.font = FontConfig::load(&self.prefs).unwrap_or_default();
+        self.theme_preference = ThemePreference::load(&self.prefs);
+        self.theme_preference.apply();
         let config = self.bucket_config.clone();
+        let llm = genesis_core::llm::LlmConfig::load(&self.prefs).unwrap_or_default();
+        let number = |value: Option<f32>| {
+            TextEdit::new(value.map(|value| value.to_string()).unwrap_or_default())
+        };
+        let whole = |value: Option<u32>| {
+            TextEdit::new(value.map(|value| value.to_string()).unwrap_or_default())
+        };
         self.settings = Some(SettingsState {
+            tab,
             namespace: TextEdit::new(config.namespace),
             bucket: TextEdit::new(config.bucket),
             prefix: TextEdit::new(config.prefix),
@@ -1157,9 +1435,47 @@ impl GenesisApp {
             font_family: self.font.family.clone(),
             font_filter: TextEdit::default(),
             font_picker_open: false,
+            theme_preference: self.theme_preference,
+            llm_endpoint: TextEdit::new(llm.endpoint),
+            llm_model: TextEdit::new(llm.model),
+            llm_api_key: TextEdit::new(llm.api_key),
+            llm_api_key_revealed: false,
+            llm_enable_thinking: llm.reasoning_settings.enabled,
+            llm_reasoning_effort: llm.reasoning_settings.effort,
+            llm_temperature: number(llm.advanced_settings.temperature),
+            llm_top_p: number(llm.advanced_settings.top_p),
+            llm_top_k: whole(llm.advanced_settings.top_k),
+            llm_presence_penalty: number(llm.advanced_settings.presence_penalty),
+            llm_repetition_penalty: number(llm.advanced_settings.repetition_penalty),
+            llm_testing: false,
+            llm_test_id: 0,
+            auto_update: crate::update::load_auto_update(&self.prefs),
         });
-        self.view = View::Settings;
-        tx.focus("settings-back", false);
+        tx.focus("settings-close", false);
+        tx.request_poll();
+    }
+
+    /// Open Settings on Appearance.
+    pub(crate) fn open_settings(&mut self, tx: &mut Tx) {
+        self.open_settings_tab(SettingsTab::Appearance, tx);
+    }
+
+    /// Close the settings modal without saving, dropping font and theme previews.
+    pub(crate) fn close_settings(&mut self, tx: &mut Tx) {
+        if self.settings.is_none() {
+            return;
+        }
+        let saved_font = FontConfig::load(&self.prefs).unwrap_or_default();
+        if saved_font != self.font {
+            self.font = saved_font;
+        }
+        let saved_theme = ThemePreference::load(&self.prefs);
+        if saved_theme != self.theme_preference {
+            self.theme_preference = saved_theme;
+            saved_theme.apply();
+        }
+        self.settings = None;
+        tx.request_poll();
     }
 
     pub(crate) fn collect_bucket_config(&self) -> BucketConfig {
@@ -1178,22 +1494,87 @@ impl GenesisApp {
         }
     }
 
+    /// Read the assistant form into a config. Sampling fields are free text,
+    /// so this can fail: an empty field omits the parameter, anything else
+    /// must parse and fall in range. The error is ready to show as a status.
+    pub(crate) fn collect_llm_config(&self) -> Result<genesis_core::llm::LlmConfig, String> {
+        use genesis_core::llm::{LlmConfig, ModelAdvancedSettings, ModelReasoningSettings};
+        let Some(settings) = self.settings.as_ref() else {
+            return Ok(LlmConfig::default());
+        };
+        Ok(LlmConfig {
+            endpoint: settings.llm_endpoint.text.trim().to_string(),
+            model: settings.llm_model.text.trim().to_string(),
+            api_key: settings.llm_api_key.text.trim().to_string(),
+            reasoning_settings: ModelReasoningSettings {
+                enabled: settings.llm_enable_thinking,
+                effort: settings.llm_reasoning_effort,
+            },
+            advanced_settings: ModelAdvancedSettings {
+                temperature: parse_sampling(
+                    &settings.llm_temperature.text,
+                    "Temperature",
+                    0.0,
+                    2.0,
+                )?,
+                top_p: parse_sampling(&settings.llm_top_p.text, "Top p", 0.0, 1.0)?,
+                top_k: parse_top_k(&settings.llm_top_k.text)?,
+                presence_penalty: parse_sampling(
+                    &settings.llm_presence_penalty.text,
+                    "Presence penalty",
+                    -2.0,
+                    2.0,
+                )?,
+                repetition_penalty: parse_sampling(
+                    &settings.llm_repetition_penalty.text,
+                    "Repetition penalty",
+                    0.0,
+                    2.0,
+                )?,
+            },
+        })
+    }
+
     pub(crate) fn save_settings(&mut self, tx: &mut Tx) {
         let config = self.collect_bucket_config();
-        if let Some(settings) = self.settings.as_mut() {
-            self.font.family = settings.font_family.clone();
-        }
+        // Validate the sampling fields before anything is persisted, so a
+        // typo keeps the modal open instead of saving a half-edited form.
+        let llm = match self.collect_llm_config() {
+            Ok(llm) => llm,
+            Err(message) => {
+                self.set_status(message, StatusKind::Error, tx);
+                return;
+            }
+        };
+        let Some((font_family, theme_preference, auto_update)) = self
+            .settings
+            .as_ref()
+            .map(|s| (s.font_family.clone(), s.theme_preference, s.auto_update))
+        else {
+            return;
+        };
+        self.font.family = font_family;
+        self.theme_preference = theme_preference;
         let result = config
             .save(&self.prefs)
-            .and_then(|()| self.font.save(&self.prefs));
+            .and_then(|()| self.font.save(&self.prefs))
+            .and_then(|()| theme_preference.save(&self.prefs))
+            .and_then(|()| llm.save(&self.prefs))
+            .and_then(|()| crate::update::save_auto_update(&self.prefs, auto_update));
         match result {
             Ok(()) => {
                 self.bucket_config = BucketConfig::from_preferences(&self.prefs).unwrap_or(config);
                 self.font = FontConfig::load(&self.prefs).unwrap_or_default();
+                self.theme_preference = ThemePreference::load(&self.prefs);
+                let was_auto = self.auto_update;
+                self.auto_update = auto_update;
+                if auto_update && !was_auto {
+                    self.schedule_update_check(Duration::from_secs(2));
+                }
                 self.library.configure(self.bucket_config.clone());
-                self.set_status("Settings saved.", StatusKind::Success, tx);
-                self.view = View::Library;
+                self.reload_library();
                 self.settings = None;
+                self.set_status("Settings saved.", StatusKind::Success, tx);
             }
             Err(error) => {
                 self.set_status(
@@ -1212,17 +1593,18 @@ impl GenesisApp {
         let config = self.collect_bucket_config();
         if let Err(message) = config.validate() {
             let message = self.message_text(&message);
-            self.set_status(message, StatusKind::Error, tx);
             if self.settings.is_none() {
-                self.open_settings(tx);
-            } else {
-                self.view = View::Settings;
+                self.open_settings_tab(SettingsTab::Sync, tx);
+            } else if let Some(settings) = self.settings.as_mut() {
+                settings.tab = SettingsTab::Sync;
             }
+            self.set_status(message, StatusKind::Error, tx);
             return;
         }
         self.bucket_config = config.clone();
         let _ = config.save(&self.prefs);
         self.library.configure(config);
+        self.reload_library();
         self.sync_running = true;
         self.set_status("Contacting the bucket…", StatusKind::Info, tx);
         self.library.sync();
@@ -1238,6 +1620,92 @@ impl GenesisApp {
         self.library.configure(config);
         self.set_status("Testing the bucket connection…", StatusKind::Info, tx);
         self.library.test_connection();
+    }
+
+    /// Ask the model server which models it hosts, as a connection test.
+    pub(crate) fn test_llm_connection(&mut self, tx: &mut Tx) {
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.llm_testing)
+        {
+            return;
+        }
+        let config = match self.collect_llm_config() {
+            Ok(config) => config,
+            Err(message) => {
+                self.set_status(message, StatusKind::Error, tx);
+                return;
+            }
+        };
+        if config.endpoint.trim().is_empty() {
+            self.set_status(
+                "Could not reach the LLM server: the endpoint is not set",
+                StatusKind::Error,
+                tx,
+            );
+            return;
+        }
+        let model = config.model.trim().to_string();
+        self.llm_test_sequence += 1;
+        let test_id = self.llm_test_sequence;
+        if let Some(settings) = self.settings.as_mut() {
+            settings.llm_testing = true;
+            settings.llm_test_id = test_id;
+        }
+        self.set_status("Testing the LLM server connection…", StatusKind::Info, tx);
+        let handle = self.handle.clone();
+        let _ = rune::task::spawn("genesis-llm-test", move || {
+            let result =
+                genesis_core::llm::list_models(&config).map_err(|error| format!("{error:#}"));
+            handle.update(move |app, tx| app.handle_llm_tested(test_id, &model, result, tx));
+        });
+    }
+
+    /// Apply a connection test's result if it is still the newest one.
+    fn handle_llm_tested(
+        &mut self,
+        test_id: u64,
+        model: &str,
+        result: Result<Vec<String>, String>,
+        tx: &mut Tx,
+    ) {
+        let accepted = self.settings.as_mut().is_some_and(|settings| {
+            let current = settings.llm_testing && settings.llm_test_id == test_id;
+            if current {
+                settings.llm_testing = false;
+            }
+            current
+        });
+        if !accepted {
+            return;
+        }
+        match result {
+            Ok(models) => {
+                if !model.is_empty() && !lists_model(&models, model) {
+                    self.set_status(
+                        format!("Connected, but the server does not list “{model}”."),
+                        StatusKind::Error,
+                        tx,
+                    );
+                } else {
+                    self.set_status(
+                        format!(
+                            "LLM server connected · {} model(s) available.",
+                            models.len()
+                        ),
+                        StatusKind::Success,
+                        tx,
+                    );
+                }
+            }
+            Err(error) => self.set_status(
+                format!("Could not reach the LLM server: {error}"),
+                StatusKind::Error,
+                tx,
+            ),
+        }
+        tx.request_poll();
     }
 
     pub(crate) fn pick_pdf(&mut self, tx: &mut Tx) {
@@ -1417,6 +1885,267 @@ impl GenesisApp {
     }
 
     // ------------------------------------------------------------------
+    // Selection and explanation
+    // ------------------------------------------------------------------
+
+    /// Track the page's text selection, for the copy/explain popup.
+    pub(crate) fn selection_changed(&mut self, change: &SelectionChange, tx: &mut Tx) {
+        eprintln!(
+            "DEBUG selection change: dragging={} has={}",
+            change.dragging(),
+            change.selection().is_some()
+        );
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        let next = change.selection().and_then(|selection| {
+            let range = selection.texts().first().map(|text| text.range())?;
+            if range.is_empty() {
+                return None;
+            }
+            let head_byte = if selection.backward() {
+                range.start
+            } else {
+                range.end.saturating_sub(1)
+            };
+            let layer = reader.layer.as_ref()?;
+            let head = layer.glyph_at(head_byte)?;
+            let anchor = reader.text.get(head)?.rect;
+            Some(SelectionState {
+                range,
+                anchor,
+                dragging: change.dragging(),
+            })
+        });
+        let changed = match (&reader.selection, &next) {
+            (None, None) => false,
+            (Some(old), Some(new)) => old.range != new.range || old.dragging != new.dragging,
+            _ => true,
+        };
+        reader.selection = next;
+        if changed {
+            tx.request_poll();
+        }
+    }
+
+    /// Copy the selected text to the clipboard.
+    pub(crate) fn copy_selection(&mut self, tx: &mut Tx) {
+        let Some(reader) = self.reader.as_ref() else {
+            return;
+        };
+        let Some(selection) = reader.selection.as_ref() else {
+            return;
+        };
+        let Some(layer) = reader.layer.as_ref() else {
+            return;
+        };
+        let text = layer
+            .positioned
+            .text()
+            .get(selection.range.clone())
+            .unwrap_or_default()
+            .to_string();
+        if text.is_empty() {
+            return;
+        }
+        let count = text.chars().count();
+        tx.copy(text);
+        self.set_status(
+            format!("Copied {count} characters"),
+            StatusKind::Success,
+            tx,
+        );
+    }
+
+    /// Send the selected passage to the model and show the answer in a card.
+    pub(crate) fn explain_selection(&mut self, tx: &mut Tx) {
+        let Some((text, passage_offset, anchor, page, page_text)) =
+            self.reader.as_ref().and_then(|reader| {
+                let selection = reader.selection.as_ref()?;
+                let layer = reader.layer.as_ref()?;
+                let (start, end) = layer.glyphs_in(selection.range.clone())?;
+                let flow = TextFlow::new(&reader.text);
+                let (text, passage_offset) = flow.text_with_offset(start, end);
+                if text.trim().is_empty() {
+                    return None;
+                }
+                let page_text = if reader.text.is_empty() {
+                    String::new()
+                } else {
+                    flow.text(0, reader.text.len() - 1)
+                };
+                Some((
+                    text,
+                    passage_offset,
+                    selection.anchor,
+                    reader.page,
+                    page_text,
+                ))
+            })
+        else {
+            return;
+        };
+        self.start_explanation(text, passage_offset, anchor, page, page_text, tx);
+    }
+
+    /// Ask the model again for the passage already in the card.
+    pub(crate) fn retry_explanation(&mut self, tx: &mut Tx) {
+        let Some((text, passage_offset, anchor, page, page_text)) =
+            self.reader.as_ref().and_then(|reader| {
+                let explain = reader.explain.as_ref()?;
+                let page_text = if reader.text.is_empty() {
+                    String::new()
+                } else {
+                    TextFlow::new(&reader.text).text(0, reader.text.len() - 1)
+                };
+                Some((
+                    explain.text.clone(),
+                    explain.passage_offset,
+                    explain.anchor,
+                    explain.page,
+                    page_text,
+                ))
+            })
+        else {
+            return;
+        };
+        self.start_explanation(text, passage_offset, anchor, page, page_text, tx);
+    }
+
+    fn start_explanation(
+        &mut self,
+        text: String,
+        passage_offset: usize,
+        anchor: PageRect,
+        page: u32,
+        page_text: String,
+        tx: &mut Tx,
+    ) {
+        let config = LlmConfig::load(&self.prefs).unwrap_or_default();
+        if !config.is_configured() {
+            self.set_status(
+                "Set a model in Settings to explain selections.",
+                StatusKind::Error,
+                tx,
+            );
+            return;
+        }
+        let Some(document_title) = self
+            .reader
+            .as_ref()
+            .map(|reader| reader.document.title.clone())
+        else {
+            return;
+        };
+        self.explain_sequence += 1;
+        let request_id = self.explain_sequence;
+        if let Some(reader) = self.reader.as_mut() {
+            reader.explain = Some(ExplainState {
+                text: text.clone(),
+                passage_offset,
+                anchor,
+                page,
+                request_id,
+                status: ExplainStatus::Loading,
+            });
+            // The explanation card replaces the selection popup.
+            reader.selection = None;
+        }
+        self.spawn_explanation(
+            request_id,
+            config,
+            document_title,
+            text,
+            passage_offset,
+            page_text,
+        );
+        tx.request_poll();
+    }
+
+    /// Run one streaming explanation on a task thread, coalescing deltas so
+    /// the card is not re-rendered for every token.
+    fn spawn_explanation(
+        &mut self,
+        request_id: u64,
+        config: LlmConfig,
+        document_title: String,
+        passage: String,
+        passage_offset: usize,
+        page_text: String,
+    ) {
+        let handle = self.handle.clone();
+        let _ = rune::task::spawn("genesis-explain", move || {
+            let mut pending = String::new();
+            let mut last_flush: Option<Instant> = None;
+            let result = genesis_core::llm::explain_streaming(
+                &config,
+                genesis_core::llm::ExplainRequest {
+                    document_title: &document_title,
+                    passage: &passage,
+                    passage_offset,
+                    page_text: &page_text,
+                },
+                &mut |delta| {
+                    pending.push_str(delta);
+                    let due =
+                        last_flush.is_none_or(|last| last.elapsed() >= Duration::from_millis(50));
+                    if due {
+                        last_flush = Some(Instant::now());
+                        let text = std::mem::take(&mut pending);
+                        handle.update(move |app, tx| app.handle_llm_delta(request_id, text, tx));
+                    }
+                },
+            )
+            .map_err(|error| format!("{error:#}"));
+            if !pending.is_empty() {
+                handle.update(move |app, tx| app.handle_llm_delta(request_id, pending, tx));
+            }
+            handle.update(move |app, tx| app.handle_llm_done(request_id, result, tx));
+        });
+    }
+
+    fn handle_llm_delta(&mut self, request_id: u64, text: String, tx: &mut Tx) {
+        let Some(explain) = self
+            .reader
+            .as_mut()
+            .and_then(|reader| reader.explain.as_mut())
+            .filter(|explain| explain.request_id == request_id)
+        else {
+            return;
+        };
+        match &mut explain.status {
+            ExplainStatus::Done(answer) => answer.push_str(&text),
+            status @ ExplainStatus::Loading => *status = ExplainStatus::Done(text),
+            ExplainStatus::Error(_) => return,
+        }
+        tx.request_poll();
+    }
+
+    fn handle_llm_done(&mut self, request_id: u64, result: Result<String, String>, tx: &mut Tx) {
+        let Some(explain) = self
+            .reader
+            .as_mut()
+            .and_then(|reader| reader.explain.as_mut())
+            .filter(|explain| explain.request_id == request_id)
+        else {
+            return;
+        };
+        explain.status = match result {
+            Ok(answer) => ExplainStatus::Done(answer),
+            Err(error) => ExplainStatus::Error(error),
+        };
+        tx.request_poll();
+    }
+
+    /// Drop the explanation card.
+    pub(crate) fn clear_explanation(&mut self, tx: &mut Tx) {
+        if let Some(reader) = self.reader.as_mut() {
+            reader.explain = None;
+        }
+        tx.request_poll();
+    }
+
+    // ------------------------------------------------------------------
     // Dialogs
     // ------------------------------------------------------------------
 
@@ -1582,7 +2311,11 @@ impl GenesisApp {
                 true
             }
             Key::Command(',') => {
-                self.open_settings(tx);
+                if self.settings.is_some() {
+                    self.close_settings(tx);
+                } else {
+                    self.open_settings(tx);
+                }
                 true
             }
             Key::Command('q') => {
@@ -1590,24 +2323,38 @@ impl GenesisApp {
                 true
             }
             Key::Escape => {
-                if self.view != View::Library {
+                if self.settings.is_some() {
+                    self.close_settings(tx);
+                    true
+                } else if self.view != View::Library {
                     self.back_to_library(tx);
                     true
                 } else {
                     false
                 }
             }
-            key => match self.view {
-                View::Reader => self.reader_key(key, tx),
-                _ => false,
-            },
+            _key => {
+                if self.settings.is_some() {
+                    // The modal owns input; only global shortcuts above act.
+                    return false;
+                }
+                match self.view {
+                    View::Reader => self.reader_key(event, tx),
+                    _ => false,
+                }
+            }
         }
     }
 
-    fn reader_key(&mut self, key: &Key, tx: &mut Tx) -> bool {
-        match key {
+    fn reader_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        let shift = event.mods.shift;
+        match &event.key {
             Key::Command('f') => {
                 self.open_find(tx);
+                true
+            }
+            Key::Command('c') => {
+                self.copy_selection(tx);
                 true
             }
             Key::Left => {
@@ -1631,8 +2378,12 @@ impl GenesisApp {
                     self.change_page(-1, tx);
                     true
                 }
-                "j" | "l" | " " => {
+                "j" | "l" => {
                     self.change_page(1, tx);
+                    true
+                }
+                " " => {
+                    self.change_page(if shift { -1 } else { 1 }, tx);
                     true
                 }
                 "+" | "=" => {
@@ -1643,7 +2394,7 @@ impl GenesisApp {
                     self.change_zoom(0.85, tx);
                     true
                 }
-                "0" => {
+                "f" => {
                     self.reset_zoom(tx);
                     true
                 }
@@ -1657,6 +2408,10 @@ impl GenesisApp {
                 }
                 "c" => {
                     self.toggle_sidebar(SidebarTab::Contents, tx);
+                    true
+                }
+                "e" => {
+                    self.explain_selection(tx);
                     true
                 }
                 _ => false,
@@ -1725,6 +2480,86 @@ fn tile_range_for(
     (first.min(tile_count - 1), last.min(tile_count - 1))
 }
 
+/// The file to reveal: the object inside the mounted bucket when it is there,
+/// otherwise the library's local copy.
+fn reveal_path(document: &Document, config: &BucketConfig) -> PathBuf {
+    if config.is_mounted()
+        && let Some(key) = document.remote_key.as_deref()
+    {
+        let mounted = std::path::Path::new(config.mount_path.trim()).join(key);
+        if mounted.is_file() {
+            return mounted;
+        }
+    }
+    PathBuf::from(&document.local_path)
+}
+
+/// Reveal a file in the platform file manager.
+fn reveal_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // xdg-open has no "select this file" mode; open its folder instead.
+        let folder = path.parent().unwrap_or(path);
+        std::process::Command::new("xdg-open").arg(folder).spawn()?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "showing files is not supported on this platform",
+        ));
+    }
+    Ok(())
+}
+
+/// Parse a sampling field: empty omits the parameter, otherwise the value
+/// must be a finite number in `min..=max`.
+fn parse_sampling(raw: &str, name: &str, min: f32, max: f32) -> Result<Option<f32>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    match raw.parse::<f32>() {
+        Ok(value) if value.is_finite() && (min..=max).contains(&value) => Ok(Some(value)),
+        _ => Err(format!(
+            "“{name}” must be a number between {min} and {max}, or empty: got “{raw}”"
+        )),
+    }
+}
+
+/// Parse the top-k field: empty omits it, otherwise a whole number.
+fn parse_top_k(raw: &str) -> Result<Option<u32>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    raw.parse::<u32>()
+        .map(Some)
+        .map_err(|_| format!("“Top k” must be a whole number, or empty: got “{raw}”"))
+}
+
+/// Whether the server's `models` list contains the configured `model`.
+///
+/// Servers such as Ollama advertise tag-qualified IDs (`llama3.2:latest`)
+/// while accepting the bare name as shorthand for the default tag.
+fn lists_model(models: &[String], model: &str) -> bool {
+    let model = model.trim();
+    models.iter().any(|id| {
+        id == model
+            || id
+                .strip_prefix(model)
+                .is_some_and(|suffix| suffix.starts_with(':'))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, tile_range_for};
@@ -1759,5 +2594,69 @@ mod tests {
             tile_range_for(&PageLayout::new(3200, 1.32), 1000.0, 0.0, 200.0),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn reveal_prefers_the_mounted_object() {
+        use super::reveal_path;
+        use genesis_core::{config::BucketConfig, db::Document};
+
+        let document = |remote_key: Option<&str>| Document {
+            id: "doc".into(),
+            title: "Book".into(),
+            file_name: "book.pdf".into(),
+            local_path: "/library/doc.pdf".into(),
+            size_bytes: 3,
+            page_count: Some(1),
+            remote_key: remote_key.map(str::to_string),
+            bucket: None,
+            created_at: 0,
+            updated_at: 0,
+            last_opened_at: None,
+        };
+        let dir = std::env::temp_dir().join(format!("genesis-reveal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("book.pdf"), b"pdf").unwrap();
+
+        let mounted = BucketConfig {
+            mount: true,
+            mount_path: dir.display().to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            reveal_path(&document(Some("book.pdf")), &mounted),
+            dir.join("book.pdf")
+        );
+        assert_eq!(
+            reveal_path(&document(Some("missing.pdf")), &mounted),
+            std::path::PathBuf::from("/library/doc.pdf")
+        );
+        assert_eq!(
+            reveal_path(&document(Some("pdfs/book.pdf")), &BucketConfig::default()),
+            std::path::PathBuf::from("/library/doc.pdf")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sampling_fields_accept_empty_or_in_range_values() {
+        use super::{lists_model, parse_sampling, parse_top_k};
+        assert_eq!(parse_sampling(" ", "Temperature", 0.0, 2.0), Ok(None));
+        assert_eq!(
+            parse_sampling("0.7", "Temperature", 0.0, 2.0),
+            Ok(Some(0.7))
+        );
+        assert!(parse_sampling("2.5", "Temperature", 0.0, 2.0).is_err());
+        assert!(parse_sampling("nope", "Temperature", 0.0, 2.0).is_err());
+        assert_eq!(parse_top_k("20"), Ok(Some(20)));
+        assert_eq!(parse_top_k(""), Ok(None));
+        assert!(parse_top_k("1.5").is_err());
+
+        let models = vec!["llama3.2:latest".to_string(), "qwen2.5:7b".to_string()];
+        assert!(lists_model(&models, "llama3.2"));
+        assert!(lists_model(&models, "llama3.2:latest"));
+        assert!(!lists_model(&models, "llama3.3"));
+        assert!(!lists_model(&models, "llama3.2:7b"));
     }
 }

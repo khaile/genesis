@@ -7,6 +7,7 @@
 //! the workspace root and only wires services together.
 
 pub mod app;
+pub mod appearance;
 pub mod assets;
 pub mod components;
 pub mod fonts;

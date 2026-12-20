@@ -8,13 +8,32 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use genesis_core::brand;
+use genesis_core::{brand, preferences::Preferences};
 use rune::Tx;
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::app::{BuildInfo, GenesisApp};
+
+/// Preference key for "update automatically".
+const KEY_AUTO_UPDATE: &str = "update.auto_update";
+
+/// Whether updates are checked, downloaded and installed automatically. Off
+/// by default: installing a release replaces the running app, so it is opt-in.
+pub(crate) fn load_auto_update(prefs: &Preferences) -> bool {
+    prefs
+        .get(KEY_AUTO_UPDATE)
+        .ok()
+        .flatten()
+        .map(|value| value != "0")
+        .unwrap_or(false)
+}
+
+/// Persist the auto-update choice (`"1"` / `"0"`, like other boolean prefs).
+pub(crate) fn save_auto_update(prefs: &Preferences, enabled: bool) -> Result<()> {
+    prefs.set(KEY_AUTO_UPDATE, if enabled { "1" } else { "0" })
+}
 
 fn release_api_url() -> String {
     format!(
@@ -127,6 +146,11 @@ impl GenesisApp {
                     Ok(None) => UpdateStatus::UpToDate,
                     Err(error) => UpdateStatus::Error(format!("{error:#}")),
                 };
+                if app.auto_update && matches!(app.update.status, UpdateStatus::Available(_)) {
+                    app.install_update(tx);
+                } else {
+                    app.toast_for_update(tx);
+                }
                 tx.request_poll();
             });
         });
@@ -149,6 +173,7 @@ impl GenesisApp {
                     Ok(relaunch) => UpdateStatus::Ready { version, relaunch },
                     Err(error) => UpdateStatus::Error(format!("{error:#}")),
                 };
+                app.toast_for_update(tx);
                 tx.request_poll();
             });
         });

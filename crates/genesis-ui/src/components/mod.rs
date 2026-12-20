@@ -36,7 +36,7 @@ pub fn button(
     };
     let hover = match kind {
         ButtonKind::Ghost => theme::surface(),
-        ButtonKind::Primary => Color::srgb(0x9e3f24),
+        ButtonKind::Primary => theme::accent_hover(),
         ButtonKind::Secondary => theme::canvas(),
     };
     row()

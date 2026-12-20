@@ -54,7 +54,7 @@ impl GenesisApp {
             .child(body)
             .child(components::status_bar(
                 self,
-                "← → pages · 0 fit · c contents · b bookmark · m marks · ⌘F find · esc library",
+                "← → pages · f fit · c contents · b bookmark · m bookmarks · e explain · ⌘F find · ⌘C copy · esc library",
             ))
     }
 
@@ -746,19 +746,244 @@ impl GenesisApp {
         if let Some(layer) = &reader.layer {
             let highlights = self.page_highlights(reader, layer);
             page_column = page_column.child(
-                el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(
-                    positioned_text(&layer.positioned)
-                        .key("page-text-layer")
-                        .w_full()
-                        .h_full()
-                        .selection_group(true)
-                        .caret_browsing(true)
-                        .selection_color(theme::accent_soft(0.28))
-                        .text_highlights(highlights),
-                ),
+                el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .selection_group(true)
+                    .caret_browsing(true)
+                    .on_selection_change(
+                        |app: &mut GenesisApp,
+                         change: &rune::SelectionChange,
+                         tx: &mut rune::Tx| {
+                            app.selection_changed(change, tx)
+                        },
+                    )
+                    .selection_menu(
+                        |_app: &GenesisApp,
+                         _ctx: &rune::SelectionMenuContext,
+                         menu: rune::PopupMenu| {
+                            menu.item(rune::PopupItem::new("explain-selection", "Explain"))
+                        },
+                        |app: &mut GenesisApp,
+                         picked: &str,
+                         _ctx: &rune::SelectionMenuContext,
+                         tx: &mut rune::Tx| {
+                            if picked == "explain-selection" {
+                                app.explain_selection(tx);
+                            }
+                        },
+                    )
+                    .child(
+                        positioned_text(&layer.positioned)
+                            .key("page-text-layer")
+                            .w_full()
+                            .h_full()
+                            .selection_color(theme::accent_soft(0.28))
+                            .text_highlights(highlights),
+                    ),
             );
         }
+        if let Some(selection) = reader.selection.as_ref()
+            && !selection.dragging
+        {
+            page_column = page_column.child(self.selection_popup(reader, selection, scale));
+        }
+        if let Some(explain) = reader
+            .explain
+            .as_ref()
+            .filter(|explain| explain.page == reader.page)
+        {
+            page_column = page_column.child(self.explain_card(explain, reader, scale));
+        }
         row().justify_center().w_full().child(page_column)
+    }
+
+    /// The floating Copy / Explain buttons over a finished selection.
+    fn selection_popup(
+        &self,
+        reader: &ReaderState,
+        selection: &crate::app::SelectionState,
+        scale: f32,
+    ) -> El {
+        const WIDTH: f32 = 140.0;
+        const HEIGHT: f32 = 32.0;
+        const GAP: f32 = 4.0;
+        let right = selection.anchor.bottom_right_x * reader.display_width + GAP;
+        let left = if right + WIDTH <= reader.display_width - 8.0 {
+            right
+        } else {
+            (selection.anchor.top_left_x * reader.display_width - WIDTH - GAP).max(8.0)
+        };
+        let above = selection.anchor.top_left_y * reader.display_height - HEIGHT - GAP;
+        let top = if above >= 8.0 {
+            above
+        } else {
+            selection.anchor.bottom_right_y * reader.display_height + GAP
+        };
+        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(
+            row()
+                .key("selection-popup")
+                .ml(left)
+                .mt(top)
+                .h(theme::rem(scale, 34.0))
+                .center_y()
+                .gap(theme::rem(scale, 2.0))
+                .padding(theme::rem(scale, 2.0))
+                .radius(theme::rem(scale, 6.0))
+                .fill(theme::surface())
+                .border(1.0, theme::border())
+                .box_shadow(rune::Shadow::core_animation(
+                    0.0,
+                    theme::rem(scale, 2.0),
+                    theme::rem(scale, 8.0),
+                    theme::card_shadow(),
+                ))
+                .child(
+                    components::icon_button(
+                        "copy-selection-popup",
+                        "⧉",
+                        "Copy",
+                        ButtonKind::Ghost,
+                        scale,
+                    )
+                    .on_press(|app: &mut GenesisApp, tx: &mut Tx| app.copy_selection(tx)),
+                )
+                .child(
+                    components::icon_button(
+                        "explain-selection-popup",
+                        "✧",
+                        "Explain selection",
+                        ButtonKind::Ghost,
+                        scale,
+                    )
+                    .on_press(|app: &mut GenesisApp, tx: &mut Tx| app.explain_selection(tx)),
+                ),
+        )
+    }
+
+    /// The inline explanation card, anchored next to the passage it explains.
+    fn explain_card(
+        &self,
+        explain: &crate::app::ExplainState,
+        reader: &ReaderState,
+        scale: f32,
+    ) -> El {
+        use crate::app::ExplainStatus;
+        const MAX_WIDTH: f32 = 440.0;
+        /// Room needed before the card goes below the passage.
+        const MIN_ROOM: f32 = 150.0;
+        const GAP: f32 = 8.0;
+
+        let width = MAX_WIDTH.min((reader.display_width - 16.0).max(160.0));
+        let anchor_top = explain.anchor.top_left_y * reader.display_height;
+        let anchor_bottom = explain.anchor.bottom_right_y * reader.display_height;
+        let left = (explain.anchor.top_left_x * reader.display_width)
+            .clamp(8.0, (reader.display_width - width - 8.0).max(8.0));
+        let below = anchor_bottom + GAP;
+        let space_below = reader.display_height - below - GAP;
+        let space_above = anchor_top - 2.0 * GAP;
+        let place_below = space_below >= MIN_ROOM || space_above < MIN_ROOM;
+        let available = if place_below {
+            space_below
+        } else {
+            space_above
+        };
+        let answer_height = (available - 116.0).clamp(80.0, 256.0);
+
+        let answer = match &explain.status {
+            ExplainStatus::Loading => row().center_y().gap(theme::rem(scale, 8.0)).child(
+                text("Explaining…")
+                    .font(theme::body(scale, 12.0, theme::WEIGHT_REGULAR))
+                    .color(theme::muted()),
+            ),
+            ExplainStatus::Done(answer) => el()
+                .key(format!("explain-answer-{}", explain.request_id))
+                .max_h(answer_height)
+                .scroll(ScrollSpec::default())
+                .padding(theme::rem(scale, 8.0))
+                .child(
+                    text(answer.clone())
+                        .wrap()
+                        .font(theme::body(scale, 13.0, theme::WEIGHT_REGULAR))
+                        .color(theme::ink()),
+                ),
+            ExplainStatus::Error(error) => col()
+                .gap(theme::rem(scale, 8.0))
+                .child(
+                    text(error.clone())
+                        .wrap()
+                        .font(theme::body(scale, 12.0, theme::WEIGHT_REGULAR))
+                        .color(theme::danger()),
+                )
+                .child(
+                    components::button("explain-retry", "Try again", ButtonKind::Secondary, scale)
+                        .on_press(|app: &mut GenesisApp, tx: &mut Tx| app.retry_explanation(tx)),
+                ),
+        };
+
+        let card = col()
+            .key("explain-card")
+            .w(width)
+            .gap(theme::rem(scale, 8.0))
+            .padding(theme::rem(scale, 12.0))
+            .radius(theme::rem(scale, 8.0))
+            .border(1.0, theme::border())
+            .fill(theme::surface())
+            .box_shadow(rune::Shadow::core_animation(
+                0.0,
+                theme::rem(scale, 4.0),
+                theme::rem(scale, 12.0),
+                theme::card_shadow(),
+            ))
+            .on_press(|_: &mut GenesisApp, _: &mut Tx| {})
+            .child(
+                row()
+                    .justify_between()
+                    .center_y()
+                    .gap(theme::rem(scale, 8.0))
+                    .child(
+                        row()
+                            .center_y()
+                            .gap(theme::rem(scale, 8.0))
+                            .child(
+                                text("✧")
+                                    .font(theme::body(scale, 12.0, theme::WEIGHT_REGULAR))
+                                    .color(theme::accent()),
+                            )
+                            .child(
+                                text("Explain")
+                                    .font(theme::body(scale, 11.5, theme::WEIGHT_MEDIUM))
+                                    .color(theme::ink()),
+                            ),
+                    )
+                    .child(
+                        components::icon_button(
+                            "explain-card-close",
+                            "✕",
+                            "Close explanation",
+                            ButtonKind::Ghost,
+                            scale,
+                        )
+                        .on_press(|app: &mut GenesisApp, tx: &mut Tx| app.clear_explanation(tx)),
+                    ),
+            )
+            .child(
+                text(explain.text.trim().to_string())
+                    .wrap()
+                    .max_lines(3)
+                    .font(theme::body(scale, 11.0, theme::WEIGHT_REGULAR))
+                    .color(theme::muted()),
+            )
+            .child(answer);
+
+        if place_below {
+            card.pin(Some(left), Some(below), None, None)
+        } else {
+            card.pin(
+                Some(left),
+                None,
+                None,
+                Some(reader.display_height - anchor_top + GAP),
+            )
+        }
     }
 
     /// Search hits on this page, the active one painted last (on top).

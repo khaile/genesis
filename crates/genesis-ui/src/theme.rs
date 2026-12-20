@@ -1,4 +1,10 @@
 //! Visual language for Genesis: warm paper, ink, and a single rust accent.
+//!
+//! The palette comes in a light and a dark variant. Which one is active is a
+//! process global set by [`set_mode`], so a view can ask for a color without
+//! holding a context.
+
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use rune::tok::Family;
 use rune::{Color, TextStyle};
@@ -40,69 +46,219 @@ pub fn serif(scale: f32, design_px: f32, weight: f32) -> TextStyle {
     TextStyle::new(rem(scale, design_px), weight).family(Family::Named(SERIF))
 }
 
-fn ink_color(alpha: f32) -> Color {
-    Color::srgb(0x47443c).alpha(alpha)
+/// Whether the interface is drawn in its light or dark palette.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// Warm paper with dark ink.
+    #[default]
+    Light,
+    /// Warm charcoal with light ink.
+    Dark,
+}
+
+/// The active [`Mode`], shared by every view in the process.
+static ACTIVE_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// The palette currently in use.
+pub fn mode() -> Mode {
+    if ACTIVE_MODE.load(Ordering::Relaxed) == 1 {
+        Mode::Dark
+    } else {
+        Mode::Light
+    }
+}
+
+/// Switch the whole interface to `mode`.
+pub fn set_mode(mode: Mode) {
+    ACTIVE_MODE.store(
+        match mode {
+            Mode::Light => 0,
+            Mode::Dark => 1,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Every color the interface draws with, in one active variant.
+#[derive(Clone, Copy)]
+struct Palette {
+    paper: Color,
+    surface: Color,
+    canvas: Color,
+    ink: Color,
+    muted: Color,
+    faint: Color,
+    accent: Color,
+    accent_hover: Color,
+    accent_active: Color,
+    border: Color,
+    border_strong: Color,
+    success: Color,
+    danger: Color,
+    danger_hover: Color,
+    danger_active: Color,
+    warning: Color,
+    info: Color,
+    card_shadow: Color,
+    overlay: Color,
+}
+
+fn rgb(hex: u32) -> Color {
+    Color::srgb(hex)
+}
+
+impl Palette {
+    /// Warm paper, dark ink, rust accent.
+    fn light() -> Self {
+        let ink = rgb(0x201e19);
+        Self {
+            paper: rgb(0xf5f2ea),
+            surface: rgb(0xfbf9f3),
+            canvas: rgb(0xe7e1d5),
+            ink,
+            muted: ink.alpha(0.62),
+            faint: ink.alpha(0.38),
+            accent: rgb(0xb44a2b),
+            accent_hover: rgb(0x9e3f24),
+            accent_active: rgb(0x8a361e),
+            border: ink.alpha(0.14),
+            border_strong: rgb(0xb44a2b).alpha(0.65),
+            success: rgb(0x3f6b52),
+            danger: rgb(0xa3342a),
+            danger_hover: rgb(0x8f2c24),
+            danger_active: rgb(0x7a251e),
+            warning: rgb(0xb07a2a),
+            info: rgb(0x4a6b7a),
+            card_shadow: rgb(0x2a251c).alpha(0.12),
+            overlay: Color::BLACK.alpha(0.35),
+        }
+    }
+
+    /// Warm charcoal, light ink, a slightly brighter rust accent.
+    fn dark() -> Self {
+        let ink = rgb(0xebe5d8);
+        Self {
+            paper: rgb(0x1c1a17),
+            surface: rgb(0x24211d),
+            canvas: rgb(0x131210),
+            ink,
+            muted: ink.alpha(0.62),
+            faint: ink.alpha(0.38),
+            accent: rgb(0xcf6b48),
+            accent_hover: rgb(0xdc7d5a),
+            accent_active: rgb(0xe68f6e),
+            border: ink.alpha(0.16),
+            border_strong: rgb(0xcf6b48).alpha(0.7),
+            success: rgb(0x77b491),
+            danger: rgb(0xdf7565),
+            danger_hover: rgb(0xe98a7b),
+            danger_active: rgb(0xf09f92),
+            warning: rgb(0xd6a04e),
+            info: rgb(0x82a9b9),
+            card_shadow: Color::BLACK.alpha(0.45),
+            overlay: Color::BLACK.alpha(0.6),
+        }
+    }
+}
+
+/// The palette for the active mode.
+fn palette() -> Palette {
+    match mode() {
+        Mode::Light => Palette::light(),
+        Mode::Dark => Palette::dark(),
+    }
 }
 
 /// Main window background.
 pub fn paper() -> Color {
-    Color::srgb(0xf5f2ea)
+    palette().paper
 }
 
-/// Slightly lighter surface for cards and inputs.
+/// Slightly lifted surface for cards and inputs.
 pub fn surface() -> Color {
-    Color::srgb(0xfbf9f3)
+    palette().surface
 }
 
 /// Recessed reading canvas behind a page.
 pub fn canvas() -> Color {
-    Color::srgb(0xe7e1d5)
+    palette().canvas
 }
 
 /// Primary text.
 pub fn ink() -> Color {
-    Color::srgb(0x201e19)
+    palette().ink
 }
 
 /// Secondary text.
 pub fn muted() -> Color {
-    ink_color(0.62)
+    palette().muted
 }
 
 /// Tertiary text, hints and metadata.
 pub fn faint() -> Color {
-    ink_color(0.38)
+    palette().faint
 }
 
 /// The single accent used for primary actions and focus.
 pub fn accent() -> Color {
-    Color::srgb(0xb44a2b)
+    palette().accent
+}
+
+/// The accent darkened for hover.
+pub fn accent_hover() -> Color {
+    palette().accent_hover
+}
+
+/// The accent darkened for a pressed control.
+pub fn accent_active() -> Color {
+    palette().accent_active
 }
 
 /// Accent at low alpha, for selections and tints.
 pub fn accent_soft(alpha: f32) -> Color {
-    Color::srgb(0xb44a2b).alpha(alpha)
+    palette().accent.alpha(alpha)
 }
 
 /// Hairline borders.
 pub fn border() -> Color {
-    Color::srgb(0x38362f).alpha(0.14)
+    palette().border
 }
 
 /// Stronger border for focused inputs.
 pub fn border_strong() -> Color {
-    accent_soft(0.65)
+    palette().border_strong
 }
 
 pub fn success() -> Color {
-    Color::srgb(0x3f6b52)
+    palette().success
 }
 
 pub fn danger() -> Color {
-    Color::srgb(0xa3342a)
+    palette().danger
 }
 
-/// Subtle elevation for white cards.
+pub fn danger_hover() -> Color {
+    palette().danger_hover
+}
+
+pub fn danger_active() -> Color {
+    palette().danger_active
+}
+
+pub fn warning() -> Color {
+    palette().warning
+}
+
+pub fn info() -> Color {
+    palette().info
+}
+
+/// Subtle elevation for cards.
 pub fn card_shadow() -> Color {
-    Color::srgb(0x2a251c).alpha(0.12)
+    palette().card_shadow
+}
+
+/// The dimmed backdrop behind a modal.
+pub fn overlay() -> Color {
+    palette().overlay
 }

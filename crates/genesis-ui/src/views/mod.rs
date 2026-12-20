@@ -17,20 +17,81 @@ pub fn view(app: &GenesisApp, _cx: &mut Cx<GenesisApp>) -> El {
     let content = match app.view {
         crate::app::View::Library => app.library_view_el(),
         crate::app::View::Reader => app.reader_view_el(),
-        crate::app::View::Settings => app.settings_view_el(),
     };
     let mut root = col()
         .key("root")
         .w_full()
         .h_full()
         .fill(theme::paper())
-        .on_layout_tx(|app: &mut GenesisApp, [_, _, width, _], tx| app.set_window_width(width, tx))
+        .on_layout_tx(|app: &mut GenesisApp, [_, _, width, height], tx| {
+            app.set_window_height(height);
+            app.set_window_width(width, tx)
+        })
         .on_drop_files(|app: &mut GenesisApp, paths, tx| app.import_paths(paths.to_vec(), tx))
         .child(content);
+    if let Some(settings) = app.settings_modal_el() {
+        root = root.child(settings);
+    }
+    if let Some(toast) = app.toast_el() {
+        root = root.child(toast);
+    }
     if let Some(dialog) = app.dialog_el() {
         root = root.child(dialog);
     }
     root
+}
+
+impl GenesisApp {
+    /// The floating toast in the bottom-right corner, above the status bar.
+    pub(crate) fn toast_el(&self) -> Option<El> {
+        let toast = self.toast.as_ref()?;
+        let scale = self.text_scale();
+        let (glyph, color) = match toast.kind {
+            crate::app::StatusKind::Info => ("ⓘ", theme::info()),
+            crate::app::StatusKind::Success => ("✓", theme::success()),
+            crate::app::StatusKind::Error => ("✕", theme::danger()),
+        };
+        let action = toast.action.map(|action| {
+            let (key, label) = match action {
+                crate::app::ToastAction::Install => ("toast-action", "Update"),
+                crate::app::ToastAction::Restart => ("toast-action", "Restart now"),
+            };
+            components::button(key, label, ButtonKind::Primary, scale).on_press(
+                move |app: &mut GenesisApp, tx: &mut rune::Tx| app.handle_toast_action(action, tx),
+            )
+        });
+        let dismiss = toast.action.map(|_| {
+            components::icon_button("toast-dismiss", "✕", "Dismiss", ButtonKind::Ghost, scale)
+                .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| app.dismiss_toast(tx))
+        });
+        Some(
+            row()
+                .key("toast")
+                .pin(None, None, Some(5.0), Some(34.0))
+                .w(theme::rem(scale, 420.0))
+                .center_y()
+                .gap(theme::rem(scale, 8.0))
+                .padding(theme::rem(scale, 12.0))
+                .radius(theme::rem(scale, 4.0))
+                .border(1.0, theme::border())
+                .fill(theme::surface())
+                .on_press(|_: &mut GenesisApp, _: &mut rune::Tx| {})
+                .child(
+                    text(glyph)
+                        .font(theme::body(scale, 12.0, theme::WEIGHT_REGULAR))
+                        .color(color),
+                )
+                .child(
+                    text(toast.message.clone())
+                        .grow(1.0)
+                        .wrap()
+                        .font(theme::body(scale, 12.5, theme::WEIGHT_REGULAR))
+                        .color(theme::ink()),
+                )
+                .children(action)
+                .children(dismiss),
+        )
+    }
 }
 
 impl GenesisApp {
