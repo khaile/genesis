@@ -246,10 +246,10 @@ else
         cp "$INNER_DIR/genesis" "$LINUX_PREFIX/bin/genesis" ||
             die "failed to install the genesis binary"
         chmod 755 "$LINUX_PREFIX/bin/genesis"
-        cp "$INNER_DIR/share/applications/genesis.desktop" \
-            "$LINUX_PREFIX/share/applications/genesis.desktop" 2>/dev/null || true
-        cp "$INNER_DIR/share/metainfo/genesis.appdata.xml" \
-            "$LINUX_PREFIX/share/metainfo/genesis.appdata.xml" 2>/dev/null || true
+        cp "$INNER_DIR/share/applications/io.github.khaile.genesis.desktop" \
+            "$LINUX_PREFIX/share/applications/io.github.khaile.genesis.desktop" 2>/dev/null || true
+        cp "$INNER_DIR/share/metainfo/io.github.khaile.genesis.appdata.xml" \
+            "$LINUX_PREFIX/share/metainfo/io.github.khaile.genesis.appdata.xml" 2>/dev/null || true
         cp "$INNER_DIR/share/icons/hicolor/256x256/apps/genesis.png" \
             "$LINUX_PREFIX/share/icons/hicolor/256x256/apps/genesis.png" 2>/dev/null || true
     fi

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- AppStream metadata, read by appimagetool and software centers. -->
 <component type="desktop-application">
-  <id>genesis</id>
+  <id>io.github.khaile.genesis</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <name>Genesis</name>
@@ -20,10 +20,12 @@
       <li>Optional sync through Hugging Face Storage Buckets.</li>
     </ul>
   </description>
-  <launchable type="desktop-id">genesis.desktop</launchable>
+  <launchable type="desktop-id">io.github.khaile.genesis.desktop</launchable>
   <url type="homepage">https://github.com/khaile/genesis</url>
   <url type="bugtracker">https://github.com/khaile/genesis/issues</url>
-  <developer_name>Genesis contributors</developer_name>
+  <developer id="io.github.khaile">
+    <name>Genesis contributors</name>
+  </developer>
   <categories>
     <category>Office</category>
     <category>Viewer</category>
@@ -36,6 +38,6 @@
   </keywords>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="0.1.12" date="2026-12-20"/>
+    <release version="0.1.13" date="2026-12-20"/>
   </releases>
 </component>

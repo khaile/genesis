@@ -426,7 +426,7 @@ fn update_desktop_files(exe: &Path, new_binary: &Path) {
     let Some(root) = new_binary.parent() else {
         return;
     };
-    let desktop = format!("share/applications/{}.desktop", brand::NAME);
+    let desktop = format!("share/applications/{}.desktop", brand::APP_ID);
     let icon = format!("share/icons/hicolor/256x256/apps/{}.png", brand::NAME);
     for relative in [desktop, icon] {
         let source = root.join(&relative);
