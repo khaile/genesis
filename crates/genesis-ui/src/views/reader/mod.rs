@@ -314,7 +314,7 @@ impl GenesisApp {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(self.reader_header(cx))
+            .child(self.reader_header(viewport, cx))
             .child(self.find_bar(cx))
             .child(
                 div()

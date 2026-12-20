@@ -16,12 +16,17 @@ use crate::{
     theme,
 };
 
+/// Below this width the toolbar toggle labels no longer fit beside the title,
+/// so the header collapses them to icons.
+const COMPACT_HEADER_WIDTH: f32 = 1000.;
+
 impl GenesisApp {
     /// The reader toolbar: document identity, panel toggles, and zoom/paging.
-    pub(super) fn reader_header(&mut self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn reader_header(&mut self, width: f32, cx: &mut Context<Self>) -> Div {
         let Some(reader) = self.reader.as_ref() else {
             return div();
         };
+        let compact = width < COMPACT_HEADER_WIDTH;
         let title = reader.document.title.clone();
         let file_name = reader.document.file_name.clone();
         let page = reader.page;
@@ -37,7 +42,6 @@ impl GenesisApp {
         div()
             .flex()
             .items_center()
-            .justify_between()
             .h(px(56.))
             .px(px(20.))
             .border_b_1()
@@ -50,42 +54,54 @@ impl GenesisApp {
                     .gap_3()
                     .child(self.back_button("reader-back", cx))
                     .child(v_divider())
+                    .child({
+                        let mut contents =
+                            button("contents-toggle").ghost().icon(IconName::PanelLeft);
+                        if !compact {
+                            contents = contents.label(t!("reader.contents"));
+                        }
+                        contents
+                            .selected(show_sidebar && sidebar_tab == SidebarTab::Contents)
+                            .tooltip(t!("reader.contents_tooltip"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.toggle_sidebar(SidebarTab::Contents, window, cx);
+                            }))
+                    })
+                    .child({
+                        let mut bookmark =
+                            button("bookmark-toggle").ghost().icon(IconName::Bookmark);
+                        if !compact {
+                            bookmark = bookmark.label(if is_bookmarked {
+                                t!("reader.bookmarked")
+                            } else {
+                                t!("reader.bookmark")
+                            });
+                        }
+                        bookmark
+                            .selected(is_bookmarked)
+                            .tooltip(t!("reader.bookmark_tooltip"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.toggle_bookmark(cx);
+                            }))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .min_w_0()
+                    .px_4()
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
                             .min_w_0()
-                            .max_w(px(300.))
+                            .text_center()
                             .child(serif_heading(title, 21., 23.).truncate())
                             .child(eyebrow(file_name).truncate()),
-                    )
-                    .child(v_divider())
-                    .child(
-                        button("contents-toggle")
-                            .ghost()
-                            .icon(IconName::PanelLeft)
-                            .label(t!("reader.contents"))
-                            .selected(show_sidebar && sidebar_tab == SidebarTab::Contents)
-                            .tooltip(t!("reader.contents_tooltip"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.toggle_sidebar(SidebarTab::Contents, window, cx);
-                            })),
-                    )
-                    .child(
-                        button("bookmark-toggle")
-                            .ghost()
-                            .icon(IconName::Bookmark)
-                            .label(if is_bookmarked {
-                                t!("reader.bookmarked")
-                            } else {
-                                t!("reader.bookmark")
-                            })
-                            .selected(is_bookmarked)
-                            .tooltip(t!("reader.bookmark_tooltip"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                this.toggle_bookmark(cx);
-                            })),
                     ),
             )
             .child(
