@@ -1890,11 +1890,6 @@ impl GenesisApp {
 
     /// Track the page's text selection, for the copy/explain popup.
     pub(crate) fn selection_changed(&mut self, change: &SelectionChange, tx: &mut Tx) {
-        eprintln!(
-            "DEBUG selection change: dragging={} has={}",
-            change.dragging(),
-            change.selection().is_some()
-        );
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
