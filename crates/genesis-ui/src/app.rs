@@ -113,15 +113,21 @@ pub(crate) enum SidebarTab {
 /// Version and revision of the running build, supplied by the binary.
 #[derive(Clone, Debug)]
 pub struct BuildInfo {
+    /// The application version, from `Cargo.toml`.
     pub version: &'static str,
+    /// The short commit hash of the build.
     pub commit: &'static str,
 }
 
 /// Everything the composition root hands to a new app window.
 pub struct AppServices {
+    /// The document library and bucket configuration.
     pub library: Library,
+    /// Stored user preferences.
     pub prefs: Preferences,
+    /// Progress and change notifications from the library worker.
     pub library_events: LibraryEvents,
+    /// Version and revision of this build.
     pub build: BuildInfo,
 }
 
@@ -357,6 +363,7 @@ pub(crate) enum Dialog {
     About,
 }
 
+/// The Rune application state: one value behind every Genesis screen.
 pub struct GenesisApp {
     pub(crate) library: Library,
     pub(crate) prefs: Preferences,
@@ -405,6 +412,9 @@ pub struct GenesisApp {
 }
 
 impl GenesisApp {
+    /// Build the app from its services, a handle for background workers, and
+    /// an optional document named on the command line.
+    #[must_use]
     pub fn new(
         services: AppServices,
         handle: AppHandle<Self>,
@@ -2425,6 +2435,7 @@ pub fn poll(app: &mut GenesisApp, _t: f64, tx: &mut Tx) -> bool {
     app.poll(tx)
 }
 
+/// Global key handler installed on the `AppSpec`.
 pub fn on_key(app: &mut GenesisApp, event: &KeyEvent, tx: &mut Tx) -> bool {
     app.on_key(event, tx)
 }

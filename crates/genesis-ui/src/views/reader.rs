@@ -684,8 +684,12 @@ impl GenesisApp {
                     signal.armed_top = false;
                     signal.armed_bottom = false;
                 }
-                signal.visible =
-                    Some(tile_range(&layout, display_height, offset.max(0.0), viewport_height));
+                signal.visible = Some(tile_range(
+                    &layout,
+                    display_height,
+                    offset.max(0.0),
+                    viewport_height,
+                ));
                 signal.dirty = true;
             })
             .child(

@@ -143,6 +143,7 @@ pub fn switch(key: impl rune::IntoMemoKey, on: bool, label: impl Into<String>, s
 }
 
 /// A one-point hairline filling the available width.
+#[must_use]
 pub fn divider() -> El {
     el().w_full().h(1.0).fill(theme::border())
 }

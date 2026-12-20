@@ -20,7 +20,9 @@ pub mod toc;
 /// textures of whatever framework it runs on.
 #[derive(Clone, Debug)]
 pub struct RgbaImage {
+    /// Pixel width.
     pub width: u32,
+    /// Pixel height.
     pub height: u32,
     /// Straight (non-premultiplied) RGBA, 4 bytes per pixel, row-major.
     pub rgba: Arc<[u8]>,
@@ -28,6 +30,7 @@ pub struct RgbaImage {
 
 impl RgbaImage {
     /// Wrap a pixel buffer, rejecting sizes that do not match its length.
+    #[must_use]
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Option<Self> {
         if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
             return None;
@@ -40,6 +43,7 @@ impl RgbaImage {
     }
 
     /// Height / width of the image.
+    #[must_use]
     pub fn aspect(&self) -> f32 {
         self.height as f32 / self.width.max(1) as f32
     }

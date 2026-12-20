@@ -17,31 +17,39 @@ pub const SERIF: &str = "Literata";
 /// The interface size every design length below was drawn against.
 pub const BASE_REM: f32 = 16.0;
 
+/// Regular text weight.
 pub const WEIGHT_REGULAR: f32 = 400.0;
+/// Medium text weight.
 pub const WEIGHT_MEDIUM: f32 = 500.0;
+/// Semibold text weight.
 pub const WEIGHT_SEMIBOLD: f32 = 600.0;
 
 /// The interface scale for a chosen font size: 1.0 at the 16px default.
+#[must_use]
 pub fn scale(font_size: f32) -> f32 {
     font_size / BASE_REM
 }
 
 /// A design size in pixels, scaled by the interface font size.
+#[must_use]
 pub fn rem(scale: f32, design_px: f32) -> f32 {
     design_px * scale
 }
 
 /// The body (interface) text style, in the user's chosen family.
+#[must_use]
 pub fn body(scale: f32, design_px: f32, weight: f32) -> TextStyle {
     TextStyle::new(rem(scale, design_px), weight).family(Family::Named(SANS))
 }
 
 /// The body text style in a user-picked family.
+#[must_use]
 pub fn body_in(family: &str, scale: f32, design_px: f32, weight: f32) -> TextStyle {
     TextStyle::new(rem(scale, design_px), weight).family(Family::intern(family))
 }
 
 /// The display serif used for headings and document titles.
+#[must_use]
 pub fn serif(scale: f32, design_px: f32, weight: f32) -> TextStyle {
     TextStyle::new(rem(scale, design_px), weight).family(Family::Named(SERIF))
 }
@@ -170,95 +178,121 @@ fn palette() -> Palette {
 }
 
 /// Main window background.
+#[must_use]
 pub fn paper() -> Color {
     palette().paper
 }
 
 /// Slightly lifted surface for cards and inputs.
+#[must_use]
 pub fn surface() -> Color {
     palette().surface
 }
 
 /// Recessed reading canvas behind a page.
+#[must_use]
 pub fn canvas() -> Color {
     palette().canvas
 }
 
 /// Primary text.
+#[must_use]
 pub fn ink() -> Color {
     palette().ink
 }
 
 /// Secondary text.
+#[must_use]
 pub fn muted() -> Color {
     palette().muted
 }
 
 /// Tertiary text, hints and metadata.
+#[must_use]
 pub fn faint() -> Color {
     palette().faint
 }
 
 /// The single accent used for primary actions and focus.
+#[must_use]
 pub fn accent() -> Color {
     palette().accent
 }
 
 /// The accent darkened for hover.
+#[must_use]
 pub fn accent_hover() -> Color {
     palette().accent_hover
 }
 
 /// The accent darkened for a pressed control.
+#[must_use]
 pub fn accent_active() -> Color {
     palette().accent_active
 }
 
 /// Accent at low alpha, for selections and tints.
+#[must_use]
 pub fn accent_soft(alpha: f32) -> Color {
     palette().accent.alpha(alpha)
 }
 
 /// Hairline borders.
+#[must_use]
 pub fn border() -> Color {
     palette().border
 }
 
 /// Stronger border for focused inputs.
+#[must_use]
 pub fn border_strong() -> Color {
     palette().border_strong
 }
 
+/// Confirmation green.
+#[must_use]
 pub fn success() -> Color {
     palette().success
 }
 
+/// Destructive-action red.
+#[must_use]
 pub fn danger() -> Color {
     palette().danger
 }
 
+/// The destructive color for hover.
+#[must_use]
 pub fn danger_hover() -> Color {
     palette().danger_hover
 }
 
+/// The destructive color for a pressed control.
+#[must_use]
 pub fn danger_active() -> Color {
     palette().danger_active
 }
 
+/// Attention yellow.
+#[must_use]
 pub fn warning() -> Color {
     palette().warning
 }
 
+/// Informational blue.
+#[must_use]
 pub fn info() -> Color {
     palette().info
 }
 
 /// Subtle elevation for cards.
+#[must_use]
 pub fn card_shadow() -> Color {
     palette().card_shadow
 }
 
 /// The dimmed backdrop behind a modal.
+#[must_use]
 pub fn overlay() -> Color {
     palette().overlay
 }

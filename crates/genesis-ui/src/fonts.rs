@@ -10,6 +10,7 @@ const KEY_SIZE: &str = "ui.font_size";
 
 /// Smallest and largest interface font size, in design pixels at a 16px rem.
 pub const MIN_SIZE: f32 = 12.0;
+/// Largest interface font size, in design pixels at a 16px rem.
 pub const MAX_SIZE: f32 = 20.0;
 /// The size a fresh install uses, and the size every design length assumes.
 pub const DEFAULT_SIZE: f32 = 16.0;
@@ -19,6 +20,7 @@ pub const SIZE_STEP: f32 = 1.0;
 /// The interface font chosen in Settings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontConfig {
+    /// Interface font family.
     pub family: String,
     /// Base font size in pixels; every design length scales with it.
     pub size: f32,
@@ -50,6 +52,7 @@ impl FontConfig {
         Ok(Self { family, size })
     }
 
+    /// Persist the font settings.
     pub fn save(&self, prefs: &Preferences) -> Result<()> {
         prefs.set(KEY_FAMILY, &self.family)?;
         prefs.set(KEY_SIZE, &self.size.to_string())?;
@@ -57,6 +60,7 @@ impl FontConfig {
     }
 
     /// The size moved by `delta`, kept inside the supported range.
+    #[must_use]
     pub fn with_size_offset(&self, delta: f32) -> Self {
         Self {
             family: self.family.clone(),
@@ -65,6 +69,7 @@ impl FontConfig {
     }
 
     /// The interface scale: 1.0 at the 16px default.
+    #[must_use]
     pub fn scale(&self) -> f32 {
         theme::scale(self.size)
     }
