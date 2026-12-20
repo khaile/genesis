@@ -782,17 +782,26 @@ impl GenesisApp {
                     ),
             );
         }
+        page_column = page_column.child(
+            el().key("page-overlay")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .overlay_target("page-overlay"),
+        );
         if let Some(selection) = reader.selection.as_ref()
             && !selection.dragging
         {
-            page_column = page_column.child(self.selection_popup(reader, selection, scale));
+            page_column = page_column.portal(
+                "page-overlay",
+                self.selection_popup(reader, selection, scale),
+            );
         }
         if let Some(explain) = reader
             .explain
             .as_ref()
             .filter(|explain| explain.page == reader.page)
         {
-            page_column = page_column.child(self.explain_card(explain, reader, scale));
+            page_column =
+                page_column.portal("page-overlay", self.explain_card(explain, reader, scale));
         }
         row().justify_center().w_full().child(page_column)
     }
