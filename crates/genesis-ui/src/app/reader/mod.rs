@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use genesis_core::db::Document;
 use genesis_pdf::page_layout::{DEFAULT_ASPECT, PageLayout};
+use genesis_pdf::pdf::PageTone;
 use gpui_kit::{Context, ScrollHandle, Window};
 use rust_i18n::t;
 
@@ -83,6 +84,7 @@ impl GenesisApp {
             zoom: reading.zoom.clamp(MIN_ZOOM, MAX_ZOOM),
             generation,
             tiles: Vec::new(),
+            tone: PageTone::Natural,
             layout: PageLayout::default(),
             requested_tiles: HashSet::new(),
             aspects: Vec::new(),
@@ -140,7 +142,7 @@ impl GenesisApp {
         self.view = View::Library;
         self.reader = None;
         // Drop any queued page rasterization for the document being closed.
-        self.renderer.viewport("", 0, 0, 1, 0);
+        self.renderer.viewport("", 0, 0, 1, 0, PageTone::Natural);
         if from_reader {
             self.library_view.reload_at_first_page();
         } else {

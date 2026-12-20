@@ -1,6 +1,7 @@
 //! Library screen and document import flow.
 
 use super::{GenesisApp, Status, StatusKind};
+use crate::library_view::LibraryLayout;
 use genesis_core::config::BucketConfig;
 use genesis_core::db::Document;
 use genesis_core::library::LibraryEvent;
@@ -12,6 +13,13 @@ use rust_i18n::t;
 impl GenesisApp {
     pub(crate) fn reload_library(&mut self) {
         self.library_view.reload();
+    }
+
+    /// Persist the library layout choice.
+    pub(crate) fn save_library_layout(&self, layout: LibraryLayout) {
+        if let Err(error) = layout.save(&self.prefs) {
+            tracing::warn!(%error, "could not save the library layout");
+        }
     }
 
     pub(crate) fn change_library_page(&mut self, delta: isize, cx: &mut Context<Self>) {

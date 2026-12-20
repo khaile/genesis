@@ -5,6 +5,7 @@
 //! The reader and the worker share [`page_layout`], and find and copy share
 //! [`text_flow`], so geometry and text breaks are computed once.
 
+mod image_regions;
 pub mod page_layout;
 pub mod pdf;
 pub mod text_flow;

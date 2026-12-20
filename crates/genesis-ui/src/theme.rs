@@ -1,4 +1,4 @@
-//! Visual language for Genesis: warm paper, ink, and a single rust accent.
+//! Visual language for Genesis: paper, ink, and a single rust accent.
 //!
 //! The palette comes in a light and a dark variant. Which one is active is a
 //! process global set by [`set_mode`], so a view can ask for a color without
@@ -82,19 +82,19 @@ struct Palette {
 }
 
 impl Palette {
-    /// Warm paper, dark ink, rust accent.
+    /// Neutral paper, dark ink, rust accent.
     fn light() -> Self {
         Self {
-            paper: rgb(0xf5f2ea),
-            surface: rgb(0xfbf9f3),
-            canvas: rgb(0xe7e1d5),
-            ink: rgb(0x201e19),
-            muted: hsla(42.0 / 360.0, 0.08, 0.28, 0.62),
-            faint: hsla(42.0 / 360.0, 0.08, 0.28, 0.38),
+            paper: rgb(0xfafafa),
+            surface: rgb(0xffffff),
+            canvas: rgb(0xf2f2f2),
+            ink: rgb(0x1a1a1a),
+            muted: hsla(0.0, 0.0, 0.32, 0.62),
+            faint: hsla(0.0, 0.0, 0.32, 0.38),
             accent: rgb(0xb44a2b),
             accent_hover: rgb(0x9e3f24),
             accent_active: rgb(0x8a361e),
-            border: hsla(42.0 / 360.0, 0.1, 0.2, 0.14),
+            border: hsla(0.0, 0.0, 0.0, 0.12),
             border_strong: hsla(14.0 / 360.0, 0.62, 0.44, 0.65),
             success: rgb(0x3f6b52),
             danger: rgb(0xa3342a),
@@ -102,7 +102,7 @@ impl Palette {
             danger_active: rgb(0x7a251e),
             warning: rgb(0xb07a2a),
             info: rgb(0x4a6b7a),
-            card_shadow: hsla(42.0 / 360.0, 0.12, 0.12, 0.12),
+            card_shadow: hsla(0.0, 0.0, 0.0, 0.12),
             overlay: Hsla::black().opacity(0.35),
         }
     }
@@ -157,6 +157,16 @@ pub fn surface() -> Rgba {
 #[must_use]
 pub fn canvas() -> Rgba {
     palette().canvas
+}
+
+/// Background of a rasterized PDF page: the document's own white in the
+/// light theme, and the dark paper in the dark one.
+#[must_use]
+pub fn page_background() -> Rgba {
+    match mode() {
+        Mode::Light => rgb(0xffffff),
+        Mode::Dark => paper(),
+    }
 }
 
 /// Primary text.

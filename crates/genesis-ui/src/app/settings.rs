@@ -51,6 +51,7 @@ impl GenesisApp {
         theme::set_mode(preference.mode(window.appearance()), cx);
         // The mode's theme load can replace the fonts; put them back.
         self.apply_font(cx);
+        self.refresh_page_tone(window, cx);
     }
 
     /// Open Settings as a modal over the current page (library or reader),
@@ -215,6 +216,7 @@ impl GenesisApp {
             self.theme_preference = saved_theme;
             theme::set_mode(saved_theme.mode(window.appearance()), cx);
         }
+        self.refresh_page_tone(window, cx);
         self.settings = None;
         self.focus_handle.focus(window, cx);
         cx.notify();

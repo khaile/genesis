@@ -1,11 +1,28 @@
 //! Page layout, tile rendering, and resize handling for the reader.
 
 use genesis_pdf::page_layout::{DEFAULT_ASPECT, PageLayout};
-use genesis_pdf::pdf::{MAX_RENDER_WIDTH, RenderOutcome};
-use gpui_kit::{Context, Window};
+use genesis_pdf::pdf::{MAX_RENDER_WIDTH, PageTone, RenderOutcome};
+use gpui_kit::{Context, Rgba, Window};
 
 use super::{READER_MIN_WIDTH, READER_PADDING};
 use crate::app::{GenesisApp, PageSize, ReaderState, SidebarTab, View};
+use crate::theme;
+
+/// How the reader tones rasterized pages for the active theme.
+fn page_tone() -> PageTone {
+    match theme::mode() {
+        theme::Mode::Light => PageTone::Natural,
+        theme::Mode::Dark => PageTone::Recolor {
+            background: rgb8(theme::paper()),
+            ink: rgb8(theme::ink()),
+        },
+    }
+}
+
+/// An interface color as the 8-bit RGB the PDF worker tones with.
+fn rgb8(color: Rgba) -> [u8; 3] {
+    [color.r, color.g, color.b].map(|channel| (channel * 255.0).round() as u8)
+}
 
 impl GenesisApp {
     /// Width available to the page column: the viewport minus the page
@@ -17,6 +34,17 @@ impl GenesisApp {
             .filter(|reader| reader.show_sidebar)
             .map_or(0.0, |reader| reader.sidebar_width);
         (viewport - READER_PADDING - sidebar_width).max(READER_MIN_WIDTH)
+    }
+
+    /// Re-render the open page after a theme change: rasterized tiles carry
+    /// the theme's colors, so they cannot be reused across a mode switch.
+    pub(crate) fn refresh_page_tone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(reader) = self.reader.as_ref() else {
+            return;
+        };
+        if reader.tone != page_tone() {
+            self.request_page_render(window, cx);
+        }
     }
 
     pub(crate) fn request_page_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -61,10 +89,18 @@ impl GenesisApp {
     /// Ask the renderer for the tiles currently on screen (plus one tile of
     /// margin), skipping ones that are already rendered or in flight.
     pub(super) fn request_visible_tiles(&mut self, window: &mut Window) {
-        let (doc_id, generation, page, width, first, last, requests) = {
+        let (doc_id, generation, page, width, first, last, requests, tone) = {
             let Some(reader) = self.reader.as_mut() else {
                 return;
             };
+            // Tiles rasterize in the theme's colors, so a mode switch makes
+            // every one of them stale.
+            let tone = page_tone();
+            if reader.tone != tone {
+                reader.tone = tone;
+                reader.tiles.iter_mut().for_each(|tile| *tile = None);
+                reader.requested_tiles.clear();
+            }
             let width = reader.requested_width;
             if width == 0 || reader.layout.tile_count() == 0 {
                 return;
@@ -114,12 +150,14 @@ impl GenesisApp {
                 first,
                 last,
                 requests,
+                tone,
             )
         };
-        self.renderer.viewport(&doc_id, page, width, first, last);
+        self.renderer
+            .viewport(&doc_id, page, width, first, last, tone);
         for index in requests {
             self.renderer
-                .render(&doc_id, generation, page, width, index);
+                .render(&doc_id, generation, page, width, index, tone);
         }
     }
 
@@ -169,6 +207,7 @@ impl GenesisApp {
                 generation,
                 page,
                 width,
+                tone,
                 tile,
                 text,
                 elapsed_ms,
@@ -178,6 +217,7 @@ impl GenesisApp {
                         && reader.generation == generation
                         && reader.page == page
                         && reader.requested_width == width
+                        && reader.tone == tone
                 });
                 if matches
                     && let Some(reader) = self.reader.as_mut()

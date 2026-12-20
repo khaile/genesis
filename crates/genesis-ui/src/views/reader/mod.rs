@@ -12,7 +12,7 @@ use gpui_kit::{
     },
     div,
     prelude::*,
-    px, white,
+    px,
 };
 use rust_i18n::t;
 
@@ -158,7 +158,10 @@ impl GenesisApp {
                         ));
                     }
                     None => {
-                        let mut cell = div().w(px(display.width)).h(px(tile_height)).bg(white());
+                        let mut cell = div()
+                            .w(px(display.width))
+                            .h(px(tile_height))
+                            .bg(theme::page_background());
                         if loading && index == 0 {
                             cell = cell
                                 .flex()
@@ -170,7 +173,11 @@ impl GenesisApp {
                     }
                 }
             }
-            let mut page_column = div().relative().shadow_lg().bg(white()).child(column);
+            let mut page_column = div()
+                .relative()
+                .shadow_lg()
+                .bg(theme::page_background())
+                .child(column);
             if !selecting
                 && selection.is_some_and(|range| range.len() > 1)
                 && let Some(glyph) = selection_head.and_then(|head| text.get(head))
@@ -322,7 +329,7 @@ impl GenesisApp {
                     .children(sidebar)
                     .child(page_scroll),
             )
-            .child(self.status_bar(t!("reader.status_hint")))
+            .child(self.status_bar(t!("reader.status_hint"), None))
     }
     /// One button of the selection popup: a 10%-larger box around a
     /// 10%-larger icon than the stock small icon button.
