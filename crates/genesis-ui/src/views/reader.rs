@@ -855,7 +855,13 @@ impl GenesisApp {
                         ButtonKind::Ghost,
                         scale,
                     )
-                    .on_press(|app: &mut GenesisApp, tx: &mut Tx| app.copy_selection(tx)),
+                    .on_any_press(
+                        |app: &mut GenesisApp, _button, p: rune::PointerEvent, tx: &mut Tx| {
+                            if p.x >= 0.0 && p.y >= 0.0 && p.x <= p.w && p.y <= p.h {
+                                app.copy_selection(tx);
+                            }
+                        },
+                    ),
                 )
                 .child(
                     components::icon_button(
@@ -865,7 +871,13 @@ impl GenesisApp {
                         ButtonKind::Ghost,
                         scale,
                     )
-                    .on_press(|app: &mut GenesisApp, tx: &mut Tx| app.explain_selection(tx)),
+                    .on_any_press(
+                        |app: &mut GenesisApp, _button, p: rune::PointerEvent, tx: &mut Tx| {
+                            if p.x >= 0.0 && p.y >= 0.0 && p.x <= p.w && p.y <= p.h {
+                                app.explain_selection(tx);
+                            }
+                        },
+                    ),
                 ),
         )
     }
