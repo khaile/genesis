@@ -652,21 +652,22 @@ impl GenesisApp {
                 signal.max = max;
 
                 // Arm each edge once the reader has actually moved away from it,
-                // so opening a page never turns it by itself.
-                if offset < -48.0 {
+                // so opening a page never turns it by itself. Rune's scroll
+                // offset grows downward from the top.
+                if offset > 48.0 {
                     signal.armed_top = true;
                 }
-                if max > 0.0 && offset > -(max - 48.0) {
+                if max > 0.0 && offset < max - 48.0 {
                     signal.armed_bottom = true;
                 }
-                let at_top = offset >= -1.0;
-                let at_bottom = max > 96.0 && offset <= -max + 1.0;
+                let at_top = offset <= 1.0;
+                let at_bottom = max > 96.0 && offset >= max - 1.0;
                 let cooling_down = signal
                     .last_turn
                     .is_some_and(|last| now.duration_since(last) < Duration::from_millis(150));
-                let wants = if at_bottom && signal.armed_bottom && delta < 0.0 {
+                let wants = if at_bottom && signal.armed_bottom && delta > 0.0 {
                     Some(1)
-                } else if at_top && signal.armed_top && delta > 0.0 {
+                } else if at_top && signal.armed_top && delta < 0.0 {
                     Some(-1)
                 } else {
                     None
@@ -683,12 +684,8 @@ impl GenesisApp {
                     signal.armed_top = false;
                     signal.armed_bottom = false;
                 }
-                signal.visible = Some(tile_range(
-                    &layout,
-                    display_height,
-                    (-offset).max(0.0),
-                    viewport_height,
-                ));
+                signal.visible =
+                    Some(tile_range(&layout, display_height, offset.max(0.0), viewport_height));
                 signal.dirty = true;
             })
             .child(

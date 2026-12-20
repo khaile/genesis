@@ -944,7 +944,7 @@ impl GenesisApp {
         if width == 0 || reader.layout.tile_count() == 0 {
             return;
         }
-        let offset = (-reader.scroll.borrow().offset).max(0.0);
+        let offset = reader.scroll.borrow().offset.max(0.0);
         let viewport_height = if reader.viewport[1] > 1.0 {
             reader.viewport[1]
         } else {
