@@ -1,18 +1,46 @@
 //! The bucket sync algorithm, behind the library interface.
 
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, anyhow, bail};
+use tokio::{
+    sync::Semaphore,
+    task::{JoinError, JoinSet},
+};
 
 use crate::{
     db::{Db, Document},
-    import::import_pdf_bytes,
+    import::{import_pdf_reference, import_staged_pdf_file, staging_pdf_path},
+    message::Message,
 };
 
-use super::{
-    Core, EventSink, LibraryEvent, SyncSummary,
-    object_store::{Bucket, ObjectMeta},
-};
+use super::{Core, EventSink, LibraryEvent, SyncSummary, object_store::Bucket};
+
+/// Slots shared by the transfers of one sync. Latency, not bandwidth,
+/// dominates a sync of many PDFs, so overlapping a few requests keeps the
+/// connection busy without flooding the bucket.
+const TRANSFER_SLOTS: u32 = 4;
+
+/// Buffers and caches count in powers of two, unlike the decimal sizes shown
+/// in the UI.
+const MIB: u64 = 1024 * 1024;
+
+/// One transfer slot per this many bytes of file. Weighing transfers by size
+/// keeps the bytes in flight bounded: four small PDFs move together, while a
+/// single huge one takes the whole pool instead of overlapping with three
+/// more of its size.
+const SLOT_BYTES: u64 = 16 * MIB;
+
+/// Slots a transfer of `size` bytes occupies.
+fn transfer_slots(size: u64) -> u32 {
+    size.div_ceil(SLOT_BYTES)
+        .clamp(1, u64::from(TRANSFER_SLOTS)) as u32
+}
 
 /// Retry the journal, then reconcile the bucket with the local library.
 pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary> {
@@ -21,14 +49,21 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
         .config()
         .validate()
         .map_err(|message| anyhow!(message))?;
+    let scope = bucket.config().scope_id();
+    let started = Instant::now();
+    tracing::info!(
+        scope = %scope,
+        mounted = bucket.config().is_mounted(),
+        "bucket sync started"
+    );
     std::fs::create_dir_all(&core.paths.library_dir)
         .with_context(|| format!("creating {}", core.paths.library_dir.display()))?;
 
     emit(
         events,
-        LibraryEvent::Status("Retrying pending renames…".into()),
+        LibraryEvent::Status(Message::local("sync.retry_renames", [])),
     );
-    for (document_id, old_key, desired_key) in core.db.pending_renames()? {
+    for (document_id, old_key, desired_key) in core.db.pending_renames(&scope)? {
         if let Err(error) = rename_object(
             &bucket,
             &core.db,
@@ -41,27 +76,31 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
         {
             emit(
                 events,
-                LibraryEvent::Problem(format!("Could not rename {old_key} yet: {error:#}")),
+                LibraryEvent::Problem(Message::local(
+                    "sync.retry_renames_failed",
+                    [("key", old_key.clone()), ("error", format!("{error:#}"))],
+                )),
             );
         }
     }
 
     emit(
         events,
-        LibraryEvent::Status("Retrying pending deletions…".into()),
+        LibraryEvent::Status(Message::local("sync.retry_deletions", [])),
     );
     // A local removal is remembered in the database, so it survives a failed
     // bucket request. Retry it here and never re-download those objects while
     // the deletion is still outstanding.
     let mut undeleted: HashSet<String> = HashSet::new();
-    for key in core.db.deleted_objects()? {
+    for key in core.db.deleted_objects(&scope)? {
         match delete_object(&bucket, &core.db, &key, events).await {
             Ok(()) => {}
             Err(error) => {
                 emit(
                     events,
-                    LibraryEvent::Problem(format!(
-                        "Could not delete {key} from the bucket yet: {error:#}"
+                    LibraryEvent::Problem(Message::local(
+                        "sync.retry_deletions_failed",
+                        [("key", key.clone()), ("error", format!("{error:#}"))],
                     )),
                 );
                 undeleted.insert(key);
@@ -71,9 +110,9 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
 
     emit(
         events,
-        LibraryEvent::Status("Listing bucket objects…".into()),
+        LibraryEvent::Status(Message::local("sync.listing", [])),
     );
-    let prefix = bucket.config().normalized_prefix();
+    let prefix = bucket.config().effective_prefix();
     let list_prefix = if prefix.is_empty() {
         String::new()
     } else {
@@ -90,10 +129,13 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
     }
     emit(
         events,
-        LibraryEvent::Status(format!("Found {} PDF(s) in the bucket.", objects.len())),
+        LibraryEvent::Status(Message::local(
+            "sync.found",
+            [("count", objects.len().to_string())],
+        )),
     );
 
-    let entries = core.db.list_library()?;
+    let entries = core.db.list_library(Some(&scope))?;
     let pending_uploads: Vec<_> = entries
         .into_iter()
         .filter(|entry| {
@@ -101,9 +143,16 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
         })
         .collect();
     let total = objects.len() + pending_uploads.len();
+    tracing::info!(
+        objects = objects.len(),
+        uploads = pending_uploads.len(),
+        "bucket listed"
+    );
 
     let mut summary = SyncSummary::default();
     let mut done = 0usize;
+    let permits = Arc::new(Semaphore::new(TRANSFER_SLOTS as usize));
+    let mut transfers = JoinSet::new();
 
     for object in &objects {
         done += 1;
@@ -112,7 +161,7 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
             continue;
         }
 
-        if let Some(record) = core.db.sync_record(&object.key)?
+        if let Some(record) = core.db.sync_record(&scope, &object.key)?
             && record.etag == object.etag
             && record.size_bytes == object.size
             && record
@@ -123,11 +172,12 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
             summary.skipped += 1;
             continue;
         }
-        if let Some(document) = core.db.find_document_by_remote_key(&object.key)?
+        if let Some(document) = core.db.find_document_by_remote_key(&object.key, &scope)?
             && document.size_bytes == object.size
             && Path::new(&document.local_path).exists()
         {
             core.db.record_sync(
+                &scope,
                 &object.key,
                 &object.etag,
                 object.size,
@@ -143,28 +193,34 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
             LibraryEvent::Progress {
                 done,
                 total,
-                label: format!("Downloading {label}"),
+                label: Message::local("sync.downloading", [("name", label.clone())]),
             },
         );
-        match download_object(
-            &bucket,
-            &object.key,
-            &core.db,
-            &core.paths.library_dir,
-            &object.etag,
-        )
-        .await
-        {
-            Ok(_) => {
-                summary.downloaded += 1;
-                emit(events, LibraryEvent::Changed);
+        let permit = transfer_permit(&permits, object.size).await;
+        let bucket = bucket.clone();
+        let db = core.db.clone();
+        let library_dir = core.paths.library_dir.clone();
+        let key = object.key.clone();
+        let etag = object.etag.clone();
+        let scope = scope.clone();
+        transfers.spawn(async move {
+            let _permit = permit;
+            let started = Instant::now();
+            match download_object(&bucket, &key, &db, &library_dir, &etag, &scope).await {
+                Ok(document) => TransferOutcome::Done {
+                    label: format!("Downloaded {label}"),
+                    bytes: document.size_bytes,
+                    elapsed: started.elapsed(),
+                },
+                Err(error) => TransferOutcome::Failed(Message::local(
+                    "sync.transfer_failed",
+                    [("name", label.clone()), ("error", format!("{error:#}"))],
+                )),
             }
-            Err(error) => {
-                summary.failed += 1;
-                emit(events, LibraryEvent::Problem(format!("{label}: {error:#}")));
-            }
-        }
+        });
+        collect_finished(&mut transfers, &mut summary, events, TransferKind::Download);
     }
+    collect_remaining(&mut transfers, &mut summary, events, TransferKind::Download).await;
 
     for entry in pending_uploads {
         done += 1;
@@ -176,31 +232,132 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
                 &document.id[..8.min(document.id.len())],
             ));
         }
+        // Reserve the name now: parallel uploads must not pick the same one.
+        remote_keys.insert(key.clone());
         emit(
             events,
             LibraryEvent::Progress {
                 done,
                 total,
-                label: format!("Uploading {}", document.file_name),
+                label: Message::local("sync.uploading", [("name", document.file_name.clone())]),
             },
         );
-        match upload_document(&bucket, &key, &document, &core.db).await {
-            Ok(()) => {
-                summary.uploaded += 1;
-                remote_keys.insert(key);
-                emit(events, LibraryEvent::Changed);
+        let permit = transfer_permit(&permits, document.size_bytes).await;
+        let bucket = bucket.clone();
+        let db = core.db.clone();
+        transfers.spawn(async move {
+            let _permit = permit;
+            let started = Instant::now();
+            let bytes = document.size_bytes;
+            match upload_document(&bucket, &key, &document, &db).await {
+                Ok(()) => TransferOutcome::Done {
+                    label: format!("Uploaded {}", document.file_name),
+                    bytes,
+                    elapsed: started.elapsed(),
+                },
+                Err(error) => TransferOutcome::Failed(Message::local(
+                    "sync.transfer_failed",
+                    [
+                        ("name", document.file_name.clone()),
+                        ("error", format!("{error:#}")),
+                    ],
+                )),
             }
-            Err(error) => {
-                summary.failed += 1;
-                emit(
-                    events,
-                    LibraryEvent::Problem(format!("{}: {error:#}", document.file_name)),
-                );
+        });
+        collect_finished(&mut transfers, &mut summary, events, TransferKind::Upload);
+    }
+    collect_remaining(&mut transfers, &mut summary, events, TransferKind::Upload).await;
+
+    summary.elapsed = started.elapsed();
+    tracing::info!(?summary, "bucket sync finished");
+    Ok(summary)
+}
+
+/// Wait for the transfer slots a file of `size` bytes needs. The semaphore is
+/// never closed, so the only failure would be a shutting-down runtime.
+async fn transfer_permit(permits: &Arc<Semaphore>, size: u64) -> tokio::sync::OwnedSemaphorePermit {
+    permits
+        .clone()
+        .acquire_many_owned(transfer_slots(size))
+        .await
+        .expect("the transfer semaphore is never closed")
+}
+
+/// A finished transfer: success, or the locale-keyed problem to show the user.
+enum TransferOutcome {
+    Done {
+        label: String,
+        bytes: u64,
+        elapsed: Duration,
+    },
+    Failed(Message),
+}
+
+/// Which counter a finished transfer belongs to.
+#[derive(Clone, Copy)]
+enum TransferKind {
+    Download,
+    Upload,
+}
+
+fn collect_finished(
+    transfers: &mut JoinSet<TransferOutcome>,
+    summary: &mut SyncSummary,
+    events: &EventSink,
+    kind: TransferKind,
+) {
+    while let Some(joined) = transfers.try_join_next() {
+        collect_one(joined, summary, events, kind);
+    }
+}
+
+async fn collect_remaining(
+    transfers: &mut JoinSet<TransferOutcome>,
+    summary: &mut SyncSummary,
+    events: &EventSink,
+    kind: TransferKind,
+) {
+    while let Some(joined) = transfers.join_next().await {
+        collect_one(joined, summary, events, kind);
+    }
+}
+
+fn collect_one(
+    joined: std::result::Result<TransferOutcome, JoinError>,
+    summary: &mut SyncSummary,
+    events: &EventSink,
+    kind: TransferKind,
+) {
+    match joined {
+        Ok(TransferOutcome::Done {
+            label,
+            bytes,
+            elapsed,
+        }) => {
+            match kind {
+                TransferKind::Download => summary.downloaded += 1,
+                TransferKind::Upload => summary.uploaded += 1,
             }
+            summary.bytes += bytes;
+            tracing::info!(label = %label, bytes, elapsed_ms = elapsed.as_millis(), "transfer finished");
+            emit(events, LibraryEvent::Changed);
+        }
+        Ok(TransferOutcome::Failed(problem)) => {
+            summary.failed += 1;
+            tracing::warn!(%problem, "bucket transfer failed");
+            emit(events, LibraryEvent::Problem(problem));
+        }
+        Err(error) => {
+            summary.failed += 1;
+            emit(
+                events,
+                LibraryEvent::Problem(Message::local(
+                    "sync.task_failed",
+                    [("error", error.to_string())],
+                )),
+            );
         }
     }
-
-    Ok(summary)
 }
 
 pub(super) async fn test_connection(core: &Core, events: &EventSink) -> Result<()> {
@@ -211,16 +368,21 @@ pub(super) async fn test_connection(core: &Core, events: &EventSink) -> Result<(
         .map_err(|message| anyhow!(message))?;
     emit(
         events,
-        LibraryEvent::Status(format!("Connecting to {}…", bucket.config().bucket_id())),
+        LibraryEvent::Status(Message::local(
+            "sync.connecting",
+            [("location", bucket.config().location_label())],
+        )),
     );
-    let prefix = bucket.config().normalized_prefix();
+    let prefix = bucket.config().effective_prefix();
     let objects = bucket.list(&prefix).await?;
     emit(
         events,
-        LibraryEvent::Status(format!(
-            "Connected to {}. Listing returned {} object(s).",
-            bucket.config().bucket_id(),
-            objects.len()
+        LibraryEvent::Tested(Message::local(
+            "sync.connected",
+            [
+                ("location", bucket.config().location_label()),
+                ("count", objects.len().to_string()),
+            ],
         )),
     );
     Ok(())
@@ -236,14 +398,14 @@ pub(super) async fn delete_object(
 ) -> Result<()> {
     emit(
         events,
-        LibraryEvent::Status(format!("Deleting {key} from the bucket…")),
+        LibraryEvent::Status(Message::local("sync.deleting", [("key", key.to_string())])),
     );
     bucket.delete(key).await?;
-    db.complete_object_deletion(key)?;
+    db.complete_object_deletion(&bucket.config().scope_id(), key)?;
     emit(events, LibraryEvent::Changed);
     emit(
         events,
-        LibraryEvent::Status(format!("Deleted {key} from the bucket.")),
+        LibraryEvent::Status(Message::local("sync.deleted", [("key", key.to_string())])),
     );
     Ok(())
 }
@@ -270,21 +432,26 @@ pub(super) async fn rename_object(
     let mut new_meta = bucket.head(&new_key).await?;
 
     if let Some(old_meta) = old_meta {
-        if new_meta
-            .as_ref()
-            .is_some_and(|meta| !same_object(meta, &old_meta))
-        {
+        let collides = match new_meta.as_ref() {
+            Some(meta) => !bucket.same_object(meta, &old_meta).await?,
+            None => false,
+        };
+        if collides {
             // Another object already owns the wanted name; keep both.
             new_key = with_suffix(&new_key, &document_id[..8.min(document_id.len())]);
             new_meta = bucket.head(&new_key).await?;
         }
-        let already_copied = new_meta
-            .as_ref()
-            .is_some_and(|meta| same_object(meta, &old_meta));
+        let already_copied = match new_meta.as_ref() {
+            Some(meta) => bucket.same_object(meta, &old_meta).await?,
+            None => false,
+        };
         if !already_copied {
             emit(
                 events,
-                LibraryEvent::Status(format!("Renaming {old_key} to {new_key}…")),
+                LibraryEvent::Status(Message::local(
+                    "sync.renaming",
+                    [("old", old_key.to_string()), ("new", new_key.clone())],
+                )),
             );
             bucket.copy(old_key, &new_key).await?;
         }
@@ -299,17 +466,23 @@ pub(super) async fn rename_object(
         .head(&new_key)
         .await?
         .ok_or_else(|| anyhow!("{new_key} is missing after the copy"))?;
-    db.finish_rename(document_id, old_key, &new_key, &meta.etag, meta.size)?;
+    db.finish_rename(
+        document_id,
+        &bucket.config().scope_id(),
+        old_key,
+        &new_key,
+        &meta.etag,
+        meta.size,
+    )?;
     emit(
         events,
-        LibraryEvent::Status(format!("Renamed {old_key} to {new_key} in the bucket.")),
+        LibraryEvent::Status(Message::local(
+            "sync.renamed",
+            [("old", old_key.to_string()), ("new", new_key.to_string())],
+        )),
     );
     emit(events, LibraryEvent::Changed);
     Ok(())
-}
-
-fn same_object(left: &ObjectMeta, right: &ObjectMeta) -> bool {
-    left.etag == right.etag && left.size == right.size
 }
 
 async fn download_object(
@@ -318,11 +491,65 @@ async fn download_object(
     db: &Db,
     library_dir: &Path,
     etag: &str,
+    scope: &str,
 ) -> Result<Document> {
-    let bytes = bucket.get(key).await?;
     let file_name = file_name_of(key);
-    let document = import_pdf_bytes(bytes, &file_name, library_dir, db, Some(key.to_string()))?;
+    // Hashing and PDF parsing are CPU work; run them on the blocking pool so
+    // other downloads keep flowing.
+    let import_db = db.clone();
+    let remote_key = key.to_string();
+    let import_scope = scope.to_string();
+    let document = if bucket.config().is_mounted() {
+        // A mounted object already lives on this machine: register it in
+        // place instead of copying it into the library.
+        let path = Path::new(bucket.config().mount_path.trim()).join(key);
+        tracing::debug!(key, path = %path.display(), "reading mounted object");
+        tokio::task::spawn_blocking(move || {
+            import_pdf_reference(
+                &path,
+                &file_name,
+                &import_db,
+                Some(remote_key),
+                Some(&import_scope),
+            )
+        })
+        .await
+        .context("the import task failed")??
+    } else {
+        tracing::debug!(key, "downloading object to a staging file");
+        let staged = staging_pdf_path(library_dir);
+        if let Err(error) = bucket.download_to_file(key, &staged).await {
+            let _ = tokio::fs::remove_file(&staged).await;
+            return Err(error);
+        }
+        tracing::debug!(key, "object downloaded");
+        let staged_for_task = staged.clone();
+        let import_dir = library_dir.to_path_buf();
+        let imported = tokio::task::spawn_blocking(move || {
+            import_staged_pdf_file(
+                &staged_for_task,
+                &file_name,
+                &import_dir,
+                &import_db,
+                Some(remote_key),
+                Some(&import_scope),
+            )
+        })
+        .await;
+        match imported {
+            Ok(Ok(document)) => document,
+            Ok(Err(error)) => {
+                let _ = tokio::fs::remove_file(&staged).await;
+                return Err(error);
+            }
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&staged).await;
+                return Err(anyhow!("the import task failed: {error}"));
+            }
+        }
+    };
     db.record_sync(
+        scope,
         key,
         etag,
         document.size_bytes,
@@ -332,10 +559,22 @@ async fn download_object(
 }
 
 async fn upload_document(bucket: &Bucket, key: &str, document: &Document, db: &Db) -> Result<()> {
-    let bytes = std::fs::read(&document.local_path)
-        .with_context(|| format!("reading {}", document.local_path))?;
-    let meta = bucket.put(key, &bytes).await?;
-    db.record_upload(&document.id, key, &meta.etag, bytes.len() as u64)?;
+    tracing::debug!(
+        key,
+        bytes = document.size_bytes,
+        "uploading object to the bucket"
+    );
+    let meta = bucket
+        .put_file(key, Path::new(&document.local_path))
+        .await?;
+    tracing::debug!(key, "object uploaded");
+    db.record_upload(
+        &document.id,
+        &bucket.config().scope_id(),
+        key,
+        &meta.etag,
+        meta.size,
+    )?;
     Ok(())
 }
 
@@ -362,5 +601,13 @@ mod tests {
     fn suffix_keeps_the_extension() {
         assert_eq!(with_suffix("book.pdf", "abcd1234"), "book-abcd1234.pdf");
         assert_eq!(with_suffix("book", "abcd1234"), "book-abcd1234");
+    }
+
+    #[test]
+    fn transfer_slots_grow_with_file_size() {
+        assert_eq!(transfer_slots(0), 1);
+        assert_eq!(transfer_slots(SLOT_BYTES), 1);
+        assert_eq!(transfer_slots(SLOT_BYTES + 1), 2);
+        assert_eq!(transfer_slots(10 * SLOT_BYTES), TRANSFER_SLOTS);
     }
 }

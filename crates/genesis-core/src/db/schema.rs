@@ -1,0 +1,143 @@
+//! Schema migrations, one version at a time.
+
+use anyhow::Result;
+use rusqlite::Connection;
+
+pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 1 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS documents (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                local_path TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                page_count INTEGER,
+                remote_key TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                last_opened_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS documents_last_opened
+                ON documents (last_opened_at DESC);
+            CREATE INDEX IF NOT EXISTS documents_remote_key
+                ON documents (remote_key);
+
+            CREATE TABLE IF NOT EXISTS reading_state (
+                document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                page INTEGER NOT NULL DEFAULT 0,
+                zoom REAL NOT NULL DEFAULT 1.0,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_state (
+                object_key TEXT PRIMARY KEY,
+                etag TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                local_path TEXT,
+                synced_at INTEGER NOT NULL
+            );
+
+            PRAGMA user_version = 1;",
+        )?;
+        tx.commit()?;
+    }
+    if version < 2 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS bookmarks (
+                document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                page INTEGER NOT NULL,
+                label TEXT,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (document_id, page)
+            );
+            CREATE INDEX IF NOT EXISTS bookmarks_document
+                ON bookmarks (document_id, page);
+            PRAGMA user_version = 2;",
+        )?;
+        tx.commit()?;
+    }
+    if version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS deleted_objects (
+                object_key TEXT PRIMARY KEY,
+                deleted_at INTEGER NOT NULL
+            );
+            PRAGMA user_version = 3;",
+        )?;
+        tx.commit()?;
+    }
+    if version < 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pending_renames (
+                document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                old_key TEXT NOT NULL,
+                new_key TEXT NOT NULL
+            );
+            PRAGMA user_version = 4;",
+        )?;
+        tx.commit()?;
+    }
+    if version < 5 {
+        let tx = conn.transaction()?;
+        // One library can hold documents from several buckets. `bucket` is the
+        // scope id (`s3:<namespace>/<bucket>` or `mount:<folder>`); the journal
+        // tables carry it too so retries never touch another bucket's objects.
+        tx.execute_batch(
+            "ALTER TABLE documents ADD COLUMN bucket TEXT;
+            CREATE INDEX IF NOT EXISTS documents_bucket ON documents (bucket);
+
+            CREATE TABLE sync_state_v5 (
+                bucket TEXT NOT NULL,
+                object_key TEXT NOT NULL,
+                etag TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                local_path TEXT,
+                synced_at INTEGER NOT NULL,
+                PRIMARY KEY (bucket, object_key)
+            );
+            INSERT INTO sync_state_v5
+                (bucket, object_key, etag, size_bytes, local_path, synced_at)
+                SELECT '', object_key, etag, size_bytes, local_path, synced_at
+                FROM sync_state;
+            DROP TABLE sync_state;
+            ALTER TABLE sync_state_v5 RENAME TO sync_state;
+
+            CREATE TABLE deleted_objects_v5 (
+                bucket TEXT NOT NULL,
+                object_key TEXT NOT NULL,
+                deleted_at INTEGER NOT NULL,
+                PRIMARY KEY (bucket, object_key)
+            );
+            INSERT INTO deleted_objects_v5 (bucket, object_key, deleted_at)
+                SELECT '', object_key, deleted_at FROM deleted_objects;
+            DROP TABLE deleted_objects;
+            ALTER TABLE deleted_objects_v5 RENAME TO deleted_objects;
+
+            PRAGMA user_version = 5;",
+        )?;
+        tx.commit()?;
+    }
+    if version < 6 {
+        let tx = conn.transaction()?;
+        // Bucket views and sync-record checks join on `local_path`.
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS documents_local_path ON documents (local_path);
+            CREATE INDEX IF NOT EXISTS sync_state_bucket_local_path
+                ON sync_state (bucket, local_path);
+            PRAGMA user_version = 6;",
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}

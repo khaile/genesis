@@ -1,18 +1,39 @@
 [package]
 name = "genesis-core"
-version.workspace = true
+version = "0.1.12"
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Documents, library state, and preferences for Genesis"
 
 [dependencies]
 anyhow.workspace = true
 dirs.workspace = true
+genesis-types = { path = "../genesis-types" }
 hayro.workspace = true
+memmap2.workspace = true
 rusqlite.workspace = true
 rust-s3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
-tokio.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+ureq.workspace = true
 
 [dev-dependencies]
+async-trait = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = [
+    "http1",
+    "server",
+    "server-auto",
+    "tokio",
+] }
+s3s = "0.17"
+s3s-fs = "0.17"
 tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -13,28 +13,7 @@ use hayro::hayro_interpret::{
     util::TransformExt,
 };
 
-/// One glyph placed on a page, in normalized page coordinates.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TextGlyph {
-    /// Unicode text for the glyph (may be empty or multiple characters).
-    pub text: String,
-    /// `[x0, y0, x1, y1]`, with `(0, 0)` at the top-left of the page and
-    /// `(1, 1)` at the bottom-right.
-    pub rect: [f32; 4],
-}
-
-impl TextGlyph {
-    pub fn contains(&self, x: f32, y: f32) -> bool {
-        x >= self.rect[0] && x <= self.rect[2] && y >= self.rect[1] && y <= self.rect[3]
-    }
-
-    pub fn center(&self) -> (f32, f32) {
-        (
-            (self.rect[0] + self.rect[2]) / 2.0,
-            (self.rect[1] + self.rect[3]) / 2.0,
-        )
-    }
-}
+pub use genesis_types::{PageRect, TextGlyph};
 
 /// Collect every glyph of a page with its position.
 pub fn extract_text(page: &Page<'_>) -> Vec<TextGlyph> {
@@ -128,24 +107,20 @@ impl<'a> Device<'a> for TextCollector {
             if width <= 0.0 || height <= 0.0 {
                 continue;
             }
-            let rect = [
+            let rect = PageRect::new(
                 (min_x / width).clamp(0.0, 1.0) as f32,
                 (min_y / height).clamp(0.0, 1.0) as f32,
                 (max_x / width).clamp(0.0, 1.0) as f32,
                 (max_y / height).clamp(0.0, 1.0) as f32,
-            ];
-            if rect[2] <= rect[0] && rect[3] <= rect[1] {
+            );
+            if rect.bottom_right_x <= rect.top_left_x && rect.bottom_right_y <= rect.top_left_y {
                 continue;
             }
             // Some PDFs paint the same text twice (shadow + fill). Drop exact
             // duplicates so copying does not repeat words.
             if let Some(previous) = self.glyphs.last()
                 && previous.text == text
-                && previous
-                    .rect
-                    .iter()
-                    .zip(rect.iter())
-                    .all(|(a, b)| (a - b).abs() < 0.0005)
+                && previous.rect.approx_eq(rect, 0.0005)
             {
                 continue;
             }
@@ -211,10 +186,10 @@ mod tests {
         let text: String = glyphs.iter().map(|glyph| glyph.text.as_str()).collect();
         assert!(text.contains("Hello world"), "got {text:?}");
         for glyph in &glyphs {
-            assert!(glyph.rect[0] >= 0.0 && glyph.rect[2] <= 1.0);
-            assert!(glyph.rect[1] >= 0.0 && glyph.rect[3] <= 1.0);
-            assert!(glyph.rect[2] >= glyph.rect[0]);
-            assert!(glyph.rect[3] >= glyph.rect[1]);
+            assert!(glyph.rect.top_left_x >= 0.0 && glyph.rect.bottom_right_x <= 1.0);
+            assert!(glyph.rect.top_left_y >= 0.0 && glyph.rect.bottom_right_y <= 1.0);
+            assert!(glyph.rect.bottom_right_x >= glyph.rect.top_left_x);
+            assert!(glyph.rect.bottom_right_y >= glyph.rect.top_left_y);
         }
     }
 

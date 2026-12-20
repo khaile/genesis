@@ -121,8 +121,13 @@ ARCH=$(uname -m)
 TARGET=""
 case "$OS" in
     Darwin)
-        # Universal binary: covers both arm64 and x86_64.
-        ASSET="genesis-${TAG}-macos-universal.zip"
+        # Universal binary: covers both arm64 and x86_64. Current releases
+        # name the asset with the bare version; older ones used the tag
+        # (with its leading v), so fall back to that.
+        ASSET="genesis-${VERSION}-macos-universal.zip"
+        if ! curl -fsIL -o /dev/null "$BASE_URL/$ASSET" 2>/dev/null; then
+            ASSET="genesis-${TAG}-macos-universal.zip"
+        fi
         ;;
     Linux)
         case "$ARCH" in
@@ -235,13 +240,16 @@ else
     else
         mkdir -p "$LINUX_PREFIX/bin" \
             "$LINUX_PREFIX/share/applications" \
+            "$LINUX_PREFIX/share/metainfo" \
             "$LINUX_PREFIX/share/icons/hicolor/256x256/apps" ||
             die "cannot create directories under $LINUX_PREFIX"
         cp "$INNER_DIR/genesis" "$LINUX_PREFIX/bin/genesis" ||
             die "failed to install the genesis binary"
         chmod 755 "$LINUX_PREFIX/bin/genesis"
-        cp "$INNER_DIR/share/applications/genesis.desktop" \
-            "$LINUX_PREFIX/share/applications/genesis.desktop" 2>/dev/null || true
+        cp "$INNER_DIR/share/applications/io.github.khaile.genesis.desktop" \
+            "$LINUX_PREFIX/share/applications/io.github.khaile.genesis.desktop" 2>/dev/null || true
+        cp "$INNER_DIR/share/metainfo/io.github.khaile.genesis.appdata.xml" \
+            "$LINUX_PREFIX/share/metainfo/io.github.khaile.genesis.appdata.xml" 2>/dev/null || true
         cp "$INNER_DIR/share/icons/hicolor/256x256/apps/genesis.png" \
             "$LINUX_PREFIX/share/icons/hicolor/256x256/apps/genesis.png" 2>/dev/null || true
     fi

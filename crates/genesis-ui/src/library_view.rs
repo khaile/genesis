@@ -249,6 +249,7 @@ mod tests {
                 size_bytes: 1,
                 page_count: None,
                 remote_key: None,
+                bucket: None,
                 created_at: 0,
                 updated_at: 0,
                 last_opened_at: None,

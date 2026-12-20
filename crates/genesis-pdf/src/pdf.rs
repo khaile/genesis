@@ -1,3 +1,5 @@
+//! The PDF rendering worker: page rasterization, search, and document loading.
+
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -15,6 +17,7 @@ use hayro::{
 // importing the types here keeps the dependency honest.
 use vello_cpu::{
     Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit, color::palette::css::WHITE,
+    peniko::ImageAlphaType,
 };
 
 use crate::{
@@ -25,6 +28,9 @@ use crate::{
     toc::{TocEntry, extract_toc},
 };
 
+pub use genesis_types::SearchMatch;
+
+/// Widest page rasterization the worker will produce, in pixels.
 pub const MAX_RENDER_WIDTH: u32 = 3200;
 /// Pages searched per worker command. Small enough that a page render can
 /// interleave between chunks.
@@ -35,60 +41,83 @@ const MAX_SEARCH_MATCHES: usize = 2000;
 /// megabytes, so the cache is budgeted by bytes rather than entries. It holds
 /// a few tiles, so scrolling back through the visible region stays instant.
 const BITMAP_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Page text layers kept cached. Extracting text is slow, but each dense page
+/// can hold many glyphs, so the cache is bounded to a few recent pages.
+const TEXT_CACHE_PAGES: usize = 4;
 
 /// One vertical slice of a rendered page, at full display width.
 #[derive(Clone)]
 pub struct PageTile {
+    /// Zero-based index of this slice within the page.
     pub index: u32,
+    /// Total slices the page is split into.
     pub count: u32,
+    /// The rasterized slice.
     pub image: Arc<RgbaImage>,
     /// Vertical span of this tile within the page, as fractions of its height.
+    /// Top edge as a fraction of the page height.
     pub top: f32,
+    /// Bottom edge as a fraction of the page height.
     pub bottom: f32,
-}
-
-/// One occurrence of a search query in a document.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SearchMatch {
-    pub page: u32,
-    /// Inclusive glyph range inside the page's text layer.
-    pub start: usize,
-    pub end: usize,
 }
 
 /// A finished (or failed) piece of PDF work.
 #[derive(Clone)]
 pub enum RenderOutcome {
+    /// A document finished loading.
     Loaded {
+        /// Document this outcome belongs to.
         doc_id: String,
+        /// Request generation the outcome answers.
         generation: u64,
+        /// Total pages in the document.
         page_count: u32,
+        /// The document outline, when it has one.
         toc: Vec<TocEntry>,
         /// Height / width of every page, in page order.
         aspects: Vec<f32>,
     },
+    /// One tile finished rasterizing.
     Rendered {
+        /// Document this outcome belongs to.
         doc_id: String,
+        /// Request generation the outcome answers.
         generation: u64,
+        /// Zero-based page that was rendered.
         page: u32,
+        /// Render width the tile was produced at.
         width: u32,
+        /// The rasterized slice.
         tile: PageTile,
+        /// Selectable text layer for the page.
         text: Arc<Vec<TextGlyph>>,
+        /// Worker time spent on this tile, in milliseconds.
         elapsed_ms: u64,
     },
+    /// One chunk of a document search finished.
     Searched {
+        /// Document this outcome belongs to.
         doc_id: String,
+        /// Request generation the outcome answers.
         generation: u64,
+        /// Id of the search session this chunk belongs to.
         search_id: u64,
+        /// Query the chunk searched for.
         query: String,
+        /// Matches found in this chunk.
         matches: Vec<SearchMatch>,
         /// Page to continue from, or `None` when the document is covered.
         next_page: Option<u32>,
     },
+    /// Loading or rendering failed.
     Failed {
+        /// Document this outcome belongs to.
         doc_id: String,
+        /// Request generation the outcome answers.
         generation: u64,
+        /// Page that failed, when the failure is page-scoped.
         page: Option<u32>,
+        /// Human-readable failure detail.
         message: String,
     },
 }
@@ -140,6 +169,7 @@ impl PdfRenderer {
     /// Start the rendering thread and return the command handle plus the event
     /// stream. Rendering happens on a dedicated thread because [`Pdf`] is not
     /// `Send` and because rasterization is CPU-heavy.
+    #[must_use]
     pub fn start() -> (Self, PdfEvents) {
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
@@ -150,6 +180,7 @@ impl PdfRenderer {
         (Self { tx: command_tx }, PdfEvents { rx: event_rx })
     }
 
+    /// Load a document and report its shape via `Loaded`.
     pub fn open(&self, doc_id: &str, path: PathBuf, generation: u64) {
         let _ = self.tx.send(Command::Open {
             doc_id: doc_id.to_string(),
@@ -158,6 +189,7 @@ impl PdfRenderer {
         });
     }
 
+    /// Rasterize one tile of one page at `width` pixels.
     pub fn render(&self, doc_id: &str, generation: u64, page: u32, width: u32, tile: u32) {
         let _ = self.tx.send(Command::Render {
             doc_id: doc_id.to_string(),
@@ -220,8 +252,7 @@ fn worker_loop(commands: mpsc::Receiver<Command>, events: mpsc::Sender<RenderOut
                 generation,
             } => {
                 wanted = None;
-                if current.as_ref().is_some_and(|doc| doc.doc_id == doc_id) {
-                    let doc = current.as_ref().unwrap();
+                if let Some(doc) = current.as_ref().filter(|doc| doc.doc_id == doc_id) {
                     let _ = events.send(RenderOutcome::Loaded {
                         doc_id,
                         generation,
@@ -385,6 +416,14 @@ pub(crate) fn rgba_image(width: u32, height: u32, rgba: &[u8]) -> Option<Arc<Rgb
     RgbaImage::new(width, height, rgba.to_vec()).map(Arc::new)
 }
 
+/// Consume a vello pixmap, reusing its pixel buffer instead of copying it.
+pub(crate) fn rgba_image_from_pixmap(pixmap: Pixmap) -> Option<Arc<RgbaImage>> {
+    let width = u32::from(pixmap.width());
+    let height = u32::from(pixmap.height());
+    let rgba = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
+    RgbaImage::new(width, height, rgba).map(Arc::new)
+}
+
 /// Memory-map a PDF file.
 ///
 /// Library files are immutable, content-addressed blobs, so the mapping stays
@@ -407,9 +446,11 @@ struct LoadedDoc {
     bitmaps: HashMap<(u32, u32, u32), CachedTile>,
     bitmap_bytes: usize,
     bitmap_budget: usize,
-    /// Text layers by page. Extracting text is far slower than a tile render,
-    /// so it is done once per page and shared by every width.
+    /// Text layers by page, in least-recently-used order. Extracting text is
+    /// far slower than a tile render, so recent pages stay cached across
+    /// widths, but old pages are evicted to bound memory.
     texts: HashMap<u32, Arc<Vec<TextGlyph>>>,
+    text_order: VecDeque<u32>,
 }
 
 struct CachedTile {
@@ -434,6 +475,7 @@ impl LoadedDoc {
             bitmap_bytes: 0,
             bitmap_budget: BITMAP_CACHE_BYTES,
             texts: HashMap::new(),
+            text_order: VecDeque::new(),
         })
     }
 
@@ -479,8 +521,8 @@ impl LoadedDoc {
         let key = (page_index, width, tile_index);
         if let Some(cached) = self.bitmaps.get(&key) {
             let image = cached.image.clone();
-            let text = self.texts.get(&page_index).cloned().unwrap_or_default();
             self.touch_bitmap(key);
+            let text = self.text_for(page_index);
             return Ok((
                 PageTile {
                     index: tile_index,
@@ -524,7 +566,7 @@ impl LoadedDoc {
 
         let pixmap_width = u32::from(pixmap.width());
         let pixmap_height = u32::from(pixmap.height());
-        let image = rgba_image(pixmap_width, pixmap_height, pixmap.data_as_u8_slice())
+        let image = rgba_image_from_pixmap(pixmap)
             .ok_or_else(|| "renderer produced an invalid pixel buffer".to_string())?;
         let bytes = pixmap_width as usize * pixmap_height as usize * 4;
         self.remember_bitmap(
@@ -568,23 +610,34 @@ impl LoadedDoc {
         (matches, (end < count).then_some(end))
     }
 
-    /// The page's text layer, extracted on first use.
+    /// The page's text layer, extracted on first use and kept among the most
+    /// recently used pages.
     fn text_for(&mut self, page_index: u32) -> Arc<Vec<TextGlyph>> {
-        if let Some(text) = self.texts.get(&page_index) {
-            return text.clone();
+        if let Some(text) = self.texts.get(&page_index).cloned() {
+            self.touch_text(page_index);
+            return text;
         }
-        let pages = self.pdf.pages();
-        let text = pages
-            .get(page_index as usize)
-            .map(|page| {
-                Arc::new(
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract_text(page)))
-                        .unwrap_or_default(),
-                )
-            })
-            .unwrap_or_default();
+        let text = page_text(&self.pdf, page_index);
         self.texts.insert(page_index, text.clone());
+        self.touch_text(page_index);
+        while self.texts.len() > TEXT_CACHE_PAGES {
+            let Some(oldest) = self.text_order.pop_front() else {
+                break;
+            };
+            self.texts.remove(&oldest);
+        }
         text
+    }
+
+    fn touch_text(&mut self, page_index: u32) {
+        if let Some(index) = self
+            .text_order
+            .iter()
+            .position(|cached| *cached == page_index)
+        {
+            self.text_order.remove(index);
+        }
+        self.text_order.push_back(page_index);
     }
 
     /// Insert a rendered tile, evicting least recently used tiles while the
@@ -650,11 +703,31 @@ mod tests {
     }
 
     fn pdf_with_size(width: f32, height: f32) -> Vec<u8> {
-        let objects = [
+        build_pdf(&[
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
             format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] >>"),
+        ])
+    }
+
+    fn pdf_with_pages(page_count: usize) -> Vec<u8> {
+        let kids: Vec<String> = (0..page_count)
+            .map(|index| format!("{} 0 R", index + 3))
+            .collect();
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            format!(
+                "<< /Type /Pages /Kids [{}] /Count {page_count} >>",
+                kids.join(" ")
+            ),
         ];
+        for _ in 0..page_count {
+            objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_string());
+        }
+        build_pdf(&objects)
+    }
+
+    fn build_pdf(objects: &[String]) -> Vec<u8> {
         let mut out = b"%PDF-1.4\n".to_vec();
         let mut offsets = Vec::new();
         for (index, object) in objects.iter().enumerate() {
@@ -715,6 +788,36 @@ mod tests {
     fn reports_out_of_range_pages() {
         let (mut doc, _dir) = loaded_doc();
         assert!(doc.render_tile(5, 100, 0).is_err());
+    }
+
+    #[test]
+    fn bounds_the_page_text_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.pdf");
+        let page_count = TEXT_CACHE_PAGES + 4;
+        std::fs::write(&path, pdf_with_pages(page_count)).unwrap();
+        let mut doc = LoadedDoc::load("many", &path).unwrap();
+
+        // Visit pages 0 through 6, leaving pages 3..=6 cached.
+        let newest = (TEXT_CACHE_PAGES + 3) as u32;
+        for page in 0..newest {
+            doc.text_for(page);
+        }
+        assert_eq!(doc.texts.len(), TEXT_CACHE_PAGES);
+        assert!(!doc.texts.contains_key(&0));
+        assert!(!doc.texts.contains_key(&1));
+        assert!(!doc.texts.contains_key(&2));
+        assert!(doc.texts.contains_key(&(TEXT_CACHE_PAGES as u32 - 1)));
+
+        // Reusing the oldest cached page keeps it in cache, so the next insert
+        // evicts the page that became least recent instead.
+        let touched = TEXT_CACHE_PAGES as u32 - 1;
+        doc.text_for(touched);
+        let next = newest;
+        doc.text_for(next);
+        assert!(doc.texts.contains_key(&touched));
+        assert!(!doc.texts.contains_key(&(touched + 1)));
+        assert!(doc.texts.contains_key(&next));
     }
 
     #[test]

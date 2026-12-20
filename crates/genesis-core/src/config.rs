@@ -1,30 +1,44 @@
+//! Hugging Face bucket connection settings.
+
 use anyhow::Result;
 
-use crate::preferences::Preferences;
+use crate::{message::Message, preferences::Preferences};
 
 const KEY_NAMESPACE: &str = "bucket.namespace";
 const KEY_BUCKET: &str = "bucket.name";
 const KEY_PREFIX: &str = "bucket.prefix";
+const KEY_MOUNT_PATH: &str = "bucket.mount_path";
+const KEY_MOUNT: &str = "bucket.mount";
 const KEY_ACCESS_KEY: &str = "bucket.access_key";
 const KEY_SECRET_KEY: &str = "bucket.secret_key";
 const KEY_AUTO_SYNC: &str = "bucket.auto_sync";
 
+/// Folder prefix used for PDFs when none is configured.
 pub const DEFAULT_PREFIX: &str = "pdfs";
 
 /// Connection settings for a Hugging Face Storage Bucket.
 ///
-/// Buckets speak the S3 protocol through `https://<namespace>.s3.hf.co`. The
-/// access key/secret pair is generated from a Hugging Face token ("Generate S3
-/// credentials" in the token settings menu).
+/// By default buckets speak the S3 protocol through
+/// `https://<namespace>.s3.hf.co`, with an access key/secret pair generated
+/// from a Hugging Face token ("Generate S3 credentials" in the token settings
+/// menu). With `mount` on, the bucket is reached through `mount_path`, a
+/// folder where it is already mounted (for example by `hf-mount`), and the
+/// library reads and writes that folder directly instead of going through S3.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BucketConfig {
     /// Hugging Face user or organization that owns the bucket.
     pub namespace: String,
     /// Bucket name, without the namespace.
     pub bucket: String,
-    /// Folder prefix inside the bucket used for PDFs.
+    /// Folder prefix inside the bucket used for PDFs (bucket sync only).
     pub prefix: String,
+    /// Sync through a local mount instead of the S3 API.
+    pub mount: bool,
+    /// Local folder where the bucket is mounted.
+    pub mount_path: String,
+    /// Hugging Face S3 access key for the bucket.
     pub access_key: String,
+    /// Hugging Face S3 secret key.
     pub secret_key: String,
     /// Sync at launch and periodically while Genesis is running.
     pub auto_sync: bool,
@@ -35,60 +49,97 @@ impl BucketConfig {
     ///
     /// - `HF_BUCKET` (`namespace/bucket`) or `GENESIS_BUCKET`
     /// - `HF_S3_ACCESS_KEY`, `HF_S3_SECRET_KEY`
+    /// - `HF_MOUNT` or `GENESIS_MOUNT` (a local mount of the bucket)
     pub fn load(prefs: &Preferences) -> Result<Self> {
-        let mut config = Self::from_preferences(prefs)?;
-
-        if let Ok(value) = std::env::var("HF_BUCKET").or_else(|_| std::env::var("GENESIS_BUCKET"))
-            && let Some((namespace, bucket)) = value.split_once('/')
-        {
-            config.namespace = namespace.trim().to_string();
-            config.bucket = bucket.trim().to_string();
-        }
-        if let Ok(value) = std::env::var("HF_S3_ACCESS_KEY") {
-            config.access_key = value;
-        }
-        if let Ok(value) = std::env::var("HF_S3_SECRET_KEY") {
-            config.secret_key = value;
-        }
-        Ok(config)
+        Ok(Self::from_preferences(prefs)?.apply_env(|name| std::env::var(name).ok()))
     }
 
+    /// Lay the process environment over the stored settings. Environment values
+    /// win, so a token exported by the shell never has to be pasted into the app.
+    fn apply_env(mut self, env: impl Fn(&str) -> Option<String>) -> Self {
+        if let Some(value) = env("HF_BUCKET").or_else(|| env("GENESIS_BUCKET"))
+            && let Some((namespace, bucket)) = value.split_once('/')
+        {
+            self.namespace = namespace.trim().to_string();
+            self.bucket = bucket.trim().to_string();
+        }
+        if let Some(value) = env("HF_S3_ACCESS_KEY") {
+            self.access_key = value;
+        }
+        if let Some(value) = env("HF_S3_SECRET_KEY") {
+            self.secret_key = value;
+        }
+        if let Some(value) = env("HF_MOUNT").or_else(|| env("GENESIS_MOUNT")) {
+            self.mount_path = value;
+            self.mount = true;
+        }
+        self
+    }
+
+    /// Read the stored configuration, without environment overrides.
     pub fn from_preferences(prefs: &Preferences) -> Result<Self> {
+        let mount_path: String = prefs.get(KEY_MOUNT_PATH)?.unwrap_or_default();
+        let mount = match prefs.get(KEY_MOUNT)? {
+            Some(value) => pref_bool(&value),
+            // Before the toggle existed, a folder meant mount mode.
+            None => !mount_path.is_empty(),
+        };
         Ok(Self {
             namespace: prefs.get(KEY_NAMESPACE)?.unwrap_or_default(),
             bucket: prefs.get(KEY_BUCKET)?.unwrap_or_default(),
             prefix: prefs
                 .get(KEY_PREFIX)?
                 .unwrap_or_else(|| DEFAULT_PREFIX.to_string()),
+            mount,
+            mount_path,
             access_key: prefs.get(KEY_ACCESS_KEY)?.unwrap_or_default(),
             secret_key: prefs.get(KEY_SECRET_KEY)?.unwrap_or_default(),
-            auto_sync: prefs.get(KEY_AUTO_SYNC)?.is_some_and(|value| value == "1"),
+            auto_sync: prefs
+                .get(KEY_AUTO_SYNC)?
+                .is_some_and(|value| pref_bool(&value)),
         })
     }
 
+    /// Persist this configuration, normalizing the prefix.
     pub fn save(&self, prefs: &Preferences) -> Result<()> {
         prefs.set(KEY_NAMESPACE, self.namespace.trim())?;
         prefs.set(KEY_BUCKET, self.bucket.trim())?;
         prefs.set(KEY_PREFIX, &normalize_prefix(&self.prefix))?;
+        prefs.set(KEY_MOUNT_PATH, self.mount_path.trim())?;
+        prefs.set(KEY_MOUNT, bool_pref(self.mount))?;
         prefs.set(KEY_ACCESS_KEY, self.access_key.trim())?;
         prefs.set(KEY_SECRET_KEY, self.secret_key.trim())?;
-        prefs.set(KEY_AUTO_SYNC, if self.auto_sync { "1" } else { "0" })?;
+        prefs.set(KEY_AUTO_SYNC, bool_pref(self.auto_sync))?;
         Ok(())
     }
 
     /// The namespace-scoped S3 endpoint used by every request.
+    #[must_use]
     pub fn endpoint(&self) -> String {
         format!("https://{}.s3.hf.co", self.namespace.trim())
     }
 
     /// Normalized object prefix (no leading or trailing slash; empty means root).
+    #[must_use]
     pub fn normalized_prefix(&self) -> String {
         normalize_prefix(&self.prefix)
     }
 
+    /// Prefix actually used for object keys. A mount is already the folder the
+    /// user chose, so the bucket-sync prefix does not apply to it.
+    #[must_use]
+    pub fn effective_prefix(&self) -> String {
+        if self.is_mounted() {
+            String::new()
+        } else {
+            self.normalized_prefix()
+        }
+    }
+
     /// Full object key for a file name.
+    #[must_use]
     pub fn object_key(&self, file_name: &str) -> String {
-        let prefix = self.normalized_prefix();
+        let prefix = self.effective_prefix();
         let file_name = file_name.trim_start_matches('/');
         if prefix.is_empty() {
             file_name.to_string()
@@ -98,29 +149,100 @@ impl BucketConfig {
     }
 
     /// Human-readable `namespace/bucket` identifier.
+    #[must_use]
     pub fn bucket_id(&self) -> String {
         format!("{}/{}", self.namespace.trim(), self.bucket.trim())
     }
 
-    /// Check that every field required to talk to the bucket is present.
-    pub fn validate(&self) -> std::result::Result<(), String> {
+    /// Whether the bucket is reached through a local mount instead of S3.
+    #[must_use]
+    pub fn is_mounted(&self) -> bool {
+        self.mount && !self.mount_path.trim().is_empty()
+    }
+
+    /// Human-readable location for status messages.
+    #[must_use]
+    pub fn location_label(&self) -> String {
+        if self.is_mounted() {
+            self.mount_path.trim().to_string()
+        } else {
+            self.bucket_id()
+        }
+    }
+
+    /// Whether a bucket or a mounted folder is configured at all.
+    #[must_use]
+    pub fn has_target(&self) -> bool {
+        self.is_mounted() || (!self.namespace.trim().is_empty() && !self.bucket.trim().is_empty())
+    }
+
+    /// Identity of the S3 bucket, stored on documents and journal entries.
+    #[must_use]
+    pub fn s3_scope_id(&self) -> String {
+        format!("s3:{}", self.bucket_id())
+    }
+
+    /// Identity of the mounted folder, stored on documents and journal entries.
+    #[must_use]
+    pub fn mount_scope_id(&self) -> String {
+        format!("mount:{}", self.mount_path.trim().trim_end_matches('/'))
+    }
+
+    /// Identity of the store this configuration talks to.
+    #[must_use]
+    pub fn scope_id(&self) -> String {
+        if self.is_mounted() {
+            self.mount_scope_id()
+        } else {
+            self.s3_scope_id()
+        }
+    }
+
+    /// Check that every field required to reach the bucket is present.
+    ///
+    /// A mounted folder replaces the S3 endpoint and credentials entirely.
+    /// Failures are locale-keyed [`Message`]s for the UI to render.
+    pub fn validate(&self) -> std::result::Result<(), Message> {
+        if self.mount {
+            if self.mount_path.trim().is_empty() {
+                return Err(Message::local("settings.validation.mount_missing", []));
+            }
+            let path = std::path::Path::new(self.mount_path.trim());
+            if !path.is_dir() {
+                return Err(Message::local(
+                    "settings.validation.mount_invalid",
+                    [("path", path.display().to_string())],
+                ));
+            }
+            return Ok(());
+        }
         if self.namespace.trim().is_empty() {
-            return Err("Bucket namespace is missing (your Hugging Face user or org).".into());
+            return Err(Message::local("settings.validation.namespace_missing", []));
         }
         if self.bucket.trim().is_empty() {
-            return Err("Bucket name is missing.".into());
+            return Err(Message::local("settings.validation.bucket_missing", []));
         }
         if self.access_key.trim().is_empty() || self.secret_key.trim().is_empty() {
-            return Err(
-                "S3 credentials are missing. Generate them from a Hugging Face token and paste \
-                 the access key and secret."
-                    .into(),
-            );
+            return Err(Message::local(
+                "settings.validation.credentials_missing",
+                [],
+            ));
         }
         Ok(())
     }
 }
 
+/// Preferences store flags as `"1"` / `"0"`.
+fn pref_bool(value: &str) -> bool {
+    value == "1"
+}
+
+fn bool_pref(value: bool) -> &'static str {
+    if value { "1" } else { "0" }
+}
+
+/// Trim a folder prefix to its bare form: no surrounding space or slashes.
+#[must_use]
 pub fn normalize_prefix(prefix: &str) -> String {
     prefix.trim().trim_matches('/').to_string()
 }
@@ -158,6 +280,52 @@ mod tests {
     }
 
     #[test]
+    fn a_mounted_folder_replaces_the_s3_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mounted = BucketConfig {
+            mount: true,
+            mount_path: dir.path().display().to_string(),
+            ..Default::default()
+        };
+        assert!(mounted.is_mounted());
+        assert_eq!(mounted.location_label(), dir.path().display().to_string());
+        assert!(mounted.validate().is_ok());
+
+        let missing = BucketConfig {
+            mount: true,
+            mount_path: dir.path().join("missing").display().to_string(),
+            ..Default::default()
+        };
+        assert!(missing.validate().is_err());
+    }
+
+    #[test]
+    fn environment_overrides_stored_settings() {
+        let prefs = Preferences::open_in_memory().unwrap();
+        BucketConfig {
+            namespace: "stored".into(),
+            bucket: "books".into(),
+            prefix: "pdfs".into(),
+            ..Default::default()
+        }
+        .save(&prefs)
+        .unwrap();
+
+        let loaded = BucketConfig::from_preferences(&prefs)
+            .unwrap()
+            .apply_env(|name| match name {
+                "HF_MOUNT" => Some("/tmp/mounted".into()),
+                _ => None,
+            });
+
+        assert_eq!(loaded.mount_path, "/tmp/mounted");
+        assert!(loaded.mount, "HF_MOUNT selects the mount");
+        // Stored values without an environment override are kept.
+        assert_eq!(loaded.namespace, "stored");
+        assert_eq!(loaded.prefix, "pdfs");
+    }
+
+    #[test]
     fn validation_reports_missing_fields() {
         assert!(BucketConfig::default().validate().is_err());
         let config = BucketConfig {
@@ -177,6 +345,8 @@ mod tests {
             namespace: "khai".into(),
             bucket: "books".into(),
             prefix: "library".into(),
+            mount: true,
+            mount_path: String::new(),
             access_key: "HFAK".into(),
             secret_key: "secret".into(),
             auto_sync: true,

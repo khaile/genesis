@@ -1,0 +1,408 @@
+use super::*;
+
+#[test]
+fn config_round_trips_through_preferences() {
+    let prefs = Preferences::open_in_memory().unwrap();
+    let config = LlmConfig {
+        endpoint: "http://localhost:1234/v1".into(),
+        model: "qwen2.5-7b".into(),
+        api_key: "local".into(),
+        reasoning_settings: ModelReasoningSettings {
+            enabled: true,
+            effort: ReasoningEffort::Low,
+        },
+        advanced_settings: ModelAdvancedSettings {
+            temperature: Some(0.3),
+            top_p: Some(0.9),
+            top_k: Some(40),
+            presence_penalty: Some(0.25),
+            repetition_penalty: Some(1.1),
+        },
+    };
+    config.save(&prefs).unwrap();
+    assert_eq!(LlmConfig::load(&prefs).unwrap(), config);
+}
+
+#[test]
+fn sampling_defaults_apply_until_the_user_clears_them() {
+    let prefs = Preferences::open_in_memory().unwrap();
+    let config = LlmConfig::load(&prefs).unwrap();
+    assert!(!config.reasoning_settings.enabled);
+    assert_eq!(config.advanced_settings.temperature, None);
+    assert_eq!(config.advanced_settings.top_p, Some(DEFAULT_TOP_P));
+    assert_eq!(config.advanced_settings.top_k, Some(DEFAULT_TOP_K));
+    assert_eq!(
+        config.advanced_settings.presence_penalty,
+        Some(DEFAULT_PRESENCE_PENALTY)
+    );
+    assert_eq!(
+        config.advanced_settings.repetition_penalty,
+        Some(DEFAULT_REPETITION_PENALTY)
+    );
+    assert_eq!(config.reasoning_settings.effort, ReasoningEffort::Medium);
+
+    // Clearing a field stores it empty: loading omits it again instead
+    // of resurrecting the default.
+    let cleared = LlmConfig {
+        advanced_settings: ModelAdvancedSettings {
+            top_p: None,
+            top_k: None,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cleared.save(&prefs).unwrap();
+    let loaded = LlmConfig::load(&prefs).unwrap();
+    assert_eq!(loaded.advanced_settings.top_p, None);
+    assert_eq!(loaded.advanced_settings.top_k, None);
+    assert_eq!(
+        loaded.advanced_settings.presence_penalty,
+        Some(DEFAULT_PRESENCE_PENALTY),
+        "untouched fields keep their saved value"
+    );
+}
+
+#[test]
+fn an_unset_endpoint_falls_back_to_llama_cpp() {
+    let prefs = Preferences::open_in_memory().unwrap();
+    let config = LlmConfig::load(&prefs).unwrap();
+    assert_eq!(config.endpoint, DEFAULT_ENDPOINT);
+    assert!(!config.is_configured(), "a model is still required");
+}
+
+#[test]
+fn chat_url_joins_the_endpoint_cleanly() {
+    let config = LlmConfig {
+        endpoint: "  http://localhost:11434/v1/  ".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        config.chat_url(),
+        "http://localhost:11434/v1/chat/completions"
+    );
+    assert_eq!(config.models_url(), "http://localhost:11434/v1/models");
+}
+
+#[test]
+fn long_passages_are_truncated_on_a_char_boundary() {
+    assert_eq!(truncate("short", 10), "short");
+    assert_eq!(truncate("héllo wörld", 5), "héllo…");
+}
+
+#[test]
+fn a_long_page_keeps_the_window_around_the_passage() {
+    let page = format!("{}TARGET{}", "a ".repeat(500), " z".repeat(500));
+    let target = page.find("TARGET").unwrap();
+    let window = page_window(&page, "TARGET", page[..target].chars().count(), 100);
+    assert!(window.contains("TARGET"), "window was: {window}");
+    assert!(window.starts_with('…'));
+    assert!(window.ends_with('…'));
+    // The excerpt plus the two ellipsis markers.
+    assert!(window.chars().count() <= 104);
+
+    // A short page passes through untouched, needle or not.
+    assert_eq!(page_window("short page", "x", 0, 100), "short page");
+}
+
+#[test]
+fn a_long_page_centers_on_the_selected_duplicate() {
+    let page = format!(
+        "TARGET {}TARGET {}",
+        "first ".repeat(30),
+        "second ".repeat(30)
+    );
+    assert!(page.chars().count() > 120);
+    let second = page.rfind("TARGET").unwrap();
+    let second_offset = page[..second].chars().count();
+    let window = page_window(&page, "TARGET", second_offset, 120);
+    assert!(window.contains("TARGET second"), "window was: {window}");
+    assert!(!window.contains("TARGET first"), "window was: {window}");
+}
+
+#[test]
+fn answers_are_normalized() {
+    assert_eq!(
+        normalize_answer("\n\nHello  \n\n\n\nWorld\n"),
+        "Hello\n\nWorld"
+    );
+    assert_eq!(normalize_answer("   "), "");
+    // A reasoning model's inline thinking is dropped, repeatedly…
+    assert_eq!(
+        normalize_answer("<think>ponder</think>\n<think>more</think>\nAnswer."),
+        "Answer."
+    );
+    // …but an unclosed block or a mid-answer mention stays.
+    assert_eq!(normalize_answer("<think>ponder"), "<think>ponder");
+    assert_eq!(
+        normalize_answer("The <think> tag marks reasoning."),
+        "The <think> tag marks reasoning."
+    );
+}
+
+/// Serve one HTTP request with `response_body`, returning the endpoint
+/// and a handle that yields the raw request once it was answered.
+fn mock_server(response_body: &'static str) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    mock_server_sequence(vec![("200 OK", "application/json", response_body)])
+}
+
+/// Serve one HTTP request with `status` and `response_body`.
+fn mock_server_with_status(
+    status: &'static str,
+    response_body: &'static str,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    mock_server_sequence(vec![(status, "application/json", response_body)])
+}
+
+/// Serve a sequence of `(status, content type, body)` responses,
+/// returning the endpoint and a handle that yields each raw request once
+/// it was answered.
+fn mock_server_sequence(
+    responses: Vec<(&'static str, &'static str, &'static str)>,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (status, content_type, response_body) in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let read = stream.read(&mut chunk).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&request);
+                let Some(headers_end) = text.find("\r\n\r\n") else {
+                    continue;
+                };
+                let length = text[..headers_end]
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|value| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if request.len() >= headers_end + 4 + length {
+                    break;
+                }
+            }
+            write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                )
+                .unwrap();
+            requests.push(String::from_utf8_lossy(&request).into_owned());
+        }
+        requests
+    });
+    (format!("http://{address}/v1"), handle)
+}
+
+#[test]
+fn explain_posts_the_passage_and_reads_the_answer() {
+    let (endpoint, server) = mock_server(
+        r#"{"choices":[{"message":{"role":"assistant","content":"  It means hello.  "}}]}"#,
+    );
+    let config = LlmConfig {
+        endpoint,
+        model: "test-model".into(),
+        api_key: String::new(),
+        ..Default::default()
+    };
+    let answer = explain(
+        &config,
+        ExplainRequest {
+            document_title: "A Book",
+            passage: "Hello there",
+            passage_offset: 0,
+            page_text: "Hello there, and welcome aboard.",
+        },
+    )
+    .unwrap();
+    assert_eq!(answer, "It means hello.");
+
+    let requests = server.join().unwrap();
+    let request = &requests[0];
+    assert!(
+        request.starts_with("POST /v1/chat/completions "),
+        "unexpected request line: {request}"
+    );
+    assert!(
+        request.contains("\"model\": \"test-model\""),
+        "request was: {request}"
+    );
+    assert!(
+        request.contains("\"enable_thinking\": false"),
+        "request was: {request}"
+    );
+    assert!(
+        !request.contains("reasoning_effort"),
+        "request was: {request}"
+    );
+    assert!(request.contains("\"top_p\": 0.8"), "request was: {request}");
+    assert!(request.contains("\"top_k\": 20"), "request was: {request}");
+    assert!(
+        request.contains("\"presence_penalty\": 0.5"),
+        "request was: {request}"
+    );
+    assert!(
+        request.contains("\"repetition_penalty\": 1.0"),
+        "request was: {request}"
+    );
+    assert!(!request.contains("temperature"), "request was: {request}");
+    assert!(request.contains("Hello there"));
+    assert!(request.contains("A Book"));
+    assert!(request.contains("Context from the current page"));
+    assert!(request.contains("welcome aboard"));
+}
+
+#[test]
+fn explain_sends_the_configured_sampling_and_thinking() {
+    let (endpoint, server) =
+        mock_server(r#"{"choices":[{"message":{"role":"assistant","content":"Hi."}}]}"#);
+    let config = LlmConfig {
+        endpoint,
+        model: "test-model".into(),
+        reasoning_settings: ModelReasoningSettings {
+            enabled: true,
+            ..Default::default()
+        },
+        advanced_settings: ModelAdvancedSettings {
+            temperature: Some(0.3),
+            top_p: Some(0.9),
+            top_k: Some(40),
+            presence_penalty: None,
+            repetition_penalty: Some(1.1),
+        },
+        ..Default::default()
+    };
+    explain(
+        &config,
+        ExplainRequest {
+            document_title: "",
+            passage: "Hello there",
+            passage_offset: 0,
+            page_text: "",
+        },
+    )
+    .unwrap();
+
+    let requests = server.join().unwrap();
+    let request = &requests[0];
+    assert!(
+        request.contains("\"enable_thinking\": true"),
+        "request was: {request}"
+    );
+    assert!(
+        request.contains("\"temperature\": 0.3"),
+        "request was: {request}"
+    );
+    assert!(request.contains("\"top_p\": 0.9"), "request was: {request}");
+    assert!(request.contains("\"top_k\": 40"), "request was: {request}");
+    assert!(
+        !request.contains("presence_penalty"),
+        "cleared penalties are omitted; request was: {request}"
+    );
+    assert!(
+        request.contains("\"repetition_penalty\": 1.1"),
+        "request was: {request}"
+    );
+    // Thinking is on, so the (default medium) effort goes out too.
+    assert!(
+        request.contains("\"reasoning_effort\": \"medium\""),
+        "request was: {request}"
+    );
+}
+
+#[test]
+fn explain_reads_a_streamed_reply() {
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"It means \"}}]}\n\n",
+        ": keep-alive\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello.\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (endpoint, server) = mock_server_sequence(vec![("200 OK", "text/event-stream", body)]);
+    let config = LlmConfig {
+        endpoint,
+        model: "test-model".into(),
+        api_key: String::new(),
+        ..Default::default()
+    };
+    let mut streamed = String::new();
+    let answer = explain_streaming(
+        &config,
+        ExplainRequest {
+            document_title: "",
+            passage: "Hello there",
+            passage_offset: 0,
+            page_text: "",
+        },
+        &mut |delta| streamed.push_str(delta),
+    )
+    .unwrap();
+    assert_eq!(answer, "It means hello.");
+    assert_eq!(streamed, "It means hello.");
+
+    let requests = server.join().unwrap();
+    assert!(
+        requests[0].contains("\"stream\": true"),
+        "request was: {}",
+        requests[0]
+    );
+}
+
+#[test]
+fn a_rejected_request_reports_the_server_message() {
+    let (endpoint, server) = mock_server_with_status(
+        "400 Bad Request",
+        r#"{"error":{"type":"invalid_request_error","code":"unsupported_value","param":"temperature"}}"#,
+    );
+    let config = LlmConfig {
+        endpoint,
+        model: "subq-savant-1.4".into(),
+        ..Default::default()
+    };
+    let error = explain(
+        &config,
+        ExplainRequest {
+            document_title: "A Book",
+            passage: "Hello there",
+            passage_offset: 0,
+            page_text: "Hello there",
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("400"), "error was: {error}");
+    assert!(error.contains("unsupported_value"), "error was: {error}");
+    server.join().unwrap();
+}
+
+#[test]
+fn list_models_reads_the_server_catalog() {
+    let (endpoint, server) = mock_server(r#"{"data":[{"id":"llama3.2"},{"id":"qwen2.5-7b"}]}"#);
+    let config = LlmConfig {
+        endpoint,
+        ..Default::default()
+    };
+    assert_eq!(
+        list_models(&config).unwrap(),
+        vec!["llama3.2", "qwen2.5-7b"]
+    );
+
+    let requests = server.join().unwrap();
+    let request = &requests[0];
+    assert!(
+        request.starts_with("GET /v1/models "),
+        "unexpected request line: {request}"
+    );
+}

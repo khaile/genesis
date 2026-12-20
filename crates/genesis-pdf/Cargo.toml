@@ -1,12 +1,14 @@
 [package]
 name = "genesis-pdf"
-version.workspace = true
+version = "0.1.10"
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "PDF rendering, text layers, and covers for Genesis"
 
 [dependencies]
 anyhow.workspace = true
+genesis-types = { path = "../genesis-types" }
 hayro.workspace = true
 image.workspace = true
 memmap2.workspace = true
@@ -15,3 +17,6 @@ vello_cpu.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[lints]
+workspace = true

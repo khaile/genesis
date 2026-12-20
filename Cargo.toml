@@ -3,7 +3,6 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.6"
 edition = "2024"
 license = "MIT"
 
@@ -26,9 +25,10 @@ serde = { version = "1.0.230", default-features = false, features = [
     "derive",
     "std",
 ] }
+serde_json = "1.0.157"
 sha2 = { version = "0.11.3", default-features = false }
 tempfile = "3.27.0"
-tokio = { version = "1.54.2", features = ["rt", "sync"] }
+tokio = { version = "1.54.2", features = ["fs", "rt", "sync"] }
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.24", default-features = false, features = [
     "env-filter",
@@ -44,9 +44,21 @@ vello_cpu = { version = "0.4.0", default-features = false, features = [
     "multithreading",
 ] }
 
+# Lints mapped from the Google Rust style guide (unwrap/expect are allowed in
+# tests via clippy.toml).
+[workspace.lints.clippy]
+ptr_arg = "warn"
+borrowed_box = "warn"
+wrong_self_convention = "warn"
+len_without_is_empty = "warn"
+new_without_default = "warn"
+should_implement_trait = "warn"
+must_use_candidate = "warn"
+unwrap_used = "warn"
+
 [package]
 name = "genesis"
-version.workspace = true
+version = "0.1.13"
 edition.workspace = true
 license.workspace = true
 

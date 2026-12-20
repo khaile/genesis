@@ -1,3 +1,5 @@
+#![warn(missing_docs)]
+
 //! The Genesis application layer: views, theme, and shared UI state.
 //!
 //! This crate composes `genesis-core` (documents and library state) and
@@ -8,6 +10,7 @@ pub mod app;
 pub mod assets;
 pub mod components;
 pub mod fonts;
+pub mod i18n;
 mod library_view;
 pub mod theme;
 mod update;

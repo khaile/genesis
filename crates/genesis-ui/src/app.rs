@@ -128,7 +128,12 @@ impl PageTextLayer {
             glyph_bytes.push(content.len() as u32);
             for ch in glyph.text.chars() {
                 content.push(ch);
-                rects.push(glyph.rect);
+                rects.push([
+                    glyph.rect.top_left_x,
+                    glyph.rect.top_left_y,
+                    glyph.rect.width(),
+                    glyph.rect.height(),
+                ]);
             }
             glyph_ends.push(content.len() as u32);
             previous = Some(glyph);
@@ -218,6 +223,8 @@ pub(crate) struct SettingsState {
     pub namespace: TextEdit,
     pub bucket: TextEdit,
     pub prefix: TextEdit,
+    pub mount_path: TextEdit,
+    pub use_mount: bool,
     pub access_key: TextEdit,
     pub secret_key: TextEdit,
     pub secret_revealed: bool,
@@ -396,6 +403,10 @@ impl GenesisApp {
     // Status messages
     // ------------------------------------------------------------------
 
+    pub(crate) fn message_text(&self, message: &genesis_core::message::Message) -> String {
+        crate::i18n::format_message(message)
+    }
+
     pub(crate) fn set_status(&mut self, text: impl Into<String>, kind: StatusKind, tx: &mut Tx) {
         self.status = Some(Status {
             text: text.into(),
@@ -489,15 +500,18 @@ impl GenesisApp {
         self.dirty = true;
         match event {
             LibraryEvent::Status(message) => {
-                self.set_status(message, StatusKind::Info, tx);
+                self.set_status(self.message_text(&message), StatusKind::Info, tx);
             }
             LibraryEvent::Problem(message) => {
-                self.set_status(message, StatusKind::Error, tx);
+                self.set_status(self.message_text(&message), StatusKind::Error, tx);
+            }
+            LibraryEvent::Tested(message) => {
+                self.set_status(self.message_text(&message), StatusKind::Success, tx);
             }
             LibraryEvent::Progress { done, total, label } => {
                 self.status_sequence += 1;
                 self.status = Some(Status {
-                    text: format!("{label} · {done}/{total}"),
+                    text: format!("{} · {done}/{total}", self.message_text(&label)),
                     kind: StatusKind::Info,
                 });
                 tx.request_poll();
@@ -526,7 +540,7 @@ impl GenesisApp {
             }
             LibraryEvent::Failed(message) => {
                 self.sync_running = false;
-                self.set_status(message, StatusKind::Error, tx);
+                self.set_status(self.message_text(&message), StatusKind::Error, tx);
             }
         }
     }
@@ -1134,6 +1148,8 @@ impl GenesisApp {
             namespace: TextEdit::new(config.namespace),
             bucket: TextEdit::new(config.bucket),
             prefix: TextEdit::new(config.prefix),
+            mount_path: TextEdit::new(config.mount_path),
+            use_mount: config.mount,
             access_key: TextEdit::new(config.access_key),
             secret_key: TextEdit::new(config.secret_key),
             secret_revealed: false,
@@ -1152,6 +1168,8 @@ impl GenesisApp {
                 namespace: settings.namespace.text.trim().to_string(),
                 bucket: settings.bucket.text.trim().to_string(),
                 prefix: settings.prefix.text.trim().to_string(),
+                mount: settings.use_mount,
+                mount_path: settings.mount_path.text.trim().to_string(),
                 access_key: settings.access_key.text.trim().to_string(),
                 secret_key: settings.secret_key.text.trim().to_string(),
                 auto_sync: settings.auto_sync,
@@ -1193,6 +1211,7 @@ impl GenesisApp {
         }
         let config = self.collect_bucket_config();
         if let Err(message) = config.validate() {
+            let message = self.message_text(&message);
             self.set_status(message, StatusKind::Error, tx);
             if self.settings.is_none() {
                 self.open_settings(tx);
@@ -1212,6 +1231,7 @@ impl GenesisApp {
     pub(crate) fn test_connection(&mut self, tx: &mut Tx) {
         let config = self.collect_bucket_config();
         if let Err(message) = config.validate() {
+            let message = self.message_text(&message);
             self.set_status(message, StatusKind::Error, tx);
             return;
         }

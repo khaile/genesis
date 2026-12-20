@@ -1,0 +1,6 @@
+#!/bin/sh
+# Entry point of the AppImage: put the bundled binary on PATH so the
+# desktop entry's `Exec=genesis` resolves, then run it.
+HERE="$(dirname "$(readlink -f "$0")")"
+export PATH="$HERE/usr/bin:$PATH"
+exec genesis "$@"

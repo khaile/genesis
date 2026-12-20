@@ -1,3 +1,5 @@
+#![warn(missing_docs)]
+
 //! Genesis PDF work: page layout, rendering, text, and covers.
 //!
 //! The reader and the worker share [`page_layout`], and find and copy share

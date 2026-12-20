@@ -17,9 +17,12 @@ use crate::{
 /// leaves room for 2× displays.
 const THUMBNAIL_WIDTH: u32 = 160;
 
+/// A rendered first-page cover for one document.
 #[derive(Clone)]
 pub struct Thumbnail {
+    /// Document this cover belongs to.
     pub document_id: String,
+    /// The rendered first-page image.
     pub image: Arc<RgbaImage>,
 }
 
@@ -43,6 +46,8 @@ pub struct ThumbnailEvents {
 }
 
 impl ThumbnailService {
+    /// Start the thumbnail thread.
+    #[must_use]
     pub fn start() -> (Self, ThumbnailEvents) {
         let (request_tx, request_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
@@ -53,6 +58,7 @@ impl ThumbnailService {
         (Self { tx: request_tx }, ThumbnailEvents { rx: event_rx })
     }
 
+    /// Ask for a document's cover, rendering and caching it if needed.
     pub fn request(&self, document_id: &str, path: PathBuf, cache_path: PathBuf) {
         let _ = self.tx.send(Request::Load {
             document_id: document_id.to_string(),
@@ -135,23 +141,19 @@ fn load_thumbnail(path: &Path, cache_path: &Path) -> Result<Arc<RgbaImage>> {
         ),
         0.0,
     );
-    let image = rgba_image(
-        pixmap.width() as u32,
-        pixmap.height() as u32,
-        pixmap.data_as_u8_slice(),
-    )
-    .ok_or_else(|| anyhow!("invalid thumbnail pixels"))?;
-
+    let width = u32::from(pixmap.width());
+    let height = u32::from(pixmap.height());
     // Cache the RGBA pixels as PNG. The page is opaque (white background), so
     // premultiplied alpha is not a problem here.
-    if let Some(buffer) = image::RgbaImage::from_raw(
-        pixmap.width() as u32,
-        pixmap.height() as u32,
-        pixmap.data_as_u8_slice().to_vec(),
-    ) && let Err(error) = buffer.save_with_format(cache_path, image::ImageFormat::Png)
-    {
+    let rgba = pixmap.take_rgba8(vello_cpu::peniko::ImageAlphaType::AlphaPremultiplied);
+    let Some(buffer) = image::RgbaImage::from_raw(width, height, rgba) else {
+        return Err(anyhow!("invalid thumbnail pixels"));
+    };
+    if let Err(error) = buffer.save_with_format(cache_path, image::ImageFormat::Png) {
         tracing::warn!(%error, "could not cache the cover thumbnail");
     }
+    let image = rgba_image(width, height, buffer.as_raw())
+        .ok_or_else(|| anyhow!("invalid thumbnail pixels"))?;
     Ok(image)
 }
 

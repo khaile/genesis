@@ -29,8 +29,9 @@ pub struct TileSpan {
     pub top_px: f32,
     /// Offset of the bottom edge, in rendered pixels.
     pub bottom_px: f32,
-    /// The same span as fractions of the page height.
+    /// Top edge as a fraction of the page height.
     pub top: f32,
+    /// Bottom edge as a fraction of the page height.
     pub bottom: f32,
 }
 
@@ -39,6 +40,7 @@ impl PageLayout {
     ///
     /// Invalid aspect ratios fall back to [`DEFAULT_ASPECT`], and the page is
     /// always at least wide enough to render one pixel column.
+    #[must_use]
     pub fn new(width: u32, aspect: f32) -> Self {
         let width = width.max(1);
         let aspect = if aspect.is_finite() && aspect > 0.0 {
@@ -58,15 +60,19 @@ impl PageLayout {
     }
 
     /// The page's height / width, with invalid values resolved.
+    #[must_use]
     pub fn aspect(&self) -> f32 {
         self.aspect
     }
 
+    /// How many tiles the page is split into.
+    #[must_use]
     pub fn tile_count(&self) -> u32 {
         self.tile_count
     }
 
     /// The span of one tile, or `None` when it is outside the page.
+    #[must_use]
     pub fn tile(&self, index: u32) -> Option<TileSpan> {
         if index >= self.tile_count {
             return None;

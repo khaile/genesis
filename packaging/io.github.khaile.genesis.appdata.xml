@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata, read by appimagetool and software centers. -->
+<component type="desktop-application">
+  <id>io.github.khaile.genesis</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Genesis</name>
+  <summary>A quiet, local-first PDF reader</summary>
+  <description>
+    <p>
+      Genesis is a quiet, local-first PDF reader for macOS and Linux. Your
+      library stays on your own disk, documents are stored content-addressed,
+      and each one reopens where you left off.
+    </p>
+    <ul>
+      <li>Import PDFs with the file picker or drag &amp; drop, with cached cover thumbnails.</li>
+      <li>Crisp page rendering in pure Rust, with zoom, fit-to-width and full screen.</li>
+      <li>Contents sidebar, bookmarks and text selection.</li>
+      <li>Explain a passage with any OpenAI-compatible model.</li>
+      <li>Optional sync through Hugging Face Storage Buckets.</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.khaile.genesis.desktop</launchable>
+  <url type="homepage">https://github.com/khaile/genesis</url>
+  <url type="bugtracker">https://github.com/khaile/genesis/issues</url>
+  <developer id="io.github.khaile">
+    <name>Genesis contributors</name>
+  </developer>
+  <categories>
+    <category>Office</category>
+    <category>Viewer</category>
+  </categories>
+  <keywords>
+    <keyword>PDF</keyword>
+    <keyword>reader</keyword>
+    <keyword>ebook</keyword>
+    <keyword>document</keyword>
+  </keywords>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.13" date="2026-12-20"/>
+  </releases>
+</component>

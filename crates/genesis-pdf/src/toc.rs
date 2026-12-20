@@ -8,20 +8,14 @@ use hayro::hayro_syntax::{
     xref::XRef,
 };
 
-/// One entry of the PDF's outline, flattened in document order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TocEntry {
-    pub title: String,
-    pub page: Option<u32>,
-    /// Nesting level, starting at zero.
-    pub depth: u16,
-}
+pub use genesis_types::TocEntry;
 
 const MAX_DEPTH: u16 = 8;
 const MAX_ENTRIES: usize = 5000;
 
 /// Extract the outline from a parsed PDF. Returns an empty list when the
 /// document has no outline.
+#[must_use]
 pub fn extract_toc(pdf: &Pdf) -> Vec<TocEntry> {
     let mut entries = Vec::new();
     let page_index = page_index(pdf);
@@ -173,7 +167,7 @@ fn find_in_name_tree<'a>(node: &Dict<'a>, target: &str) -> Option<Object<'a>> {
 /// PDF strings are either UTF-16BE (with a BOM) or PDFDocEncoding, which is
 /// close enough to Latin-1 for titles.
 fn decode_pdf_string(bytes: &[u8]) -> String {
-    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+    if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
         let units: Vec<u16> = rest
             .as_chunks::<2>()
             .0
