@@ -11,44 +11,87 @@ use crate::{brand, preferences::Preferences};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-/// Preference key for the API base URL.
-const KEY_ENDPOINT: &str = "llm.endpoint";
-/// Preference key for the model name.
-const KEY_MODEL: &str = "llm.model";
-/// Preference key for an optional bearer token.
-const KEY_API_KEY: &str = "llm.api_key";
+mod constants;
+use constants::*;
 
-/// Where llama.cpp's OpenAI-compatible server listens by default.
-pub const DEFAULT_ENDPOINT: &str = "http://localhost:9931/v1";
+/// How much a reasoning model thinks before answering, sent as the
+/// OpenAI-compatible `reasoning_effort` parameter. Only sent when thinking
+/// is enabled; the stored choice is remembered either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReasoningEffort {
+    /// A brief pass before answering: fastest, shallowest.
+    Low,
+    /// The default. Moderate reasoning at a moderate wait.
+    #[default]
+    Medium,
+    /// Most analysis and drafting, at the longest wait.
+    High,
+}
 
-/// Longest passage sent to the model, in characters. A whole page is still
-/// comfortably inside this; a runaway selection is not.
-const MAX_PASSAGE_CHARS: usize = 8_000;
+impl ReasoningEffort {
+    /// The wire value for the `reasoning_effort` parameter.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
 
-/// Longest page excerpt sent as context, in characters. Longer pages keep a
-/// window around the selected passage.
-const MAX_PAGE_CHARS: usize = 6_000;
+    /// Parse a stored or wire value; anything unrecognized is the default.
+    #[must_use]
+    pub fn from_wire(value: &str) -> Self {
+        match value.trim() {
+            "low" => Self::Low,
+            "high" => Self::High,
+            _ => Self::Medium,
+        }
+    }
+}
 
-/// How long a request may take overall. Local models on modest hardware can
-/// be slow, especially the first run while the model loads.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+/// Whether (and how much) a reasoning model thinks before answering.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelReasoningSettings {
+    /// Let a reasoning model think before answering (`enable_thinking`).
+    /// Off by default, so a short explanation does not wait minutes on
+    /// hidden reasoning.
+    pub enabled: bool,
+    /// How much to reason when enabled. Ignored (not sent) while disabled.
+    pub effort: ReasoningEffort,
+}
 
-const SYSTEM_PROMPT: &str = "You are a reading assistant inside a PDF reader. \
-The user selects a passage from a document and asks you to explain it. \
-The text of the page it came from is included as context. \
-Explain from first principles: first say what the passage actually claims or \
-defines, then build the reasoning up from the simplest terms rather than \
-restating it, and only then give the conclusion. Define difficult terms and \
-add the context a careful reader would need. Be concise: a few sentences or a \
-short paragraph. Do not repeat the passage back. Reply in the language of the \
-passage. \
-Always answer in the same shape: plain Markdown prose in one to three short \
-paragraphs. Use a bullet list only when the passage has several distinct \
-points, and inline code only for literal identifiers. No headings, tables, or \
-fenced code blocks unless the passage itself is code, and no preamble.";
+/// Sampling parameters for the model. Each is optional: `None` omits the
+/// parameter from the request entirely.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelAdvancedSettings {
+    /// Sampling temperature. `None` leaves the server default — some
+    /// servers reject the field outright.
+    pub temperature: Option<f32>,
+    /// Nucleus sampling share.
+    pub top_p: Option<f32>,
+    /// Top-k sampling limit.
+    pub top_k: Option<u32>,
+    /// Presence penalty.
+    pub presence_penalty: Option<f32>,
+    /// Repetition penalty (1.0 is neutral).
+    pub repetition_penalty: Option<f32>,
+}
+
+impl Default for ModelAdvancedSettings {
+    fn default() -> Self {
+        Self {
+            temperature: None,
+            top_p: Some(DEFAULT_TOP_P),
+            top_k: Some(DEFAULT_TOP_K),
+            presence_penalty: Some(DEFAULT_PRESENCE_PENALTY),
+            repetition_penalty: Some(DEFAULT_REPETITION_PENALTY),
+        }
+    }
+}
 
 /// Connection settings for the local model server.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LlmConfig {
     /// OpenAI-compatible base URL, for example `http://localhost:11434/v1`.
     pub endpoint: String,
@@ -56,6 +99,10 @@ pub struct LlmConfig {
     pub model: String,
     /// Optional bearer token, for servers that ask for one.
     pub api_key: String,
+    /// Whether (and how much) the model thinks before answering.
+    pub reasoning_settings: ModelReasoningSettings,
+    /// Sampling parameters.
+    pub advanced_settings: ModelAdvancedSettings,
 }
 
 impl Default for LlmConfig {
@@ -64,6 +111,8 @@ impl Default for LlmConfig {
             endpoint: DEFAULT_ENDPOINT.to_string(),
             model: String::new(),
             api_key: String::new(),
+            reasoning_settings: ModelReasoningSettings::default(),
+            advanced_settings: ModelAdvancedSettings::default(),
         }
     }
 }
@@ -77,6 +126,31 @@ impl LlmConfig {
                 .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string()),
             model: prefs.get(KEY_MODEL)?.unwrap_or_default(),
             api_key: prefs.get(KEY_API_KEY)?.unwrap_or_default(),
+            reasoning_settings: ModelReasoningSettings {
+                enabled: prefs
+                    .get(KEY_ENABLE_THINKING)?
+                    .is_some_and(|value| value == "true"),
+                effort: prefs
+                    .get(KEY_REASONING_EFFORT)?
+                    .map_or_else(ReasoningEffort::default, |value| {
+                        ReasoningEffort::from_wire(&value)
+                    }),
+            },
+            advanced_settings: ModelAdvancedSettings {
+                temperature: stored_f32(prefs, KEY_TEMPERATURE, None)?,
+                top_p: stored_f32(prefs, KEY_TOP_P, Some(DEFAULT_TOP_P))?,
+                top_k: stored_u32(prefs, KEY_TOP_K, Some(DEFAULT_TOP_K))?,
+                presence_penalty: stored_f32(
+                    prefs,
+                    KEY_PRESENCE_PENALTY,
+                    Some(DEFAULT_PRESENCE_PENALTY),
+                )?,
+                repetition_penalty: stored_f32(
+                    prefs,
+                    KEY_REPETITION_PENALTY,
+                    Some(DEFAULT_REPETITION_PENALTY),
+                )?,
+            },
         })
     }
 
@@ -85,6 +159,24 @@ impl LlmConfig {
         prefs.set(KEY_ENDPOINT, self.endpoint.trim())?;
         prefs.set(KEY_MODEL, self.model.trim())?;
         prefs.set(KEY_API_KEY, self.api_key.trim())?;
+        prefs.set(
+            KEY_ENABLE_THINKING,
+            if self.reasoning_settings.enabled {
+                "true"
+            } else {
+                "false"
+            },
+        )?;
+        prefs.set(
+            KEY_REASONING_EFFORT,
+            self.reasoning_settings.effort.as_str(),
+        )?;
+        let advanced = &self.advanced_settings;
+        store_f32(prefs, KEY_TEMPERATURE, advanced.temperature)?;
+        store_f32(prefs, KEY_TOP_P, advanced.top_p)?;
+        store_u32(prefs, KEY_TOP_K, advanced.top_k)?;
+        store_f32(prefs, KEY_PRESENCE_PENALTY, advanced.presence_penalty)?;
+        store_f32(prefs, KEY_REPETITION_PENALTY, advanced.repetition_penalty)?;
         Ok(())
     }
 
@@ -125,10 +217,48 @@ impl LlmConfig {
     }
 }
 
+/// Read an optional sampling value. A missing key means never set (use
+/// `default`), an empty value means cleared by the user (omit the parameter),
+/// and an unparsable stored value falls back to `default` rather than
+/// failing the whole configuration.
+fn stored_f32(prefs: &Preferences, key: &str, default: Option<f32>) -> Result<Option<f32>> {
+    Ok(match prefs.get(key)? {
+        None => default,
+        Some(value) if value.trim().is_empty() => None,
+        Some(value) => value.trim().parse().ok().or(default),
+    })
+}
+
+/// Read an optional top-k value; see [`stored_f32`].
+fn stored_u32(prefs: &Preferences, key: &str, default: Option<u32>) -> Result<Option<u32>> {
+    Ok(match prefs.get(key)? {
+        None => default,
+        Some(value) if value.trim().is_empty() => None,
+        Some(value) => value.trim().parse().ok().or(default),
+    })
+}
+
+/// Store an optional sampling value; `None` is stored empty (see [`stored_f32`]).
+fn store_f32(prefs: &Preferences, key: &str, value: Option<f32>) -> Result<()> {
+    prefs.set(
+        key,
+        &value.map_or_else(String::new, |value| value.to_string()),
+    )
+}
+
+/// Store an optional top-k value; see [`store_f32`].
+fn store_u32(prefs: &Preferences, key: &str, value: Option<u32>) -> Result<()> {
+    prefs.set(
+        key,
+        &value.map_or_else(String::new, |value| value.to_string()),
+    )
+}
+
 #[derive(Serialize)]
 struct ChatTemplateKwargs {
-    /// Turns hidden reasoning off, so a reasoning model (such as Qwen3.5)
-    /// answers a short explanation instead of thinking for minutes.
+    /// Whether a reasoning model (such as Qwen3.5) thinks before answering.
+    /// Off by default, so a short explanation does not wait minutes on
+    /// hidden reasoning.
     enable_thinking: bool,
 }
 
@@ -140,17 +270,29 @@ struct ChatRequest<'a> {
     /// Passed through to the chat template. llama.cpp only honors
     /// `enable_thinking` from here, not as a top-level field.
     chat_template_kwargs: ChatTemplateKwargs,
+    /// Sampling temperature, when the user set one. Omitted otherwise:
+    /// some servers reject the field, and the rest apply their own default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
     /// Nucleus sampling: keep the most likely tokens until this share of the
     /// probability mass is covered, trimming the unlikely tail.
-    top_p: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f32>,
     /// Top-k sampling: consider only this many of the most likely tokens at
     /// each step.
-    top_k: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
     /// Penalize tokens already used, so the answer moves on instead of
     /// restating the same point.
-    presence_penalty: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presence_penalty: Option<f32>,
     /// Penalty for repeating a token; 1.0 is neutral.
-    repetition_penalty: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repetition_penalty: Option<f32>,
+    /// How much a reasoning model thinks before answering. Only sent when
+    /// thinking is enabled; otherwise omitted entirely.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -292,18 +434,17 @@ pub fn explain_streaming(
         ],
         stream: true,
         chat_template_kwargs: ChatTemplateKwargs {
-            enable_thinking: false,
+            enable_thinking: config.reasoning_settings.enabled,
         },
-        // Nucleus sampling: keep tokens until 80% of the probability mass is
-        // covered, trimming the unlikely tail without going fully greedy.
-        top_p: 0.8,
-        // Only the 20 most likely tokens are considered at each step.
-        top_k: 20,
-        // Penalize tokens already used, so the explanation moves on instead
-        // of restating the same point.
-        presence_penalty: 0.5,
-        // 1.0 is neutral: no extra penalty for repeating a token.
-        repetition_penalty: 1.0,
+        temperature: config.advanced_settings.temperature,
+        top_p: config.advanced_settings.top_p,
+        top_k: config.advanced_settings.top_k,
+        presence_penalty: config.advanced_settings.presence_penalty,
+        repetition_penalty: config.advanced_settings.repetition_penalty,
+        reasoning_effort: config
+            .reasoning_settings
+            .enabled
+            .then(|| config.reasoning_settings.effort.as_str()),
     };
     let answer = post_chat(config, &request, on_delta)?;
 
@@ -318,6 +459,7 @@ pub fn explain_streaming(
 /// Tidy the model's answer so every explanation renders the same way:
 /// trimmed, trailing spaces dropped, and runs of blank lines collapsed to one.
 fn normalize_answer(answer: &str) -> String {
+    let answer = strip_leading_thinking(answer);
     let mut out = String::with_capacity(answer.len());
     let mut blank = false;
     for line in answer.lines() {
@@ -334,6 +476,24 @@ fn normalize_answer(answer: &str) -> String {
         out.push('\n');
     }
     out.trim().to_string()
+}
+
+/// Drop a leading `<think>…</think>` block, repeatedly. With thinking
+/// enabled, servers such as llama.cpp stream the reasoning inline in the
+/// content; the card shows the answer, not the deliberation. A think block
+/// that never closes (or text merely mentioning the tags mid-answer) is
+/// left untouched.
+fn strip_leading_thinking(answer: &str) -> &str {
+    let mut rest = answer.trim_start();
+    loop {
+        let Some(inner) = rest.strip_prefix("<think>") else {
+            return rest;
+        };
+        match inner.find("</think>") {
+            Some(end) => rest = inner[end + "</think>".len()..].trim_start(),
+            None => return rest,
+        }
+    }
 }
 
 fn agent() -> ureq::Agent {
@@ -528,292 +688,4 @@ fn nearest_occurrence(page: &str, passage: &str, near: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn config_round_trips_through_preferences() {
-        let prefs = Preferences::open_in_memory().unwrap();
-        let config = LlmConfig {
-            endpoint: "http://localhost:1234/v1".into(),
-            model: "qwen2.5-7b".into(),
-            api_key: "local".into(),
-        };
-        config.save(&prefs).unwrap();
-        assert_eq!(LlmConfig::load(&prefs).unwrap(), config);
-    }
-
-    #[test]
-    fn an_unset_endpoint_falls_back_to_llama_cpp() {
-        let prefs = Preferences::open_in_memory().unwrap();
-        let config = LlmConfig::load(&prefs).unwrap();
-        assert_eq!(config.endpoint, DEFAULT_ENDPOINT);
-        assert!(!config.is_configured(), "a model is still required");
-    }
-
-    #[test]
-    fn chat_url_joins_the_endpoint_cleanly() {
-        let config = LlmConfig {
-            endpoint: "  http://localhost:11434/v1/  ".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            config.chat_url(),
-            "http://localhost:11434/v1/chat/completions"
-        );
-        assert_eq!(config.models_url(), "http://localhost:11434/v1/models");
-    }
-
-    #[test]
-    fn long_passages_are_truncated_on_a_char_boundary() {
-        assert_eq!(truncate("short", 10), "short");
-        assert_eq!(truncate("héllo wörld", 5), "héllo…");
-    }
-
-    #[test]
-    fn a_long_page_keeps_the_window_around_the_passage() {
-        let page = format!("{}TARGET{}", "a ".repeat(500), " z".repeat(500));
-        let target = page.find("TARGET").unwrap();
-        let window = page_window(&page, "TARGET", page[..target].chars().count(), 100);
-        assert!(window.contains("TARGET"), "window was: {window}");
-        assert!(window.starts_with('…'));
-        assert!(window.ends_with('…'));
-        // The excerpt plus the two ellipsis markers.
-        assert!(window.chars().count() <= 104);
-
-        // A short page passes through untouched, needle or not.
-        assert_eq!(page_window("short page", "x", 0, 100), "short page");
-    }
-
-    #[test]
-    fn a_long_page_centers_on_the_selected_duplicate() {
-        let page = format!(
-            "TARGET {}TARGET {}",
-            "first ".repeat(30),
-            "second ".repeat(30)
-        );
-        assert!(page.chars().count() > 120);
-        let second = page.rfind("TARGET").unwrap();
-        let second_offset = page[..second].chars().count();
-        let window = page_window(&page, "TARGET", second_offset, 120);
-        assert!(window.contains("TARGET second"), "window was: {window}");
-        assert!(!window.contains("TARGET first"), "window was: {window}");
-    }
-
-    #[test]
-    fn answers_are_normalized() {
-        assert_eq!(
-            normalize_answer("\n\nHello  \n\n\n\nWorld\n"),
-            "Hello\n\nWorld"
-        );
-        assert_eq!(normalize_answer("   "), "");
-    }
-
-    /// Serve one HTTP request with `response_body`, returning the endpoint
-    /// and a handle that yields the raw request once it was answered.
-    fn mock_server(response_body: &'static str) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        mock_server_sequence(vec![("200 OK", "application/json", response_body)])
-    }
-
-    /// Serve one HTTP request with `status` and `response_body`.
-    fn mock_server_with_status(
-        status: &'static str,
-        response_body: &'static str,
-    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        mock_server_sequence(vec![(status, "application/json", response_body)])
-    }
-
-    /// Serve a sequence of `(status, content type, body)` responses,
-    /// returning the endpoint and a handle that yields each raw request once
-    /// it was answered.
-    fn mock_server_sequence(
-        responses: Vec<(&'static str, &'static str, &'static str)>,
-    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        use std::io::{Read as _, Write as _};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || {
-            let mut requests = Vec::new();
-            for (status, content_type, response_body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = Vec::new();
-                let mut chunk = [0u8; 4096];
-                loop {
-                    let read = stream.read(&mut chunk).unwrap();
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&chunk[..read]);
-                    let text = String::from_utf8_lossy(&request);
-                    let Some(headers_end) = text.find("\r\n\r\n") else {
-                        continue;
-                    };
-                    let length = text[..headers_end]
-                        .lines()
-                        .find_map(|line| {
-                            line.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|value| value.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap_or(0);
-                    if request.len() >= headers_end + 4 + length {
-                        break;
-                    }
-                }
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    response_body.len(),
-                    response_body
-                )
-                .unwrap();
-                requests.push(String::from_utf8_lossy(&request).into_owned());
-            }
-            requests
-        });
-        (format!("http://{address}/v1"), handle)
-    }
-
-    #[test]
-    fn explain_posts_the_passage_and_reads_the_answer() {
-        let (endpoint, server) = mock_server(
-            r#"{"choices":[{"message":{"role":"assistant","content":"  It means hello.  "}}]}"#,
-        );
-        let config = LlmConfig {
-            endpoint,
-            model: "test-model".into(),
-            api_key: String::new(),
-        };
-        let answer = explain(
-            &config,
-            ExplainRequest {
-                document_title: "A Book",
-                passage: "Hello there",
-                passage_offset: 0,
-                page_text: "Hello there, and welcome aboard.",
-            },
-        )
-        .unwrap();
-        assert_eq!(answer, "It means hello.");
-
-        let requests = server.join().unwrap();
-        let request = &requests[0];
-        assert!(
-            request.starts_with("POST /v1/chat/completions "),
-            "unexpected request line: {request}"
-        );
-        assert!(
-            request.contains("\"model\": \"test-model\""),
-            "request was: {request}"
-        );
-        assert!(
-            request.contains("\"enable_thinking\": false"),
-            "request was: {request}"
-        );
-        assert!(
-            !request.contains("reasoning_effort"),
-            "request was: {request}"
-        );
-        assert!(request.contains("\"top_p\": 0.8"), "request was: {request}");
-        assert!(request.contains("\"top_k\": 20"), "request was: {request}");
-        assert!(
-            request.contains("\"presence_penalty\": 0.5"),
-            "request was: {request}"
-        );
-        assert!(
-            request.contains("\"repetition_penalty\": 1.0"),
-            "request was: {request}"
-        );
-        assert!(!request.contains("temperature"), "request was: {request}");
-        assert!(request.contains("Hello there"));
-        assert!(request.contains("A Book"));
-        assert!(request.contains("Context from the current page"));
-        assert!(request.contains("welcome aboard"));
-    }
-
-    #[test]
-    fn explain_reads_a_streamed_reply() {
-        let body = concat!(
-            "data: {\"choices\":[{\"delta\":{\"content\":\"It means \"}}]}\n\n",
-            ": keep-alive\n\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"hello.\"}}]}\n\n",
-            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-            "data: [DONE]\n\n",
-        );
-        let (endpoint, server) = mock_server_sequence(vec![("200 OK", "text/event-stream", body)]);
-        let config = LlmConfig {
-            endpoint,
-            model: "test-model".into(),
-            api_key: String::new(),
-        };
-        let mut streamed = String::new();
-        let answer = explain_streaming(
-            &config,
-            ExplainRequest {
-                document_title: "",
-                passage: "Hello there",
-                passage_offset: 0,
-                page_text: "",
-            },
-            &mut |delta| streamed.push_str(delta),
-        )
-        .unwrap();
-        assert_eq!(answer, "It means hello.");
-        assert_eq!(streamed, "It means hello.");
-
-        let requests = server.join().unwrap();
-        assert!(
-            requests[0].contains("\"stream\": true"),
-            "request was: {}",
-            requests[0]
-        );
-    }
-
-    #[test]
-    fn a_rejected_request_reports_the_server_message() {
-        let (endpoint, server) = mock_server_with_status(
-            "400 Bad Request",
-            r#"{"error":{"type":"invalid_request_error","code":"unsupported_value","param":"temperature"}}"#,
-        );
-        let config = LlmConfig {
-            endpoint,
-            model: "subq-savant-1.4".into(),
-            ..Default::default()
-        };
-        let error = explain(
-            &config,
-            ExplainRequest {
-                document_title: "A Book",
-                passage: "Hello there",
-                passage_offset: 0,
-                page_text: "Hello there",
-            },
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("400"), "error was: {error}");
-        assert!(error.contains("unsupported_value"), "error was: {error}");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn list_models_reads_the_server_catalog() {
-        let (endpoint, server) = mock_server(r#"{"data":[{"id":"llama3.2"},{"id":"qwen2.5-7b"}]}"#);
-        let config = LlmConfig {
-            endpoint,
-            ..Default::default()
-        };
-        assert_eq!(
-            list_models(&config).unwrap(),
-            vec!["llama3.2", "qwen2.5-7b"]
-        );
-
-        let requests = server.join().unwrap();
-        let request = &requests[0];
-        assert!(
-            request.starts_with("GET /v1/models "),
-            "unexpected request line: {request}"
-        );
-    }
-}
+mod tests;

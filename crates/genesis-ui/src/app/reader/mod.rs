@@ -19,10 +19,6 @@ use genesis_pdf::page_layout::{DEFAULT_ASPECT, PageLayout};
 use gpui_kit::{Context, ScrollHandle, Window};
 use rust_i18n::t;
 
-use crate::appearance::ThemePreference;
-use crate::fonts::FontConfig;
-use crate::theme;
-
 use super::{GenesisApp, PageSize, ReaderState, SidebarTab, StatusKind, View};
 
 /// Default width of the reader's contents/bookmarks sidebar.
@@ -62,6 +58,11 @@ impl GenesisApp {
                 cx,
             );
             return;
+        }
+        // Opening a document (e.g. ⌘O from the menu while the modal is up)
+        // dismisses the modal first, discarding unsaved edits.
+        if self.settings.is_some() {
+            self.close_settings(window, cx);
         }
         let reading = self.library.reading_state(&document.id).unwrap_or_default();
         let page_count = document.page_count.unwrap_or(0);
@@ -128,18 +129,11 @@ impl GenesisApp {
     }
 
     pub(crate) fn back_to_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Leaving Settings without saving drops any font or theme preview.
+        // Back while the settings modal is open closes the modal (dropping
+        // any font or theme preview) and stays on the current page.
         if self.settings.is_some() {
-            let saved = FontConfig::load(&self.prefs).unwrap_or_default();
-            if saved != self.font {
-                self.font = saved;
-                self.apply_font(cx);
-            }
-            let saved_theme = ThemePreference::load(&self.prefs);
-            if saved_theme != self.theme_preference {
-                self.theme_preference = saved_theme;
-                theme::set_mode(saved_theme.mode(window.appearance()), cx);
-            }
+            self.close_settings(window, cx);
+            return;
         }
         let from_reader = self.view == View::Reader;
         self.persist_progress();
@@ -147,7 +141,6 @@ impl GenesisApp {
         self.reader = None;
         // Drop any queued page rasterization for the document being closed.
         self.renderer.viewport("", 0, 0, 1, 0);
-        self.settings = None;
         if from_reader {
             self.library_view.reload_at_first_page();
         } else {

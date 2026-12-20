@@ -20,11 +20,12 @@ use gpui_kit::{
 use rust_i18n::t;
 
 use genesis_core::brand;
+use genesis_core::llm::ReasoningEffort;
 
 use crate::{
-    app::{GenesisApp, SettingsTab},
+    app::{GenesisApp, SettingsTab, StatusKind},
     appearance::ThemePreference,
-    components::{ButtonCursorExt, ClickableExt, button, icon_button, v_divider},
+    components::{ButtonCursorExt, ClickableExt, button, icon_button},
     fonts::{MAX_SIZE, MIN_SIZE, SIZE_STEP},
     theme,
 };
@@ -67,7 +68,14 @@ impl SettingsTab {
 }
 
 impl GenesisApp {
-    pub(crate) fn render_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// Settings as a modal over the current page: a dimmed backdrop with a
+    /// centered panel. Saving or closing returns to the page underneath
+    /// (the reader mid-document, or the library) without reopening anything.
+    pub(crate) fn render_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
         let (
             namespace,
             bucket,
@@ -96,16 +104,35 @@ impl GenesisApp {
                 settings.auto_update,
                 settings.tab,
             ),
-            None => return div(),
+            None => return div().into_any_element(),
         };
-        let (llm_endpoint, llm_model, llm_api_key, llm_testing) = match self.settings.as_ref() {
+        let (
+            llm_endpoint,
+            llm_model,
+            llm_api_key,
+            llm_testing,
+            llm_enable_thinking,
+            llm_reasoning_effort,
+            llm_temperature,
+            llm_top_p,
+            llm_top_k,
+            llm_presence_penalty,
+            llm_repetition_penalty,
+        ) = match self.settings.as_ref() {
             Some(settings) => (
                 settings.llm_endpoint.clone(),
                 settings.llm_model.clone(),
                 settings.llm_api_key.clone(),
                 settings.llm_testing,
+                settings.llm_reasoning_settings.enabled,
+                settings.llm_reasoning_settings.effort,
+                settings.llm_advanced_settings.temperature.clone(),
+                settings.llm_advanced_settings.top_p.clone(),
+                settings.llm_advanced_settings.top_k.clone(),
+                settings.llm_advanced_settings.presence_penalty.clone(),
+                settings.llm_advanced_settings.repetition_penalty.clone(),
             ),
-            None => return div(),
+            None => return div().into_any_element(),
         };
         let font_size = self.font.size;
         let syncing = self.sync_running;
@@ -140,6 +167,45 @@ impl GenesisApp {
                 },
             )));
         }
+
+        // The reasoning-effort choices, the current one filled in. Only
+        // shown while thinking is enabled.
+        let mut reasoning_buttons = Vec::new();
+        for effort in [
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+        ] {
+            let chosen = llm_reasoning_effort == effort;
+            let choice = button(match effort {
+                ReasoningEffort::Low => "llm-reasoning-low",
+                ReasoningEffort::Medium => "llm-reasoning-medium",
+                ReasoningEffort::High => "llm-reasoning-high",
+            })
+            .label(match effort {
+                ReasoningEffort::Low => t!("settings.llm_reasoning_low").into_owned(),
+                ReasoningEffort::Medium => t!("settings.llm_reasoning_medium").into_owned(),
+                ReasoningEffort::High => t!("settings.llm_reasoning_high").into_owned(),
+            });
+            let choice = if chosen {
+                choice.primary()
+            } else {
+                choice.ghost()
+            };
+            reasoning_buttons.push(choice.on_click(cx.listener(
+                move |this, _: &ClickEvent, _window, cx| {
+                    if let Some(settings) = this.settings.as_mut() {
+                        settings.llm_reasoning_settings.effort = effort;
+                    }
+                    cx.notify();
+                },
+            )));
+        }
+        let reasoning_effort_desc = match llm_reasoning_effort {
+            ReasoningEffort::Low => t!("settings.llm_reasoning_low_desc").into_owned(),
+            ReasoningEffort::Medium => t!("settings.llm_reasoning_medium_desc").into_owned(),
+            ReasoningEffort::High => t!("settings.llm_reasoning_high_desc").into_owned(),
+        };
 
         // The category sidebar on the left.
         let mut nav_items = Vec::new();
@@ -276,6 +342,100 @@ impl GenesisApp {
                             .label(t!("settings.llm_api_key").into_owned())
                             .description(t!("settings.llm_api_key_desc").into_owned())
                             .child(Input::new(&llm_api_key).mask_toggle()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_6()
+                    .p_4()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::surface())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(theme::rem(13.))
+                                    .child(t!("settings.llm_enable_thinking")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::rem(11.5))
+                                    .line_height(theme::rem(18.))
+                                    .text_color(theme::muted())
+                                    .child(t!("settings.llm_enable_thinking_desc")),
+                            ),
+                    )
+                    .child(
+                        Switch::new("llm-enable-thinking")
+                            .checked(llm_enable_thinking)
+                            .clickable()
+                            .on_change(cx.listener(|this, checked, _window, cx| {
+                                if let Some(settings) = this.settings.as_mut() {
+                                    settings.llm_reasoning_settings.enabled = *checked;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(llm_enable_thinking, |this| {
+                this.child(
+                    Form::new().columns(2).child(
+                        Field::new()
+                            .label(t!("settings.llm_reasoning_effort").into_owned())
+                            .description(reasoning_effort_desc.clone())
+                            .col_span(2)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .children(reasoning_buttons),
+                            ),
+                    ),
+                )
+            })
+            .child(
+                Form::new()
+                    .columns(2)
+                    .child(
+                        Field::new()
+                            .label(t!("settings.llm_temperature").into_owned())
+                            .description(t!("settings.llm_temperature_desc").into_owned())
+                            .child(Input::new(&llm_temperature)),
+                    )
+                    .child(
+                        Field::new()
+                            .label(t!("settings.llm_top_p").into_owned())
+                            .description(t!("settings.llm_top_p_desc").into_owned())
+                            .child(Input::new(&llm_top_p)),
+                    )
+                    .child(
+                        Field::new()
+                            .label(t!("settings.llm_top_k").into_owned())
+                            .description(t!("settings.llm_top_k_desc").into_owned())
+                            .child(Input::new(&llm_top_k)),
+                    )
+                    .child(
+                        Field::new()
+                            .label(t!("settings.llm_presence_penalty").into_owned())
+                            .description(t!("settings.llm_presence_penalty_desc").into_owned())
+                            .child(Input::new(&llm_presence_penalty)),
+                    )
+                    .child(
+                        Field::new()
+                            .label(t!("settings.llm_repetition_penalty").into_owned())
+                            .description(t!("settings.llm_repetition_penalty_desc").into_owned())
+                            .child(Input::new(&llm_repetition_penalty)),
                     ),
             )
             .child(
@@ -519,95 +679,139 @@ impl GenesisApp {
             SettingsTab::Updates => updates,
         };
 
+        // Size the panel from the window so its content scrolls instead of
+        // overflowing on small windows.
+        let viewport = window.bounds().size;
+        let panel_width = (f32::from(viewport.width) - 48.).clamp(240., 920.);
+        let panel_height = (f32::from(viewport.height) - 48.).clamp(240., 680.);
+
+        // The footer shows the current status (save errors, test results) in
+        // place of the stored note: behind the modal, the page's own status
+        // bar is dimmed out of sight.
+        let footer_note = match self.status.as_ref() {
+            Some(status) => div()
+                .text_size(theme::rem(11.5))
+                .text_color(match status.kind {
+                    StatusKind::Info => theme::muted(),
+                    StatusKind::Success => theme::success().into(),
+                    StatusKind::Error => theme::danger().into(),
+                })
+                .child(status.text.clone()),
+            None => div()
+                .text_size(theme::rem(11.5))
+                .text_color(theme::faint())
+                .child(t!("settings.stored_note")),
+        };
+
         div()
             .key_context("Settings")
+            .absolute()
+            .inset_0()
             .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
+            .items_center()
+            .justify_center()
+            .p(px(24.))
+            .bg(gpui_kit::Hsla::black().opacity(0.45))
+            // Block clicks and scrolls from reaching the page underneath. The
+            // backdrop itself is inert: only Esc or the Close button dismiss
+            // the modal, so a stray click outside cannot drop unsaved edits.
+            .occlude()
             .child(
                 div()
+                    .occlude()
                     .flex()
-                    .items_center()
-                    .gap_4()
-                    .h(px(56.))
-                    .px(px(20.))
-                    .border_b_1()
+                    .flex_col()
+                    .w(px(panel_width))
+                    .h(px(panel_height))
+                    .overflow_hidden()
+                    .rounded(px(12.))
+                    .border_1()
                     .border_color(theme::border())
-                    .child(self.back_button("settings-back", cx))
-                    .child(v_divider())
-                    .child(
-                        div()
-                            .font_family(theme::SERIF)
-                            .text_size(theme::rem(21.))
-                            .child(t!("settings.title")),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
+                    .bg(theme::paper())
+                    .shadow_lg()
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .flex_none()
-                            .w(px(220.))
-                            .p_3()
-                            .border_r_1()
+                            .items_center()
+                            .gap_4()
+                            .h(px(56.))
+                            .px(px(20.))
+                            .border_b_1()
                             .border_color(theme::border())
-                            .children(nav_items),
+                            .child(
+                                div()
+                                    .font_family(theme::SERIF)
+                                    .text_size(theme::rem(21.))
+                                    .child(t!("settings.title")),
+                            ),
                     )
                     .child(
                         div()
-                            .id("settings-scroll")
+                            .flex()
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scrollbar()
-                            .child(content),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(32.))
-                    .py(px(14.))
-                    .border_t_1()
-                    .border_color(theme::border())
-                    .bg(theme::paper())
-                    .child(
-                        div()
-                            .text_size(theme::rem(11.5))
-                            .text_color(theme::faint())
-                            .child(t!("settings.stored_note")),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .flex_none()
+                                    .w(px(220.))
+                                    .p_3()
+                                    .border_r_1()
+                                    .border_color(theme::border())
+                                    .children(nav_items),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scrollbar()
+                                    .child(content),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .justify_between()
+                            .px(px(32.))
+                            .py(px(14.))
+                            .border_t_1()
+                            .border_color(theme::border())
+                            .bg(theme::paper())
+                            .child(footer_note)
                             .child(
-                                button("settings-close")
-                                    .icon(IconName::Close)
-                                    .label(t!("common.close").into_owned())
-                                    .on_click(cx.listener(Self::on_back_click)),
-                            )
-                            .child(
-                                button("settings-save")
-                                    .primary()
-                                    .icon(IconName::Check)
-                                    .label(t!("common.save").into_owned())
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                        this.save_settings(cx);
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        button("settings-close")
+                                            .icon(IconName::Close)
+                                            .label(t!("common.close").into_owned())
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, window, cx| {
+                                                    this.close_settings(window, cx);
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        button("settings-save")
+                                            .primary()
+                                            .icon(IconName::Check)
+                                            .label(t!("common.save").into_owned())
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, window, cx| {
+                                                    this.save_settings(window, cx);
+                                                },
+                                            )),
+                                    ),
                             ),
                     ),
             )
-            .child(self.status_bar(t!("settings.status_hint")))
+            .into_any_element()
     }
 }
 

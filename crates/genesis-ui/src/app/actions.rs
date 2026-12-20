@@ -2,9 +2,9 @@
 
 use super::{
     About, BackToLibrary, CheckForUpdates, CopySelection, ExplainSelection, Find, FirstPage,
-    GenesisApp, LastPage, NextPage, OpenFile, OpenSettings, PrevPage, Quit, SidebarTab, SyncNow,
-    ToggleBookmark, ToggleBookmarksPanel, ToggleContentsPanel, ToggleFullscreen, ZoomIn, ZoomOut,
-    ZoomReset,
+    GenesisApp, LastPage, NextPage, OpenFile, OpenSettings, PrevPage, Quit, SettingsTab,
+    SidebarTab, SyncNow, ToggleBookmark, ToggleBookmarksPanel, ToggleContentsPanel,
+    ToggleFullscreen, ZoomIn, ZoomOut, ZoomReset,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -141,7 +141,12 @@ impl GenesisApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_settings(window, cx);
+        // ⌘, toggles the modal: closing discards unsaved edits, like Esc.
+        if self.settings.is_some() {
+            self.close_settings(window, cx);
+        } else {
+            self.open_settings_tab(SettingsTab::Appearance, window, cx);
+        }
     }
 
     pub(super) fn handle_about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
@@ -231,7 +236,13 @@ impl GenesisApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.back_to_library(window, cx);
+        // With the settings modal open, Back (Esc) just closes it, back onto
+        // the same reader page — it does not leave the document.
+        if self.settings.is_some() {
+            self.close_settings(window, cx);
+        } else {
+            self.back_to_library(window, cx);
+        }
     }
 
     pub(super) fn handle_toggle_fullscreen(

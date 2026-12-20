@@ -1,7 +1,10 @@
 //! Settings, bucket configuration, and sync controls.
 
 use super::llm::TestJob;
-use super::{GenesisApp, SettingsState, SettingsTab, StatusKind, View};
+use super::{
+    GenesisApp, ModelAdvancedSettings, ModelReasoningSettings, SettingsState, SettingsTab,
+    StatusKind,
+};
 use crate::appearance::ThemePreference;
 use crate::fonts::FontConfig;
 use crate::theme;
@@ -50,7 +53,19 @@ impl GenesisApp {
         self.apply_font(cx);
     }
 
-    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Open Settings as a modal over the current page (library or reader),
+    /// starting on `tab`. The page underneath is left untouched, so closing
+    /// the modal returns to exactly where the user was.
+    pub(crate) fn open_settings_tab(
+        &mut self,
+        tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Forget the page's last status: it belongs to the screen underneath
+        // (a copy notice, a sync result) and would otherwise show in the
+        // modal's footer until it times out.
+        self.status = None;
         self.bucket_config = BucketConfig::load(&self.prefs).unwrap_or_default();
         self.font = FontConfig::load(&self.prefs).unwrap_or_default();
         self.theme_preference = ThemePreference::load(&self.prefs);
@@ -82,7 +97,7 @@ impl GenesisApp {
         );
 
         self.settings = Some(SettingsState {
-            tab: SettingsTab::Appearance,
+            tab,
             namespace: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(t!("settings.namespace_placeholder"))
@@ -135,11 +150,73 @@ impl GenesisApp {
                     .default_value(llm.api_key)
                     .masked(true)
             }),
+            llm_reasoning_settings: ModelReasoningSettings {
+                enabled: llm.reasoning_settings.enabled,
+                effort: llm.reasoning_settings.effort,
+            },
+            llm_advanced_settings: ModelAdvancedSettings {
+                temperature: numeric_input(
+                    window,
+                    cx,
+                    t!("settings.llm_temperature_placeholder").into_owned(),
+                    llm.advanced_settings.temperature,
+                ),
+                top_p: numeric_input(
+                    window,
+                    cx,
+                    t!("settings.llm_top_p_placeholder").into_owned(),
+                    llm.advanced_settings.top_p,
+                ),
+                top_k: numeric_input(
+                    window,
+                    cx,
+                    t!("settings.llm_top_k_placeholder").into_owned(),
+                    llm.advanced_settings.top_k,
+                ),
+                presence_penalty: numeric_input(
+                    window,
+                    cx,
+                    t!("settings.llm_presence_penalty_placeholder").into_owned(),
+                    llm.advanced_settings.presence_penalty,
+                ),
+                repetition_penalty: numeric_input(
+                    window,
+                    cx,
+                    t!("settings.llm_repetition_penalty_placeholder").into_owned(),
+                    llm.advanced_settings.repetition_penalty,
+                ),
+            },
             llm_testing: false,
             llm_test_id: 0,
             auto_update: self.auto_update,
         });
-        self.view = View::Settings;
+        cx.notify();
+    }
+
+    /// Convenience for the common case of opening Settings on Appearance.
+    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_tab(SettingsTab::Appearance, window, cx);
+    }
+
+    /// Close the settings modal without saving: drop any font or theme
+    /// preview, forget the form, and return focus to the page underneath
+    /// (the reader, still on the same page, or the library).
+    pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_none() {
+            return;
+        }
+        let saved = FontConfig::load(&self.prefs).unwrap_or_default();
+        if saved != self.font {
+            self.font = saved;
+            self.apply_font(cx);
+        }
+        let saved_theme = ThemePreference::load(&self.prefs);
+        if saved_theme != self.theme_preference {
+            self.theme_preference = saved_theme;
+            theme::set_mode(saved_theme.mode(window.appearance()), cx);
+        }
+        self.settings = None;
+        self.focus_handle.focus(window, cx);
         cx.notify();
     }
 
@@ -159,20 +236,89 @@ impl GenesisApp {
         }
     }
 
-    pub(crate) fn collect_llm_config(&self, cx: &App) -> LlmConfig {
+    /// Read the assistant form into a config. Sampling fields are free text,
+    /// so this can fail: an empty field omits the parameter, anything else
+    /// must parse and fall in range. The error is ready to show as a status.
+    pub(crate) fn collect_llm_config(&self, cx: &App) -> Result<LlmConfig, String> {
         match self.settings.as_ref() {
-            Some(settings) => LlmConfig {
+            Some(settings) => Ok(LlmConfig {
                 endpoint: settings.llm_endpoint.read(cx).value().trim().to_string(),
                 model: settings.llm_model.read(cx).value().trim().to_string(),
                 api_key: settings.llm_api_key.read(cx).value().trim().to_string(),
-            },
-            None => LlmConfig::default(),
+                reasoning_settings: genesis_core::llm::ModelReasoningSettings {
+                    enabled: settings.llm_reasoning_settings.enabled,
+                    effort: settings.llm_reasoning_settings.effort,
+                },
+                advanced_settings: genesis_core::llm::ModelAdvancedSettings {
+                    temperature: parse_sampling(
+                        settings
+                            .llm_advanced_settings
+                            .temperature
+                            .read(cx)
+                            .value()
+                            .as_ref(),
+                        t!("settings.llm_temperature"),
+                        0.0,
+                        2.0,
+                    )?,
+                    top_p: parse_sampling(
+                        settings
+                            .llm_advanced_settings
+                            .top_p
+                            .read(cx)
+                            .value()
+                            .as_ref(),
+                        t!("settings.llm_top_p"),
+                        0.0,
+                        1.0,
+                    )?,
+                    top_k: parse_top_k(
+                        settings
+                            .llm_advanced_settings
+                            .top_k
+                            .read(cx)
+                            .value()
+                            .as_ref(),
+                    )?,
+                    presence_penalty: parse_sampling(
+                        settings
+                            .llm_advanced_settings
+                            .presence_penalty
+                            .read(cx)
+                            .value()
+                            .as_ref(),
+                        t!("settings.llm_presence_penalty"),
+                        -2.0,
+                        2.0,
+                    )?,
+                    repetition_penalty: parse_sampling(
+                        settings
+                            .llm_advanced_settings
+                            .repetition_penalty
+                            .read(cx)
+                            .value()
+                            .as_ref(),
+                        t!("settings.llm_repetition_penalty"),
+                        0.0,
+                        2.0,
+                    )?,
+                },
+            }),
+            None => Ok(LlmConfig::default()),
         }
     }
 
-    pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let config = self.collect_bucket_config(cx);
-        let llm = self.collect_llm_config(cx);
+        // Validate the sampling fields before anything is persisted, so a
+        // typo keeps the modal open instead of saving a half-edited form.
+        let llm = match self.collect_llm_config(cx) {
+            Ok(llm) => llm,
+            Err(message) => {
+                self.set_status(message, StatusKind::Error, cx);
+                return;
+            }
+        };
         let auto_update = self
             .settings
             .as_ref()
@@ -199,9 +345,12 @@ impl GenesisApp {
                 // The bucket scope may have changed: re-read the database and
                 // rebuild the library list (rows, covers, page).
                 self.reload_library();
-                self.set_status(t!("status.settings_saved"), StatusKind::Success, cx);
-                self.view = View::Library;
+                // Close the modal back onto the page underneath (reader or
+                // library). The saved assistant settings apply to the next
+                // explanation, which re-reads them from preferences.
                 self.settings = None;
+                self.focus_handle.focus(window, cx);
+                self.set_status(t!("status.settings_saved"), StatusKind::Success, cx);
             }
             Err(error) => {
                 self.set_status(
@@ -220,13 +369,15 @@ impl GenesisApp {
         }
         let config = self.collect_bucket_config(cx);
         if let Err(message) = config.validate() {
-            self.set_status(self.message_text(&message), StatusKind::Error, cx);
+            // Open (or switch to) Settings first: opening clears the status,
+            // so the error has to be set after it to stay visible.
             if self.settings.is_none() {
-                self.open_settings(window, cx);
-            } else {
-                self.view = View::Settings;
+                self.open_settings_tab(SettingsTab::Sync, window, cx);
+            } else if let Some(settings) = self.settings.as_mut() {
+                settings.tab = SettingsTab::Sync;
                 cx.notify();
             }
+            self.set_status(self.message_text(&message), StatusKind::Error, cx);
             return;
         }
         self.bucket_config = config.clone();
@@ -248,7 +399,13 @@ impl GenesisApp {
         {
             return;
         }
-        let config = self.collect_llm_config(cx);
+        let config = match self.collect_llm_config(cx) {
+            Ok(config) => config,
+            Err(message) => {
+                self.set_status(message, StatusKind::Error, cx);
+                return;
+            }
+        };
         if config.endpoint.trim().is_empty() {
             self.set_status(
                 t!(
@@ -286,4 +443,59 @@ impl GenesisApp {
         self.set_status(t!("status.sync_testing"), StatusKind::Info, cx);
         self.library.test_connection();
     }
+}
+
+/// A text input prefilled with an optional sampling value (empty when unset).
+fn numeric_input<T: std::fmt::Display>(
+    window: &mut Window,
+    cx: &mut Context<GenesisApp>,
+    placeholder: String,
+    value: Option<T>,
+) -> gpui_kit::Entity<gpui_kit::component::input::InputState> {
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(placeholder)
+            .default_value(value.map_or_else(String::new, |value| value.to_string()))
+    })
+}
+
+/// Parse a sampling field: empty omits the parameter, otherwise the value
+/// must be a finite number in `min..=max`. Errors read as a status message.
+fn parse_sampling(
+    raw: &str,
+    name: impl std::fmt::Display,
+    min: f32,
+    max: f32,
+) -> Result<Option<f32>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    match raw.parse::<f32>() {
+        Ok(value) if value.is_finite() && (min..=max).contains(&value) => Ok(Some(value)),
+        _ => Err(t!(
+            "status.llm_param_invalid",
+            name = name,
+            value = raw,
+            min = min,
+            max = max
+        )
+        .into_owned()),
+    }
+}
+
+/// Parse the top-k field: empty omits it, otherwise a whole number ≥ 0.
+fn parse_top_k(raw: &str) -> Result<Option<u32>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    raw.parse::<u32>().map(Some).map_err(|_| {
+        t!(
+            "status.llm_top_k_invalid",
+            name = t!("settings.llm_top_k"),
+            value = raw
+        )
+        .into_owned()
+    })
 }

@@ -8,7 +8,8 @@ use gpui_kit::{
     ClickEvent, Context, Div, SharedString,
     assets::IconName,
     component::{
-        Icon, Sizable as _, button::ButtonVariants as _, progress::Progress, status_bar::StatusBar,
+        Disableable as _, Icon, Sizable as _, button::ButtonVariants as _, progress::Progress,
+        status_bar::StatusBar,
     },
     div,
     prelude::*,
@@ -70,18 +71,38 @@ impl GenesisApp {
             Some(value) => format!("{} {}%", t!("update.downloading"), value.round() as u32),
             None => t!("update.downloading").into_owned(),
         };
-        let action_button = action.map(|action| {
-            let (icon, label) = match action {
-                UpdateAction::Install => (IconName::Download, t!("update.download")),
-                UpdateAction::Restart => (IconName::RefreshCw, t!("update.restart_now")),
+        // While an update installs, the action slot shows the progress
+        // instead of a button: a loading "Updating… 42%" label, mirroring
+        // the progress bar under the message.
+        let updating_button = updating.then(|| {
+            let label = match progress {
+                Some(value) => format!("{} {}%", t!("update.updating"), value.round() as u32),
+                None => t!("update.updating").into_owned(),
             };
-            button("toast-action")
+            button("toast-updating")
                 .primary()
-                .icon(icon)
-                .label(label.into_owned())
-                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.handle_toast_action(action, cx);
-                }))
+                .loading(true)
+                .disabled(true)
+                .label(label)
+        });
+
+        let action_button = updating_button.or_else(|| {
+            action.map(|action| {
+                let (icon, label) = match action {
+                    // Installing means downloading the new binary and applying
+                    // it in place, so the button reads "Update".
+                    UpdateAction::Install => (IconName::RefreshCw, t!("update.update_now")),
+                    UpdateAction::Restart => (IconName::RefreshCw, t!("update.restart_now")),
+                };
+
+                button("toast-action")
+                    .primary()
+                    .icon(icon)
+                    .label(label.into_owned())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.handle_toast_action(action, cx);
+                    }))
+            })
         });
         let dismiss = action.map(|_| {
             icon_button("toast-dismiss", IconName::Close, t!("update.dismiss"))
@@ -92,10 +113,9 @@ impl GenesisApp {
         Some(
             div()
                 .absolute()
-                // Bottom-right, above the footer controls (status bar plus
-                // Settings' buttons or the library pager) so a persistent
-                // toast never covers them.
-                .bottom(px(96.))
+                // Bottom-right, just above the status bar, so the toast
+                // hugs the corner instead of floating over the content.
+                .bottom(px(34.))
                 .right(px(5.))
                 // Keep clicks inside the toast from reaching controls painted
                 // underneath it (for example the library's next-page button).
@@ -153,7 +173,7 @@ impl GenesisApp {
         )
     }
 
-    /// The ghost "← Library" button atop the Reader and Settings.
+    /// The ghost "← Library" button atop the Reader.
     pub(crate) fn back_button(
         &self,
         id: &'static str,
