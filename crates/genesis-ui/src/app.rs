@@ -2357,6 +2357,10 @@ impl GenesisApp {
                 self.copy_selection(tx);
                 true
             }
+            Key::Command('e') => {
+                self.explain_selection(tx);
+                true
+            }
             Key::Left => {
                 self.change_page(-1, tx);
                 true

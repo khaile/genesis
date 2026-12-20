@@ -240,6 +240,7 @@ impl GenesisApp {
                 el().w(theme::rem(scale, 200.0)).child(
                     text_input(&find.input, theme::body(scale, 13.0, theme::WEIGHT_REGULAR))
                         .key("find-input")
+                        .w_full()
                         .label("Find in document")
                         .on_escape(|app: &mut GenesisApp, _: &mut Tx| app.close_find())
                         .on_edit(find_edit)

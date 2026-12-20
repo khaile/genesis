@@ -97,6 +97,7 @@ pub fn text_field<S: 'static>(
     scale: f32,
     on_edit: fn(&mut S) -> &mut TextEdit,
 ) -> El {
+    let label = label.into();
     el().key(key)
         .w_full()
         .h(theme::rem(scale, 32.0))
@@ -108,7 +109,8 @@ pub fn text_field<S: 'static>(
         .child(
             text_input(edit, theme::body(scale, 13.0, theme::WEIGHT_REGULAR))
                 .w_full()
-                .label(label)
+                .label(label.clone())
+                .placeholder(label, theme::faint())
                 .on_edit(on_edit),
         )
 }

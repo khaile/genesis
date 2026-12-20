@@ -103,6 +103,12 @@ fn menu_items() -> Vec<MenuItem<GenesisApp>> {
             .id("sync")
             .menu("File")
             .key_equivalent(shortcut("cmd+s")),
+        MenuItem::new("Explain Selection", |app: &mut GenesisApp, tx| {
+            app.explain_selection(tx)
+        })
+        .id("explain")
+        .menu("View")
+        .key_equivalent(shortcut("shift+cmd+e")),
         MenuItem::new("Back to Library", |app: &mut GenesisApp, tx| {
             app.back_to_library(tx)
         })
