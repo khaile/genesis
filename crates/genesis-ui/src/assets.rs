@@ -11,6 +11,8 @@ icon_assets!(
     ExtraIcons,
     [
         Bookmark,
+        LayoutGrid,
+        List,
         BookmarkCheck,
         Cloud,
         CloudDownload,

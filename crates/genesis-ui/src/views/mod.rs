@@ -25,8 +25,13 @@ use crate::{
 };
 
 impl GenesisApp {
-    /// The thin footer shown at the bottom of every view.
-    pub(crate) fn status_bar(&self, hint: impl Into<SharedString>) -> impl IntoElement {
+    /// The thin footer shown at the bottom of every view. `location` is quiet
+    /// context shown before the status, such as the active bucket.
+    pub(crate) fn status_bar(
+        &self,
+        hint: impl Into<SharedString>,
+        location: Option<SharedString>,
+    ) -> impl IntoElement {
         let (text, color) = match &self.status {
             Some(status) => (
                 status.text.clone(),
@@ -47,6 +52,9 @@ impl GenesisApp {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .when_some(location, |this, location| {
+                        this.child(div().text_color(theme::faint()).child(location))
+                    })
                     .child(div().size(px(5.)).rounded_full().bg(color.opacity(0.8)))
                     .child(div().text_color(color).child(text)),
             )

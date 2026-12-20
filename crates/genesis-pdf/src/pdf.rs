@@ -12,7 +12,7 @@ use hayro::{
     RenderCache, RenderSettings,
     hayro_interpret::{InterpreterSettings, TransformExt},
     hayro_syntax::Pdf,
-    kurbo::Affine,
+    kurbo::{Affine, Point, Rect},
 };
 // Direct dependency only to turn on its multithreading feature for hayro;
 // importing the types here keeps the dependency honest.
@@ -23,6 +23,7 @@ use vello_cpu::{
 };
 
 use crate::{
+    image_regions,
     page_layout::{DEFAULT_ASPECT, PageLayout},
     text_flow::TextFlow,
     text_layer::{TextGlyph, extract_text},
@@ -62,6 +63,64 @@ pub struct PageTile {
     pub bottom: f32,
 }
 
+/// How a rasterized page is toned for the interface theme.
+///
+/// Pages rasterize onto opaque white, so a dark interface needs the pixels
+/// remapped before they reach the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PageTone {
+    /// The document's own colors, as printed.
+    #[default]
+    Natural,
+    /// Luminance mapped between two colors: the page's white paper becomes
+    /// `background` and its black ink becomes `ink`. Colored content keeps
+    /// its own color, so figures and charts stay readable in color.
+    Recolor {
+        /// What the page's white paper becomes.
+        background: [u8; 3],
+        /// What the page's black ink becomes.
+        ink: [u8; 3],
+    },
+}
+
+impl PageTone {
+    /// Chroma, in 8-bit units, at which a pixel is treated as fully colored.
+    /// Below it the pixel blends toward the toned result, so anti-aliased
+    /// edges and faint color casts still follow the theme.
+    const COLOR_CHROMA: f32 = 64.0;
+
+    /// Tone RGBA pixels in place, leaving the pixels inside `protected` (in
+    /// pixel coordinates) as they were. Alpha is left untouched.
+    ///
+    /// Channels are premultiplied by alpha, as the rasterizer produces them.
+    /// Pages render onto opaque white, so alpha is always fully opaque and
+    /// premultiplied equals straight color; the tone math is exact there. A
+    /// translucent pixel would need un-premultiplying first.
+    fn apply(self, rgba: &mut [u8], width: u32, protected: &[Rect]) {
+        let Self::Recolor { background, ink } = self else {
+            return;
+        };
+        let ink = ink.map(f32::from);
+        let background = background.map(f32::from);
+        let width = width as usize;
+        for (index, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let position = Point::new((index % width) as f64 + 0.5, (index / width) as f64 + 0.5);
+            if protected.iter().any(|region| region.contains(position)) {
+                continue;
+            }
+            let [red, green, blue, _] = pixel.map(f32::from);
+            let luma = (0.2126 * red + 0.7152 * green + 0.0722 * blue) / 255.0;
+            let chroma = red.max(green).max(blue) - red.min(green).min(blue);
+            let color = (chroma / Self::COLOR_CHROMA).clamp(0.0, 1.0);
+            for channel in 0..3 {
+                let toned = ink[channel] + (background[channel] - ink[channel]) * luma;
+                let original = f32::from(pixel[channel]);
+                pixel[channel] = (toned + (original - toned) * color).round() as u8;
+            }
+        }
+    }
+}
+
 /// A finished (or failed) piece of PDF work.
 #[derive(Clone)]
 pub enum RenderOutcome {
@@ -88,6 +147,8 @@ pub enum RenderOutcome {
         page: u32,
         /// Render width the tile was produced at.
         width: u32,
+        /// Tone the tile was rendered in.
+        tone: PageTone,
         /// The rasterized slice.
         tile: PageTile,
         /// Selectable text layer for the page.
@@ -135,6 +196,7 @@ enum Command {
         page: u32,
         width: u32,
         tile: u32,
+        tone: PageTone,
     },
     /// The tiles the UI currently wants. Queued renders outside it are
     /// dropped instead of being rasterized for nothing.
@@ -144,6 +206,7 @@ enum Command {
         width: u32,
         first: u32,
         last: u32,
+        tone: PageTone,
     },
     /// Search a chunk of pages, starting at `from_page`.
     Search {
@@ -190,26 +253,44 @@ impl PdfRenderer {
         });
     }
 
-    /// Rasterize one tile of one page at `width` pixels.
-    pub fn render(&self, doc_id: &str, generation: u64, page: u32, width: u32, tile: u32) {
+    /// Rasterize one tile of one page at `width` pixels, toned for the theme.
+    pub fn render(
+        &self,
+        doc_id: &str,
+        generation: u64,
+        page: u32,
+        width: u32,
+        tile: u32,
+        tone: PageTone,
+    ) {
         let _ = self.tx.send(Command::Render {
             doc_id: doc_id.to_string(),
             generation,
             page,
             width,
             tile,
+            tone,
         });
     }
 
     /// Tell the worker which tiles are on screen, so queued renders for tiles
     /// that scrolled away are skipped.
-    pub fn viewport(&self, doc_id: &str, page: u32, width: u32, first: u32, last: u32) {
+    pub fn viewport(
+        &self,
+        doc_id: &str,
+        page: u32,
+        width: u32,
+        first: u32,
+        last: u32,
+        tone: PageTone,
+    ) {
         let _ = self.tx.send(Command::Viewport {
             doc_id: doc_id.to_string(),
             page,
             width,
             first,
             last,
+            tone,
         });
     }
 
@@ -247,7 +328,7 @@ fn worker_loop(
     let mut current: Option<LoadedDoc> = None;
     // The tiles the UI last asked for. Renders queued before a scroll or page
     // change are dropped instead of being rasterized for nothing.
-    let mut wanted: Option<(String, u32, u32, u32, u32)> = None;
+    let mut wanted: Option<(String, u32, u32, u32, u32, PageTone)> = None;
     while let Ok(command) = commands.recv() {
         match command {
             Command::Open {
@@ -294,8 +375,9 @@ fn worker_loop(
                 width,
                 first,
                 last,
+                tone,
             } => {
-                wanted = Some((doc_id, page, width, first, last));
+                wanted = Some((doc_id, page, width, first, last, tone));
             }
             Command::Render {
                 doc_id,
@@ -303,13 +385,16 @@ fn worker_loop(
                 page,
                 width,
                 tile,
+                tone,
             } => {
-                if let Some((wanted_doc, wanted_page, wanted_width, first, last)) = &wanted
+                if let Some((wanted_doc, wanted_page, wanted_width, first, last, wanted_tone)) =
+                    &wanted
                     && (*wanted_doc != doc_id
                         || *wanted_page != page
                         || *wanted_width != width
                         || tile < *first
-                        || tile > *last)
+                        || tile > *last
+                        || *wanted_tone != tone)
                 {
                     continue;
                 }
@@ -324,13 +409,14 @@ fn worker_loop(
                 };
                 let width = width.clamp(64, MAX_RENDER_WIDTH);
                 let started = Instant::now();
-                match doc.render_tile(page, width, tile) {
+                match doc.render_tile(page, width, tile, tone) {
                     Ok((tile, text)) => {
                         let _ = events.send(RenderOutcome::Rendered {
                             doc_id,
                             generation,
                             page,
                             width,
+                            tone,
                             tile,
                             text,
                             elapsed_ms: started.elapsed().as_millis() as u64,
@@ -376,6 +462,18 @@ fn worker_loop(
     }
 }
 
+/// The transform from PDF user space to slice pixels for `page` rendered at
+/// `scale`, starting `top` pixels down the page.
+fn page_slice_transform(
+    page: &hayro::hayro_syntax::page::Page<'_>,
+    scale: f32,
+    top: f32,
+) -> Affine {
+    Affine::translate((0.0, -f64::from(top)))
+        * Affine::scale(f64::from(scale))
+        * page.initial_transform(true).to_kurbo()
+}
+
 /// Rasterize the horizontal slice `[top, top + height)` (in pixels at `scale`)
 /// of a page into a fresh pixmap `width` pixels wide.
 pub(crate) fn render_page_slice<'a>(
@@ -388,9 +486,7 @@ pub(crate) fn render_page_slice<'a>(
     top: f32,
 ) -> Pixmap {
     let mut ctx = RenderContext::new(width, height);
-    let transform = Affine::translate((0.0, -f64::from(top)))
-        * Affine::scale(f64::from(scale))
-        * page.initial_transform(true).to_kurbo();
+    let transform = page_slice_transform(page, scale, top);
     hayro::render_into(
         page,
         cache,
@@ -410,6 +506,19 @@ pub(crate) fn render_page_slice<'a>(
         },
     );
     pixmap
+}
+
+/// Turn a white-backed pixmap into a GPU image, toning it for the theme while
+/// leaving the pixels inside `protected` as printed.
+fn render_image(pixmap: Pixmap, tone: PageTone, protected: &[Rect]) -> Option<Arc<RenderImage>> {
+    if tone == PageTone::Natural {
+        return render_image_from_pixmap(pixmap);
+    }
+    let width = u32::from(pixmap.width());
+    let height = u32::from(pixmap.height());
+    let mut rgba = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
+    tone.apply(&mut rgba, width, protected);
+    render_image_from_rgba_buffer(width, height, rgba)
 }
 
 /// Consume a vello pixmap and turn its premultiplied RGBA pixels into the BGRA
@@ -454,21 +563,36 @@ pub(crate) fn map_pdf(path: &Path) -> std::io::Result<memmap2::Mmap> {
     unsafe { memmap2::Mmap::map(&file) }
 }
 
+/// Cache key of a rendered page tile: page, render width, tile index, and the
+/// tone it was rendered in.
+type TileKey = (u32, u32, u32, PageTone);
+
 struct LoadedDoc {
     doc_id: String,
     pdf: Pdf,
     toc: Vec<TocEntry>,
     interpreter_settings: InterpreterSettings,
     render_settings: RenderSettings,
-    cache_order: VecDeque<(u32, u32, u32)>,
-    bitmaps: HashMap<(u32, u32, u32), CachedTile>,
+    cache_order: VecDeque<TileKey>,
+    bitmaps: HashMap<TileKey, CachedTile>,
     bitmap_bytes: usize,
     bitmap_budget: usize,
-    /// Text layers by page, in least-recently-used order. Extracting text is
-    /// far slower than a tile render, so recent pages stay cached across
-    /// widths, but old pages are evicted to bound memory.
-    texts: HashMap<u32, Arc<Vec<TextGlyph>>>,
-    text_order: VecDeque<u32>,
+    /// Text and image regions by page, in least-recently-used order.
+    /// Extracting them is far slower than a tile render, so recent pages stay
+    /// cached across widths, but old pages are evicted to bound memory.
+    artifacts: HashMap<u32, PageArtifacts>,
+    artifact_order: VecDeque<u32>,
+}
+
+/// What a page yields on first use: its selectable text and the regions its
+/// images cover.
+#[derive(Clone)]
+struct PageArtifacts {
+    text: Arc<Vec<TextGlyph>>,
+    /// Regions covered by images that should keep their printed colors, in
+    /// PDF user space. Filled on first use by a themed render: natural-color
+    /// pages never need them.
+    image_regions: Option<Arc<Vec<Rect>>>,
 }
 
 struct CachedTile {
@@ -492,8 +616,8 @@ impl LoadedDoc {
             bitmaps: HashMap::new(),
             bitmap_bytes: 0,
             bitmap_budget: BITMAP_CACHE_BYTES,
-            texts: HashMap::new(),
-            text_order: VecDeque::new(),
+            artifacts: HashMap::new(),
+            artifact_order: VecDeque::new(),
         })
     }
 
@@ -522,12 +646,14 @@ impl LoadedDoc {
             .collect()
     }
 
-    /// Render one tile of a page at `width` device pixels.
+    /// Render one tile of a page at `width` device pixels, toned for the
+    /// interface theme.
     fn render_tile(
         &mut self,
         page_index: u32,
         width: u32,
         tile_index: u32,
+        tone: PageTone,
     ) -> Result<(PageTile, Arc<Vec<TextGlyph>>), String> {
         let layout = PageLayout::new(width, page_aspect(&self.pdf, page_index)?);
         let span = layout.tile(tile_index).ok_or_else(|| {
@@ -536,11 +662,11 @@ impl LoadedDoc {
                 page_index + 1
             )
         })?;
-        let key = (page_index, width, tile_index);
+        let key = (page_index, width, tile_index, tone);
         if let Some(cached) = self.bitmaps.get(&key) {
             let image = cached.image.clone();
             self.touch_bitmap(key);
-            let text = self.text_for(page_index);
+            let text = self.artifacts_for(page_index, false).text;
             return Ok((
                 PageTile {
                     index: tile_index,
@@ -553,7 +679,9 @@ impl LoadedDoc {
             ));
         }
 
-        let text = self.text_for(page_index);
+        let artifacts = self.artifacts_for(page_index, tone != PageTone::Natural);
+        let text = artifacts.text;
+        let image_regions = artifacts.image_regions.unwrap_or_default();
 
         let Self {
             pdf,
@@ -568,6 +696,12 @@ impl LoadedDoc {
         let (page_width, _) = page.render_dimensions();
         let scale = width as f32 / page_width;
         let height = (span.bottom_px - span.top_px).ceil().max(1.0) as u16;
+        // Image regions are in user space; map them onto this slice's pixels.
+        let transform = page_slice_transform(page, scale, span.top_px);
+        let protected: Vec<Rect> = image_regions
+            .iter()
+            .map(|region| transform.transform_rect_bbox(*region))
+            .collect();
 
         let pixmap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             render_page_slice(
@@ -584,7 +718,7 @@ impl LoadedDoc {
 
         let pixmap_width = u32::from(pixmap.width());
         let pixmap_height = u32::from(pixmap.height());
-        let image = render_image_from_pixmap(pixmap)
+        let image = render_image(pixmap, tone, &protected)
             .ok_or_else(|| "renderer produced an invalid pixel buffer".to_string())?;
         let bytes = pixmap_width as usize * pixmap_height as usize * 4;
         self.remember_bitmap(
@@ -628,39 +762,50 @@ impl LoadedDoc {
         (matches, (end < count).then_some(end))
     }
 
-    /// The page's text layer, extracted on first use and kept among the most
-    /// recently used pages.
-    fn text_for(&mut self, page_index: u32) -> Arc<Vec<TextGlyph>> {
-        if let Some(text) = self.texts.get(&page_index).cloned() {
-            self.touch_text(page_index);
-            return text;
+    /// The page's text layer and, when `with_regions` asks for them, image
+    /// regions, extracted on first use and kept among the most recently used
+    /// pages.
+    fn artifacts_for(&mut self, page_index: u32, with_regions: bool) -> PageArtifacts {
+        if let Some(artifacts) = self.artifacts.get_mut(&page_index) {
+            if with_regions && artifacts.image_regions.is_none() {
+                artifacts.image_regions = Some(Arc::new(image_regions::protected_regions(
+                    &self.pdf, page_index,
+                )));
+            }
+            let artifacts = artifacts.clone();
+            self.touch_artifacts(page_index);
+            return artifacts;
         }
-        let text = page_text(&self.pdf, page_index);
-        self.texts.insert(page_index, text.clone());
-        self.touch_text(page_index);
-        while self.texts.len() > TEXT_CACHE_PAGES {
-            let Some(oldest) = self.text_order.pop_front() else {
+        let artifacts = PageArtifacts {
+            text: page_text(&self.pdf, page_index),
+            image_regions: with_regions
+                .then(|| Arc::new(image_regions::protected_regions(&self.pdf, page_index))),
+        };
+        self.artifacts.insert(page_index, artifacts.clone());
+        self.touch_artifacts(page_index);
+        while self.artifacts.len() > TEXT_CACHE_PAGES {
+            let Some(oldest) = self.artifact_order.pop_front() else {
                 break;
             };
-            self.texts.remove(&oldest);
+            self.artifacts.remove(&oldest);
         }
-        text
+        artifacts
     }
 
-    fn touch_text(&mut self, page_index: u32) {
+    fn touch_artifacts(&mut self, page_index: u32) {
         if let Some(index) = self
-            .text_order
+            .artifact_order
             .iter()
             .position(|cached| *cached == page_index)
         {
-            self.text_order.remove(index);
+            self.artifact_order.remove(index);
         }
-        self.text_order.push_back(page_index);
+        self.artifact_order.push_back(page_index);
     }
 
     /// Insert a rendered tile, evicting least recently used tiles while the
     /// cache is over budget.
-    fn remember_bitmap(&mut self, key: (u32, u32, u32), tile: CachedTile) {
+    fn remember_bitmap(&mut self, key: TileKey, tile: CachedTile) {
         self.bitmap_bytes += tile.bytes;
         if let Some(previous) = self.bitmaps.insert(key, tile) {
             self.bitmap_bytes -= previous.bytes;
@@ -676,7 +821,7 @@ impl LoadedDoc {
         }
     }
 
-    fn touch_bitmap(&mut self, key: (u32, u32, u32)) {
+    fn touch_bitmap(&mut self, key: TileKey) {
         if let Some(index) = self.cache_order.iter().position(|cached| *cached == key) {
             self.cache_order.remove(index);
         }
@@ -782,7 +927,7 @@ mod tests {
         assert_eq!(doc.page_count(), 1);
         let layout = PageLayout::new(100, 1.5);
         assert_eq!(layout.tile_count(), 1);
-        let (tile, text) = doc.render_tile(0, 100, 0).unwrap();
+        let (tile, text) = doc.render_tile(0, 100, 0, PageTone::Natural).unwrap();
         assert!(text.is_empty(), "the synthetic page has no text");
         assert_eq!(tile.count, layout.tile_count());
         assert_eq!(tile.index, 0);
@@ -798,15 +943,66 @@ mod tests {
     #[test]
     fn caches_rendered_tiles() {
         let (mut doc, _dir) = loaded_doc();
-        let first = doc.render_tile(0, 100, 0).unwrap().0.image;
-        let second = doc.render_tile(0, 100, 0).unwrap().0.image;
+        let first = doc
+            .render_tile(0, 100, 0, PageTone::Natural)
+            .unwrap()
+            .0
+            .image;
+        let second = doc
+            .render_tile(0, 100, 0, PageTone::Natural)
+            .unwrap()
+            .0
+            .image;
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn keeps_a_tile_per_tone() {
+        let (mut doc, _dir) = loaded_doc();
+        let natural = doc
+            .render_tile(0, 100, 0, PageTone::Natural)
+            .unwrap()
+            .0
+            .image;
+        let recolored = doc
+            .render_tile(
+                0,
+                100,
+                0,
+                PageTone::Recolor {
+                    background: [28, 26, 23],
+                    ink: [235, 229, 216],
+                },
+            )
+            .unwrap()
+            .0
+            .image;
+        assert!(!Arc::ptr_eq(&natural, &recolored));
+        assert_eq!(doc.bitmaps.len(), 2);
+    }
+
+    #[test]
+    fn computes_image_regions_only_for_themed_renders() {
+        let (mut doc, _dir) = loaded_doc();
+        doc.render_tile(0, 100, 0, PageTone::Natural).unwrap();
+        assert!(doc.artifacts[&0].image_regions.is_none());
+        doc.render_tile(
+            0,
+            100,
+            0,
+            PageTone::Recolor {
+                background: [28, 26, 23],
+                ink: [235, 229, 216],
+            },
+        )
+        .unwrap();
+        assert!(doc.artifacts[&0].image_regions.is_some());
     }
 
     #[test]
     fn reports_out_of_range_pages() {
         let (mut doc, _dir) = loaded_doc();
-        assert!(doc.render_tile(5, 100, 0).is_err());
+        assert!(doc.render_tile(5, 100, 0, PageTone::Natural).is_err());
     }
 
     #[test]
@@ -820,35 +1016,84 @@ mod tests {
         // Visit pages 0 through 6, leaving pages 3..=6 cached.
         let newest = (TEXT_CACHE_PAGES + 3) as u32;
         for page in 0..newest {
-            doc.text_for(page);
+            doc.artifacts_for(page, false);
         }
-        assert_eq!(doc.texts.len(), TEXT_CACHE_PAGES);
-        assert!(!doc.texts.contains_key(&0));
-        assert!(!doc.texts.contains_key(&1));
-        assert!(!doc.texts.contains_key(&2));
-        assert!(doc.texts.contains_key(&(TEXT_CACHE_PAGES as u32 - 1)));
+        assert_eq!(doc.artifacts.len(), TEXT_CACHE_PAGES);
+        assert!(!doc.artifacts.contains_key(&0));
+        assert!(!doc.artifacts.contains_key(&1));
+        assert!(!doc.artifacts.contains_key(&2));
+        assert!(doc.artifacts.contains_key(&(TEXT_CACHE_PAGES as u32 - 1)));
 
         // Reusing the oldest cached page keeps it in cache, so the next insert
         // evicts the page that became least recent instead.
         let touched = TEXT_CACHE_PAGES as u32 - 1;
-        doc.text_for(touched);
+        doc.artifacts_for(touched, false);
         let next = newest;
-        doc.text_for(next);
-        assert!(doc.texts.contains_key(&touched));
-        assert!(!doc.texts.contains_key(&(touched + 1)));
-        assert!(doc.texts.contains_key(&next));
+        doc.artifacts_for(next, false);
+        assert!(doc.artifacts.contains_key(&touched));
+        assert!(!doc.artifacts.contains_key(&(touched + 1)));
+        assert!(doc.artifacts.contains_key(&next));
+    }
+
+    #[test]
+    fn tones_a_page_between_ink_and_background() {
+        // White paper becomes the background, black ink the ink color, and
+        // alpha is left alone.
+        let mut pixels = vec![255, 255, 255, 255, 0, 0, 0, 128];
+        PageTone::Recolor {
+            background: [28, 26, 23],
+            ink: [235, 229, 216],
+        }
+        .apply(&mut pixels, 2, &[]);
+        assert_eq!(&pixels[0..4], &[28, 26, 23, 255]);
+        assert_eq!(&pixels[4..8], &[235, 229, 216, 128]);
+    }
+
+    #[test]
+    fn keeps_colored_content_in_color() {
+        // A saturated figure stays as printed while the white paper around
+        // it still becomes the background.
+        let mut pixels = vec![200, 60, 40, 255, 255, 255, 255, 255];
+        PageTone::Recolor {
+            background: [28, 26, 23],
+            ink: [235, 229, 216],
+        }
+        .apply(&mut pixels, 2, &[]);
+        assert_eq!(&pixels[0..4], &[200, 60, 40, 255]);
+        assert_eq!(&pixels[4..8], &[28, 26, 23, 255]);
+    }
+
+    #[test]
+    fn leaves_protected_pixels_as_printed() {
+        // The first pixel lies inside the protected image region, the second
+        // outside it.
+        let mut pixels = vec![255, 255, 255, 255, 255, 255, 255, 255];
+        PageTone::Recolor {
+            background: [28, 26, 23],
+            ink: [235, 229, 216],
+        }
+        .apply(&mut pixels, 2, &[Rect::new(0.0, 0.0, 1.0, 1.0)]);
+        assert_eq!(&pixels[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&pixels[4..8], &[28, 26, 23, 255]);
+    }
+
+    #[test]
+    fn natural_tone_keeps_the_documents_colors() {
+        let mut pixels = vec![12, 200, 90, 255];
+        PageTone::Natural.apply(&mut pixels, 1, &[]);
+        assert_eq!(pixels, vec![12, 200, 90, 255]);
     }
 
     #[test]
     fn evicts_tiles_past_the_byte_budget() {
         let (mut doc, _dir) = loaded_doc();
         doc.bitmap_budget = 1;
-        doc.render_tile(0, 100, 0).unwrap();
+        doc.render_tile(0, 100, 0, PageTone::Natural).unwrap();
         assert_eq!(doc.bitmaps.len(), 1);
-        doc.render_tile(0, 101, 0).unwrap();
+        doc.render_tile(0, 101, 0, PageTone::Natural).unwrap();
         assert_eq!(doc.bitmaps.len(), 1);
-        assert!(doc.bitmaps.contains_key(&(0, 101, 0)));
-        let size = doc.bitmaps[&(0, 101, 0)].image.size(0);
+        assert!(doc.bitmaps.contains_key(&(0, 101, 0, PageTone::Natural)));
+        let size = doc.bitmaps[&(0, 101, 0, PageTone::Natural)].image.size(0);
         assert_eq!(
             doc.bitmap_bytes,
             u32::from(size.width) as usize * u32::from(size.height) as usize * 4

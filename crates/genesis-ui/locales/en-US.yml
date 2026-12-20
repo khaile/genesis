@@ -25,10 +25,8 @@ menu:
   toggle_fullscreen: "Toggle Full Screen"
 library:
   tagline: "A quiet place to read PDFs"
-  open_pdf: "Open PDF"
-  sync_bucket: "Sync bucket"
-  settings: "Settings"
-  no_bucket: "No bucket connected"
+  list_view: "List view"
+  gallery_view: "Gallery view"
   status_hint: "⌘O open · ⌘S sync · ⌘, settings · drop a PDF anywhere"
   page_of: "Page %{page} of %{pages}"
   showing: "Showing %{start}–%{end} of %{total}"

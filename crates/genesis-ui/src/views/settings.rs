@@ -724,7 +724,6 @@ impl GenesisApp {
                     .w(px(panel_width))
                     .h(px(panel_height))
                     .overflow_hidden()
-                    .rounded(px(12.))
                     .border_1()
                     .border_color(theme::border())
                     .bg(theme::paper())

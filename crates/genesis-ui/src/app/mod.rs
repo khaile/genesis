@@ -34,7 +34,7 @@ use crate::{
     appearance::ThemePreference,
     fonts::FontConfig,
     i18n::{Locale, LocaleConfig},
-    library_view::LibraryView,
+    library_view::{LibraryLayout, LibraryView},
     theme,
     update::{CheckNotice, UpdateAction, UpdateController, UpdateEvent, load_auto_update},
 };
@@ -47,7 +47,7 @@ use genesis_core::{
 };
 use genesis_pdf::{
     page_layout::PageLayout,
-    pdf::{PdfEvents, PdfRenderer, SearchMatch},
+    pdf::{PageTone, PdfEvents, PdfRenderer, SearchMatch},
     text_layer::{PageRect, TextGlyph},
     thumbnails::ThumbnailEvents,
     toc::TocEntry,
@@ -210,6 +210,9 @@ pub(crate) struct ReaderState {
     pub generation: u64,
     /// Rendered tiles, indexed by tile number; `None` is a placeholder.
     pub tiles: Vec<Option<Arc<RenderImage>>>,
+    /// Tone the current tiles were rasterized in, so a theme switch can tell
+    /// they are stale.
+    pub tone: PageTone,
     /// Geometry of the current page at the requested render width.
     pub layout: PageLayout,
     pub requested_tiles: HashSet<u32>,
@@ -452,7 +455,8 @@ impl GenesisApp {
         } = services;
         let locale = LocaleConfig::load(&prefs).unwrap_or_default().locale;
         crate::i18n::apply(locale);
-        let (library_view, thumbnail_events) = LibraryView::start(library.clone());
+        let (mut library_view, thumbnail_events) = LibraryView::start(library.clone());
+        library_view.set_layout(LibraryLayout::load(&prefs));
         let library_search =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("library.search_placeholder")));
         cx.subscribe(&library_search, |this, input, event: &InputEvent, cx| {
@@ -508,6 +512,7 @@ impl GenesisApp {
             if this.theme_preference == ThemePreference::System {
                 theme::set_mode(ThemePreference::System.mode(window.appearance()), cx);
                 this.apply_font(cx);
+                this.refresh_page_tone(window, cx);
             }
         })
         .detach();
@@ -548,6 +553,9 @@ impl GenesisApp {
         }
         app.spawn_auto_sync(window, cx);
         app.spawn_auto_update_check(window, cx);
+        // Focus the root so the window's key bindings work from launch,
+        // before anything has been clicked.
+        app.focus_handle.focus(window, cx);
         app
     }
 
@@ -840,7 +848,10 @@ pub fn menus(locale: Locale) -> [Menu; 3] {
     use genesis_core::brand;
     let code = locale.code();
     let about = t!("menu.about", locale = code, brand = brand::DISPLAY_NAME);
-    let quit = t!("menu.quit", locale = code, brand = brand::DISPLAY_NAME);
+    let quit = with_shortcut(
+        t!("menu.quit", locale = code, brand = brand::DISPLAY_NAME),
+        "⌘Q",
+    );
     [
         Menu::new(brand::DISPLAY_NAME).items([
             MenuItem::action(about, About),
@@ -848,23 +859,38 @@ pub fn menus(locale: Locale) -> [Menu; 3] {
             MenuItem::separator(),
             MenuItem::os_submenu(t!("menu.services", locale = code), SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action(t!("menu.settings", locale = code), OpenSettings),
+            MenuItem::action(
+                with_shortcut(t!("menu.settings", locale = code), "⌘,"),
+                OpenSettings,
+            ),
             MenuItem::separator(),
             MenuItem::action(quit, Quit),
         ]),
         Menu::new(t!("menu.file", locale = code)).items([
-            MenuItem::action(t!("menu.open_pdf", locale = code), OpenFile),
-            MenuItem::action(t!("menu.sync_bucket", locale = code), SyncNow),
+            MenuItem::action(
+                with_shortcut(t!("menu.open_pdf", locale = code), "⌘O"),
+                OpenFile,
+            ),
+            MenuItem::action(
+                with_shortcut(t!("menu.sync_bucket", locale = code), "⌘S"),
+                SyncNow,
+            ),
         ]),
         Menu::new(t!("menu.view", locale = code)).items([
             MenuItem::action(t!("menu.back_to_library", locale = code), BackToLibrary),
             MenuItem::separator(),
             MenuItem::action(
-                t!("menu.toggle_fullscreen", locale = code),
+                with_shortcut(t!("menu.toggle_fullscreen", locale = code), "⌃⌘F"),
                 ToggleFullscreen,
             ),
         ]),
     ]
+}
+
+/// A menu label with its keyboard shortcut after it, where a native menu
+/// would show the equivalent.
+fn with_shortcut(label: impl Into<SharedString>, shortcut: &str) -> SharedString {
+    format!("{}  {shortcut}", label.into()).into()
 }
 
 /// Installed font families, sorted, with the configured family kept even if
