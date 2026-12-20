@@ -8,6 +8,8 @@ HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 install -Dm755 "$HERE/genesis" "$PREFIX/bin/genesis"
 install -Dm644 "$HERE/share/applications/genesis.desktop" \
     "$PREFIX/share/applications/genesis.desktop"
+install -Dm644 "$HERE/share/metainfo/genesis.appdata.xml" \
+    "$PREFIX/share/metainfo/genesis.appdata.xml"
 install -Dm644 "$HERE/share/icons/hicolor/256x256/apps/genesis.png" \
     "$PREFIX/share/icons/hicolor/256x256/apps/genesis.png"
 

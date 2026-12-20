@@ -105,12 +105,16 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           NAME="genesis-${VERSION}-${{ matrix.target }}"
           mkdir -p "dist/$NAME/share/applications" \
-                   "dist/$NAME/share/icons/hicolor/256x256/apps"
+                   "dist/$NAME/share/icons/hicolor/256x256/apps" \
+                   "dist/$NAME/share/metainfo"
           install -Dm755 target/release/genesis "dist/$NAME/genesis"
           cp README.md LICENSE "dist/$NAME/"
           cp packaging/genesis.desktop "dist/$NAME/share/applications/"
           cp assets/logo/genesis-icon-256.png \
             "dist/$NAME/share/icons/hicolor/256x256/apps/genesis.png"
+          sed -e "s|<release version=\"[^\"]*\" date=\"[^\"]*\"/>|<release version=\"${VERSION}\" date=\"$(date -u +%F)\"/>|" \
+            packaging/genesis.appdata.xml \
+            > "dist/$NAME/share/metainfo/genesis.appdata.xml"
           install -Dm755 packaging/install.sh "dist/$NAME/install.sh"
           tar -czf "dist/$NAME.tar.gz" -C dist "$NAME"
 
@@ -121,7 +125,8 @@ jobs:
           APPDIR="dist/Genesis.AppDir"
           mkdir -p "$APPDIR/usr/bin" \
                    "$APPDIR/usr/share/applications" \
-                   "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+                   "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
+                   "$APPDIR/usr/share/metainfo"
           install -Dm755 target/release/genesis "$APPDIR/usr/bin/genesis"
           install -Dm755 packaging/AppRun "$APPDIR/AppRun"
           cp packaging/genesis.desktop "$APPDIR/genesis.desktop"
@@ -129,6 +134,9 @@ jobs:
           cp assets/logo/genesis-icon-256.png "$APPDIR/genesis.png"
           cp assets/logo/genesis-icon-256.png \
             "$APPDIR/usr/share/icons/hicolor/256x256/apps/genesis.png"
+          sed -e "s|<release version=\"[^\"]*\" date=\"[^\"]*\"/>|<release version=\"${VERSION}\" date=\"$(date -u +%F)\"/>|" \
+            packaging/genesis.appdata.xml \
+            > "$APPDIR/usr/share/metainfo/genesis.appdata.xml"
 
           case "${{ matrix.arch }}" in
             x86_64) TOOL=appimagetool-x86_64.AppImage ;;
