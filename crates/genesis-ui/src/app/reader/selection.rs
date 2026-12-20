@@ -8,6 +8,13 @@ use crate::app::{GenesisApp, Selection, StatusKind};
 
 impl GenesisApp {
     pub(crate) fn begin_selection(&mut self, index: usize, cx: &mut Context<Self>) {
+        // The page registers window-level mouse handlers (see
+        // `selectable_page`), which fire on bubble phase even when the
+        // settings modal covers the page — occlusion only stops element
+        // hit testing. Ignore selection gestures while the modal is up.
+        if self.settings.is_some() {
+            return;
+        }
         if let Some(reader) = self.reader.as_mut() {
             reader.selection = Some(Selection {
                 anchor: index,
@@ -19,6 +26,9 @@ impl GenesisApp {
     }
 
     pub(crate) fn extend_selection(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.settings.is_some() {
+            return;
+        }
         if let Some(reader) = self.reader.as_mut()
             && reader.selecting
             && let Some(selection) = reader.selection.as_mut()

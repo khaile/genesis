@@ -4,7 +4,11 @@ Domain language for Genesis. Use these terms in code, reviews, and design notes.
 
 - **Document**: A PDF known to the library, identified by the SHA-256 of its bytes. A document has a title, file name, local path, page count, and optional bucket key.
 - **Library**: The collection of documents together with their local files, covers, reading state, bookmarks, and sync journal. The library module is the single owner of document lifecycle, including the sync worker and the object-store adapter.
-- **Preferences**: Durable application configuration (bucket connection, interface font), owned by a small handle over the settings table.
+- **Preferences**: Durable application configuration (bucket connection, interface font and theme, AI assistant model settings), owned by a small handle over the settings table.
+- **Reasoning settings**: Whether a reasoning model thinks before answering (`enabled`) and how hard (`effort`: low, medium, or high). The effort is only sent with a request while thinking is enabled.
+- **Advanced model settings**: The sampling parameters sent with a model request (temperature, top-p, top-k, presence and repetition penalties). An unset parameter is omitted from the request so the server applies its own default.
+- **Explanation**: The model's answer about a selected passage, streamed into a card anchored to the selection.
+- **Settings modal**: The preferences editor, shown over the current page (library or reader) so closing it returns to the same reading position.
 - **Reading state**: The last page and zoom for a document.
 - **Bookmark**: A saved page in a document.
 - **Contents**: The PDF outline (table of contents).

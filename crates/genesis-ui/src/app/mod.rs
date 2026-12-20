@@ -42,6 +42,7 @@ use genesis_core::{
     config::BucketConfig,
     db::{Bookmark, Document},
     library::{Library, LibraryEvents},
+    llm::ReasoningEffort,
     preferences::Preferences,
 };
 use genesis_pdf::{
@@ -150,11 +151,12 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     bindings
 }
 
+/// The page underneath any modal. Settings is an overlay (`settings`
+/// present), not a view, so opening it never replaces the page being read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum View {
     Library,
     Reader,
-    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,6 +313,30 @@ pub(crate) enum SettingsTab {
     Updates,
 }
 
+/// Whether (and how much) the AI assistant's model thinks before answering,
+/// as form state. Applied on save.
+pub(crate) struct ModelReasoningSettings {
+    /// Let a reasoning model think before answering.
+    pub enabled: bool,
+    /// How much to reason when enabled.
+    pub effort: ReasoningEffort,
+}
+
+/// The AI assistant's sampling parameters, as form state: text fields where
+/// empty omits the parameter. Parsed into an `LlmConfig` on save.
+pub(crate) struct ModelAdvancedSettings {
+    /// Sampling temperature as text; empty omits it.
+    pub temperature: Entity<InputState>,
+    /// Nucleus sampling as text; empty omits it.
+    pub top_p: Entity<InputState>,
+    /// Top-k sampling as text; empty omits it.
+    pub top_k: Entity<InputState>,
+    /// Presence penalty as text; empty omits it.
+    pub presence_penalty: Entity<InputState>,
+    /// Repetition penalty as text; empty omits it.
+    pub repetition_penalty: Entity<InputState>,
+}
+
 pub(crate) struct SettingsState {
     pub namespace: Entity<InputState>,
     /// Which category of Settings is shown.
@@ -334,6 +360,10 @@ pub(crate) struct SettingsState {
     pub llm_model: Entity<InputState>,
     /// Optional bearer token for the local server.
     pub llm_api_key: Entity<InputState>,
+    /// Whether/how much the model thinks before answering (applied on save).
+    pub llm_reasoning_settings: ModelReasoningSettings,
+    /// Sampling parameters as text fields (applied on save).
+    pub llm_advanced_settings: ModelAdvancedSettings,
     /// A local model connection test is running.
     pub llm_testing: bool,
     /// Sequence number of the running connection test; 0 when none.
@@ -734,15 +764,24 @@ impl Render for GenesisApp {
         let content = match self.view {
             View::Library => self.render_library(window, cx).into_any_element(),
             View::Reader => self.render_reader(window, cx).into_any_element(),
-            View::Settings => self.render_settings(window, cx).into_any_element(),
         };
 
-        let key_context = match self.view {
-            View::Library => "Library",
-            View::Reader => "Reader",
-            View::Settings => "Settings",
+        // While the settings modal is open its context replaces the page's,
+        // so reader shortcuts (page turns, explain, …) stay inert behind it
+        // and Escape closes the modal instead of leaving the document.
+        let key_context = if self.settings.is_some() {
+            "Settings"
+        } else {
+            match self.view {
+                View::Library => "Library",
+                View::Reader => "Reader",
+            }
         };
 
+        let settings_overlay = self
+            .settings
+            .is_some()
+            .then(|| self.render_settings(window, cx));
         let toast = self.toast_layer(cx);
 
         div()
@@ -789,6 +828,7 @@ impl Render for GenesisApp {
                     .child(menu_bar.clone())
             }))
             .child(content)
+            .children(settings_overlay)
             .children(toast)
     }
 }

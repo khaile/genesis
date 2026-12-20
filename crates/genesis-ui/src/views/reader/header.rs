@@ -73,6 +73,19 @@ impl GenesisApp {
                             })),
                     )
                     .child(
+                        icon_button(
+                            "reader-settings",
+                            IconName::Settings,
+                            t!("library.settings"),
+                        )
+                        .ghost()
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
+                                this.open_settings(window, cx);
+                            },
+                        )),
+                    )
+                    .child(
                         button("bookmark-toggle")
                             .ghost()
                             .icon(IconName::Bookmark)

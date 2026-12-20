@@ -20,6 +20,10 @@ macOS and Linux, on x86_64 and arm64.
   shown as progress in the library.
 - **Contents, bookmarks, text selection** – the PDF outline in a sidebar,
   `b` / `m` for bookmarks, drag to select text and `⌘C` to copy.
+- **Explain a passage** – select text and ask any OpenAI-compatible model
+  (llama.cpp, Ollama, LM Studio, or a hosted API) to explain it inline.
+  Thinking, reasoning effort, and sampling parameters are configurable in
+  Settings.
 - **Optional bucket sync** – pull and upload PDFs through a Hugging Face
   Storage Bucket's S3-compatible API, or through a local mount of the bucket
   (for example [hf-mount](https://github.com/huggingface/hf-mount)) to skip the
@@ -59,9 +63,10 @@ The project is a Cargo workspace:
   together.
 - `crates/genesis-ui` – the GPUI application layer: views, theme, fonts, and
   shared UI state.
-- `crates/genesis-core` – documents, library state, preferences, and bucket
-  sync.
+- `crates/genesis-core` – documents, library state, preferences, bucket sync,
+  and the LLM client.
 - `crates/genesis-pdf` – page layout, rendering, text, and covers.
+- `crates/genesis-types` – shared domain types used across the crates.
 
 Use `cargo nextest run --workspace` to run every crate's tests.
 
@@ -82,11 +87,14 @@ sudo apt install build-essential clang pkg-config \
 
 Create a Storage Bucket and an access token with read (or write) access, then
 choose **Generate S3 credentials** from the token's menu. In Genesis, open
-**Settings**, fill in the namespace, bucket, folder prefix (default `pdfs`),
-access key and secret, then **Test connection** and **Sync now** (`⌘S`).
+**Settings** (`⌘,`), fill in the namespace, bucket, folder prefix (default
+`pdfs`), access key and secret, then **Test connection** and **Sync now**
+(`⌘S`). Settings opens as a modal over the page you are on, so you can change
+a setting mid-document and keep your reading position.
 
-The same Settings page also changes the interface font family and text size;
-both are stored locally with the rest of your settings.
+The same Settings dialog also changes the theme, interface font family and
+text size, and the AI assistant's model settings. Everything is stored
+locally in the app database.
 
 The same values can come from the environment:
 
