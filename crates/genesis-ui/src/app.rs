@@ -53,15 +53,10 @@ pub(crate) const READER_TOOLBAR_HEIGHT: f32 = 56.0;
 /// Height of the find bar when it is open, in design pixels.
 pub(crate) const READER_FIND_BAR_HEIGHT: f32 = 42.0;
 
-/// Vertical space in the reader's scroll content above the page: the
-/// toolbar, the find bar when open, and the scroll area's own padding.
-pub(crate) fn reader_top_padding(scale: f32, find_open: bool) -> f32 {
-    let find = if find_open {
-        READER_FIND_BAR_HEIGHT
-    } else {
-        0.0
-    };
-    (READER_TOOLBAR_HEIGHT + find + 36.0) * scale
+/// Vertical space in the reader's scroll content above the page: the scroll
+/// area's own padding. The toolbar and find bar are laid out above it.
+pub(crate) fn reader_top_padding(scale: f32) -> f32 {
+    36.0 * scale
 }
 
 /// Zoom bounds, as a multiplier of the reading area's width.
@@ -995,7 +990,7 @@ impl GenesisApp {
         } else {
             reader.display_height.min(800.0)
         };
-        let top_padding = reader_top_padding(scale, reader.find.is_some());
+        let top_padding = reader_top_padding(scale);
         let (first, last) = tile_range_for(
             &reader.layout,
             reader.display_height,

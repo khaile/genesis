@@ -48,6 +48,8 @@ impl GenesisApp {
             .key("reader-body")
             .grow(1.0)
             .min_h(0.0)
+            // Leave room for the pinned toolbar and find bar.
+            .pt(crate::app::READER_TOOLBAR_HEIGHT * scale + find_height)
             .children(sidebar)
             .child(self.page_scroll(reader, find_height));
         // The toolbar and find bar are painted after the scroll area and
@@ -594,7 +596,7 @@ impl GenesisApp {
     /// The scrollable page: rendered tiles under a selectable text layer.
     fn page_scroll(&self, reader: &ReaderState, _find_height: f32) -> El {
         let scale = self.text_scale();
-        let top_padding = crate::app::reader_top_padding(scale, reader.find.is_some());
+        let top_padding = crate::app::reader_top_padding(scale);
         let placeholder_width = if reader.display_width > 0.0 {
             reader.display_width
         } else {

@@ -35,7 +35,7 @@ pub fn button(
         ButtonKind::Secondary => (theme::surface(), theme::ink(), theme::border()),
     };
     let hover = match kind {
-        ButtonKind::Ghost => theme::surface(),
+        ButtonKind::Ghost => theme::canvas(),
         ButtonKind::Primary => theme::accent_hover(),
         ButtonKind::Secondary => theme::canvas(),
     };

@@ -117,20 +117,19 @@ fn rgb(hex: u32) -> Color {
 }
 
 impl Palette {
-    /// Warm paper, dark ink, rust accent.
+    /// Neutral paper, dark ink, rust accent.
     fn light() -> Self {
-        let ink = rgb(0x201e19);
         Self {
-            paper: rgb(0xf5f2ea),
-            surface: rgb(0xfbf9f3),
-            canvas: rgb(0xe7e1d5),
-            ink,
-            muted: ink.alpha(0.62),
-            faint: ink.alpha(0.38),
+            paper: rgb(0xfafafa),
+            surface: rgb(0xffffff),
+            canvas: rgb(0xf2f2f2),
+            ink: rgb(0x1a1a1a),
+            muted: rgb(0x525252).alpha(0.62),
+            faint: rgb(0x525252).alpha(0.38),
             accent: rgb(0xb44a2b),
             accent_hover: rgb(0x9e3f24),
             accent_active: rgb(0x8a361e),
-            border: ink.alpha(0.14),
+            border: Color::BLACK.alpha(0.12),
             border_strong: rgb(0xb44a2b).alpha(0.65),
             success: rgb(0x3f6b52),
             danger: rgb(0xa3342a),
@@ -138,7 +137,7 @@ impl Palette {
             danger_active: rgb(0x7a251e),
             warning: rgb(0xb07a2a),
             info: rgb(0x4a6b7a),
-            card_shadow: rgb(0x2a251c).alpha(0.12),
+            card_shadow: Color::BLACK.alpha(0.12),
             overlay: Color::BLACK.alpha(0.35),
         }
     }
@@ -151,12 +150,12 @@ impl Palette {
             surface: rgb(0x24211d),
             canvas: rgb(0x131210),
             ink,
-            muted: ink.alpha(0.62),
-            faint: ink.alpha(0.38),
+            muted: rgb(0xccc9c1).alpha(0.62),
+            faint: rgb(0xccc9c1).alpha(0.38),
             accent: rgb(0xcf6b48),
             accent_hover: rgb(0xdc7d5a),
             accent_active: rgb(0xe68f6e),
-            border: ink.alpha(0.16),
+            border: rgb(0xd1cec7).alpha(0.16),
             border_strong: rgb(0xcf6b48).alpha(0.7),
             success: rgb(0x77b491),
             danger: rgb(0xdf7565),

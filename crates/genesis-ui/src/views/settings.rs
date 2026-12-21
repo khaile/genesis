@@ -266,7 +266,7 @@ impl GenesisApp {
         let mut scrim = el()
             .key("settings-modal")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(theme::overlay())
+            .fill(rune::Color::BLACK.alpha(0.45))
             .justify_center()
             .center_y()
             .padding(theme::rem(scale, 24.0))

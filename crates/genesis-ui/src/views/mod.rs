@@ -106,7 +106,7 @@ impl GenesisApp {
         Some(
             el().key("dialog-scrim")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .fill(theme::ink().alpha(0.35))
+                .fill(theme::overlay())
                 .justify_center()
                 .center_y()
                 .on_press(|_: &mut GenesisApp, _: &mut rune::Tx| {})
