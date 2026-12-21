@@ -74,6 +74,7 @@ impl GenesisApp {
         };
         let _ = self.library.touch_opened(&document.id);
         let bookmarks = self.library.bookmarks(&document.id).unwrap_or_default();
+        let highlights = self.library.highlights(&document.id).unwrap_or_default();
         self.generation += 1;
         let generation = self.generation;
         self.renderer.open(&document.id, path, generation);
@@ -95,6 +96,7 @@ impl GenesisApp {
             loading: true,
             error: None,
             bookmarks,
+            highlights,
             toc: Vec::new(),
             collapsed_toc: HashSet::new(),
             active_toc: None,

@@ -40,7 +40,7 @@ use crate::{
 };
 use genesis_core::{
     config::BucketConfig,
-    db::{Bookmark, Document},
+    db::{Bookmark, Document, Highlight},
     library::{Library, LibraryEvents},
     llm::ReasoningEffort,
     preferences::Preferences,
@@ -225,6 +225,8 @@ pub(crate) struct ReaderState {
     pub loading: bool,
     pub error: Option<String>,
     pub bookmarks: Vec<Bookmark>,
+    /// Every highlight of the open document, across all pages.
+    pub highlights: Vec<Highlight>,
     pub toc: Vec<TocEntry>,
     /// Outline entries whose descendants are hidden in the contents list.
     pub collapsed_toc: HashSet<usize>,

@@ -8,6 +8,7 @@ use gpui_kit::{
     prelude::*, px, size,
 };
 
+use genesis_core::db::HighlightColor;
 use genesis_pdf::text_layer::{PageRect, TextGlyph};
 
 use crate::{app::GenesisApp, theme};
@@ -131,9 +132,18 @@ pub(super) struct MatchMark {
     pub(super) active: bool,
 }
 
-/// Text ranges painted over a page tile: the user's selection and search hits.
+/// One stored highlight painted over a page tile.
+#[derive(Clone, Copy)]
+pub(super) struct HighlightMark {
+    pub(super) range: GlyphRange,
+    pub(super) color: HighlightColor,
+}
+
+/// Text ranges painted over a page tile: stored highlights, the user's
+/// selection, and search hits.
 #[derive(Clone, Default)]
 pub(super) struct PageMarks {
+    pub(super) highlights: Vec<HighlightMark>,
     pub(super) selection: Option<GlyphRange>,
     pub(super) matches: Vec<MatchMark>,
 }
@@ -157,7 +167,19 @@ pub(super) fn selectable_page(
                 tracing::error!(%error, "could not paint the PDF page");
             }
 
-            // Search hits first, the active one on top, then the selection.
+            // Stored highlights first, then search hits (the active one on
+            // top), then the live selection.
+            for mark in &marks.highlights {
+                paint_glyph_range(
+                    window,
+                    &glyphs,
+                    mark.range,
+                    tile,
+                    bounds,
+                    theme::highlight(mark.color),
+                );
+            }
+
             for active in [false, true] {
                 for mark in marks.matches.iter() {
                     if mark.active != active {

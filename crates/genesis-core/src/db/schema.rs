@@ -139,5 +139,26 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    if version < 7 {
+        let tx = conn.transaction()?;
+        // A highlight is a colored glyph range on one page. The passage text
+        // is kept so the highlight survives a text layer that shifts.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS highlights (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                page INTEGER NOT NULL,
+                start_glyph INTEGER NOT NULL,
+                end_glyph INTEGER NOT NULL,
+                color TEXT NOT NULL,
+                text TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS highlights_document_page
+                ON highlights (document_id, page);
+            PRAGMA user_version = 7;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }

@@ -3,18 +3,21 @@
 use std::cell::Cell;
 
 use gpui_kit::{
-    ClickEvent, Context, Div, Focusable as _, ImageSource, ObjectFit, Stateful, Window,
+    AnyElement, App, ClickEvent, Context, Div, Focusable as _, ImageSource, ObjectFit,
+    SharedString, Stateful, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
         button::{ButtonVariant, ButtonVariants as _},
         dialog::DialogFooter,
         input::{Input, InputEvent, InputState},
+        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
+        tooltip::Tooltip,
     },
     div, img,
     prelude::*,
-    px, relative,
+    px, relative, rems,
 };
 use rust_i18n::t;
 
@@ -30,14 +33,14 @@ use crate::{
 impl GenesisApp {
     pub(crate) fn render_library(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let has_bucket = self.bucket_config.has_target();
+        let viewport_width = f32::from(window.bounds().size.width);
         // The gallery fills the window with as many covers as fit; the list
         // keeps its fixed page of rows.
         let page_size = match self.library_view.layout() {
             LibraryLayout::List => PAGE_SIZE,
-            LibraryLayout::Gallery => gallery_page_size(
-                f32::from(window.bounds().size.width),
-                f32::from(window.bounds().size.height),
-            ),
+            LibraryLayout::Gallery => {
+                gallery_page_size(viewport_width, f32::from(window.bounds().size.height))
+            }
         };
         self.library_view.set_page_size(page_size);
 
@@ -57,7 +60,8 @@ impl GenesisApp {
         } else {
             let (start, end) = self.library_view.page_bounds();
             if self.library_view.layout() == LibraryLayout::Gallery {
-                page = page.child(self.library_gallery(start, end, cx));
+                let (_, card_width, _) = gallery_metrics(viewport_width - GALLERY_SIDE_PADDING);
+                page = page.child(self.library_gallery(start, end, card_width, cx));
             } else {
                 let mut list = div()
                     .id(format!("library-list-{}", self.library_view.page()))
@@ -203,35 +207,38 @@ impl GenesisApp {
         cx.notify();
     }
 
-    /// One page of documents as cover cards.
+    /// One page of documents as cover cards, each `card_width` wide.
     fn library_gallery(
         &mut self,
         start: usize,
         end: usize,
+        card_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut gallery = div()
             .flex()
             .flex_wrap()
             .items_start()
-            .gap(px(20.))
+            .gap(px(GALLERY_GAP))
             .flex_1()
             .min_h_0()
             .overflow_y_scrollbar()
-            .px(px(48.))
+            .px(px(GALLERY_SIDE_PADDING / 2.0))
             .pb(px(40.));
         for index in start..end {
-            gallery = gallery.child(self.library_card(index, cx));
+            gallery = gallery.child(self.library_card(index, card_width, cx));
         }
         gallery
     }
 
-    /// A document as a cover card: the cover, its title, and progress.
-    fn library_card(&self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// A document as a cover card: the cover, its progress, and a menu of
+    /// file actions.
+    fn library_card(&self, index: usize, card_width: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let entry = &self.library_view.rows()[index];
         let document = &entry.document;
         let reading = entry.reading;
         let open_id = document.id.clone();
+        let title = document.title.clone();
         let page_count = document.page_count.unwrap_or(0);
         let opened = reading.updated_at > 0;
         let progress = if page_count > 0 && opened {
@@ -246,33 +253,90 @@ impl GenesisApp {
             (count, _) if count > 0 => t!("library.meta_pages", count = count).into_owned(),
             _ => t!("library.meta_not_opened").into_owned(),
         };
+        // Renaming or removing a document shared from another bucket happens
+        // from that bucket's view, as in the list.
+        let belongs_here = !self.bucket_config.has_target()
+            || document
+                .bucket
+                .as_deref()
+                .is_none_or(|bucket| bucket == self.bucket_config.scope_id());
+
+        let app = cx.entity();
+        let rename_id = document.id.clone();
+        let remove_id = document.id.clone();
+        let reveal_id = document.id.clone();
+        let menu = move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            if belongs_here {
+                let rename_app = app.clone();
+                let id = rename_id.clone();
+                let label = t!("library.rename_file").into_owned();
+                menu = menu.item(
+                    PopupMenuItem::element(menu_row(IconName::Pencil, label.clone()))
+                        .accessibility_label(label)
+                        .on_click(move |_, window, cx| {
+                            rename_app.update(cx, |this, cx| {
+                                this.confirm_rename_document(id.clone(), window, cx);
+                            });
+                        }),
+                );
+            }
+            let reveal_app = app.clone();
+            let id = reveal_id.clone();
+            let label = t!("library.show_on_device").into_owned();
+            menu = menu.item(
+                PopupMenuItem::element(menu_row(IconName::LocateFixed, label.clone()))
+                    .accessibility_label(label)
+                    .on_click(move |_, _, cx| {
+                        reveal_app.update(cx, |this, cx| this.show_document_on_disk(&id, cx));
+                    }),
+            );
+            if belongs_here {
+                let remove_app = app.clone();
+                let id = remove_id.clone();
+                let label = t!("library.remove_from_library").into_owned();
+                menu = menu.item(
+                    PopupMenuItem::element(menu_row(IconName::Trash, label.clone()))
+                        .accessibility_label(label)
+                        .on_click(move |_, window, cx| {
+                            remove_app.update(cx, |this, cx| {
+                                this.confirm_remove_document(id.clone(), window, cx);
+                            });
+                        }),
+                );
+            }
+            menu
+        };
+
         div()
             .id(document.id.clone())
-            .w(px(176.))
+            .w(px(card_width))
             .flex()
             .flex_col()
             .gap_2()
             .p(px(8.))
             .rounded(px(6.))
-            .clickable()
             .hover(|style| style.bg(theme::surface()))
-            .on_click(cx.listener(
-                move |this: &mut GenesisApp,
-                      _: &ClickEvent,
-                      window: &mut Window,
-                      cx: &mut Context<GenesisApp>| {
-                    this.open_document_by_id(&open_id, window, cx);
-                },
-            ))
             .child(
                 div()
+                    .id(format!("open-{}", document.id))
                     .w_full()
-                    .h(px(226.))
+                    .h(px(card_width * COVER_ASPECT))
                     .rounded(px(3.))
                     .overflow_hidden()
                     .border_1()
                     .border_color(theme::border())
                     .bg(theme::surface())
+                    .clickable()
+                    .aria_label(document.title.clone())
+                    .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+                    .on_click(cx.listener(
+                        move |this: &mut GenesisApp,
+                              _: &ClickEvent,
+                              window: &mut Window,
+                              cx: &mut Context<GenesisApp>| {
+                            this.open_document_by_id(&open_id, window, cx);
+                        },
+                    ))
                     .child(match self.library_view.cover(&document.id) {
                         Some(image) => img(ImageSource::Render(image.clone()))
                             .object_fit(ObjectFit::Contain)
@@ -284,19 +348,27 @@ impl GenesisApp {
             )
             .child(
                 div()
-                    .font_family(theme::SERIF)
-                    .text_size(theme::rem(15.))
-                    .line_height(theme::rem(19.))
-                    .line_clamp(2)
-                    .text_ellipsis()
-                    .child(document.title.clone()),
-            )
-            .child(
-                div()
-                    .text_size(theme::rem(11.))
-                    .text_color(theme::muted())
-                    .truncate()
-                    .child(meta),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(theme::rem(11.))
+                            .text_color(theme::muted())
+                            .truncate()
+                            .child(meta),
+                    )
+                    .child(
+                        icon_button(
+                            format!("menu-{}", document.id),
+                            IconName::Ellipsis,
+                            t!("library.more_actions"),
+                        )
+                        .ghost()
+                        .small()
+                        .dropdown_menu(menu),
+                    ),
             )
             .child(
                 div()
@@ -448,21 +520,6 @@ impl GenesisApp {
                                 },
                             )),
                         )
-                        .child(
-                            icon_button(
-                                format!("remove-{document_id}"),
-                                IconName::Trash,
-                                t!("library.remove_from_library"),
-                            )
-                            .ghost()
-                            .small()
-                            .on_click(cx.listener(
-                                move |this, _: &ClickEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    this.confirm_remove_document(document_id.clone(), window, cx);
-                                },
-                            )),
-                        )
                     })
                     .child(
                         icon_button(
@@ -478,7 +535,24 @@ impl GenesisApp {
                                 this.show_document_on_disk(&reveal_id, cx);
                             },
                         )),
-                    ),
+                    )
+                    .when(belongs_here, |this| {
+                        this.child(
+                            icon_button(
+                                format!("remove-{document_id}"),
+                                IconName::Trash,
+                                t!("library.remove_from_library"),
+                            )
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.confirm_remove_document(document_id.clone(), window, cx);
+                                },
+                            )),
+                        )
+                    }),
             )
     }
 
@@ -781,31 +855,89 @@ fn pdf_file_icon() -> Div {
         )
 }
 
+/// A menu row: its icon, its label, and a pointer over the whole row.
+///
+/// GPUI Component's menu items set no cursor of their own. The icon is drawn
+/// here, and the pointer surface extends by the row's padding (`0.5rem`) so
+/// it covers the icon, the label, and the padding around them. It does not
+/// block the click, which the menu item still handles.
+fn menu_row(
+    icon: IconName,
+    label: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyElement + 'static {
+    let label: SharedString = label.into();
+    move |_, _| {
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .gap_1()
+            .min_w(px(0.))
+            .child(Icon::new(icon).xsmall().cursor_pointer())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .cursor_pointer()
+                    .child(label.clone()),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("menu-row-pointer-{label}")))
+                    .absolute()
+                    .top(rems(-0.5))
+                    .bottom(rems(-0.5))
+                    .left(rems(-0.5))
+                    .right(rems(-0.5))
+                    .cursor_pointer(),
+            )
+            .into_any_element()
+    }
+}
+
+/// Horizontal padding on each side of the gallery grid.
+const GALLERY_SIDE_PADDING: f32 = 96.0;
+/// Space between gallery cards.
+const GALLERY_GAP: f32 = 20.0;
+/// Narrowest gallery card; the grid fits as many columns of this as it can.
+const MIN_CARD_WIDTH: f32 = 176.0;
+/// Height of a card's cover per pixel of card width, from the original
+/// 176 x 226 cover box, so a stretched card keeps its proportions.
+const COVER_ASPECT: f32 = 226.0 / 176.0;
+/// Height of everything below the cover in a card: padding, the progress row,
+/// its gaps and the progress bar.
+const CARD_CHROME_HEIGHT: f32 = 94.0;
+
+/// Cover cards per row and each card's (width, cover height) for a gallery
+/// `available` pixels wide: as many columns as fit at the narrowest card,
+/// then the leftover width shared between them so the row fills the window.
+fn gallery_metrics(available: f32) -> (usize, f32, f32) {
+    let columns = (((available + GALLERY_GAP) / (MIN_CARD_WIDTH + GALLERY_GAP))
+        .floor()
+        .max(1.0)) as usize;
+    // A pixel of slack keeps layout rounding from wrapping the last card.
+    let width = ((available - 1.0 - GALLERY_GAP * (columns - 1) as f32) / columns as f32).max(1.0);
+    (columns, width, width * COVER_ASPECT)
+}
+
 /// Cover cards that fit in a window of `width` x `height` logical pixels,
 /// used as the gallery's page size.
 fn gallery_page_size(width: f32, height: f32) -> usize {
-    // One card and its gap (see `library_card` and `library_gallery`), the
-    // grid's side padding, and the header, search bar, pagination and status
-    // bar around it.
-    const CARD_WIDTH: f32 = 176.0;
-    const CARD_HEIGHT: f32 = 320.0;
-    const GAP: f32 = 20.0;
-    const SIDE_PADDING: f32 = 96.0;
+    // The header, search bar, pagination and status bar around the grid.
     const CHROME_HEIGHT: f32 = 250.0;
 
-    let columns = ((width - SIDE_PADDING + GAP) / (CARD_WIDTH + GAP))
-        .floor()
-        .max(1.0);
+    let (columns, _, cover_height) = gallery_metrics(width - GALLERY_SIDE_PADDING);
     // A partly visible row is still usable: the gallery scrolls.
-    let rows = ((height - CHROME_HEIGHT + GAP) / (CARD_HEIGHT + GAP))
+    let rows = ((height - CHROME_HEIGHT + GALLERY_GAP)
+        / (cover_height + CARD_CHROME_HEIGHT + GALLERY_GAP))
         .ceil()
         .max(1.0);
-    ((columns * rows) as usize).clamp(PAGE_SIZE, 60)
+    ((columns as f32 * rows) as usize).clamp(PAGE_SIZE, 60)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::gallery_page_size;
+    use super::{GALLERY_GAP, gallery_metrics, gallery_page_size};
 
     #[test]
     fn gallery_page_grows_with_the_window() {
@@ -815,5 +947,17 @@ mod tests {
         assert!(gallery_page_size(1121.0, 1400.0) > 10);
         // A narrow window never drops below a list page.
         assert_eq!(gallery_page_size(400.0, 400.0), 10);
+    }
+
+    #[test]
+    fn gallery_cards_fill_their_row() {
+        // Five columns at the default window, stretched across all of it.
+        let (columns, width, _) = gallery_metrics(1025.0);
+        assert_eq!(columns, 5);
+        let used = width * columns as f32 + GALLERY_GAP * (columns - 1) as f32;
+        assert!((used - 1025.0).abs() <= 1.5, "used {used} of 1025");
+
+        // A wider window fits more columns instead of leaving a gap.
+        assert!(gallery_metrics(1600.0).0 > columns);
     }
 }
