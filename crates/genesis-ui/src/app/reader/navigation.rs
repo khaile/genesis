@@ -125,6 +125,11 @@ impl GenesisApp {
             let (delta_y, discrete) = match event.delta {
                 ScrollDelta::Pixels(point) => (f32::from(point.y), false),
                 ScrollDelta::Lines(point) => (point.y * 40.0, true),
+                // A wheel detent measured in viewport heights, not trackpad pixels.
+                ScrollDelta::Pages(point) => {
+                    let height = f32::from(reader.scroll_handle.bounds().size.height);
+                    (point.y * height.max(1.0), true)
+                }
             };
             let turn = decide_scroll_turn(ScrollTurnInput {
                 delta_y,

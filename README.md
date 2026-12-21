@@ -61,8 +61,7 @@ Requires Rust 1.88 or newer.
 
 The project is a Cargo workspace:
 
-- `genesis` (repository root) – the binary entry point that wires services
-  together.
+- `crates/genesis` – the binary entry point that wires services together.
 - `crates/genesis-ui` – the GPUI application layer: views, theme, fonts, and
   shared UI state.
 - `crates/genesis-core` – documents, library state, preferences, bucket sync,

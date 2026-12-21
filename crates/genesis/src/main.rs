@@ -22,12 +22,19 @@ use genesis_ui::{
 
 mod build_info;
 
+/// A file under the repository `assets/` directory, relative to this source file.
+macro_rules! asset {
+    ($path:literal) => {
+        include_bytes!(concat!("../../../assets/", $path))
+    };
+}
+
 const FONTS: &[&[u8]] = &[
-    include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-    include_bytes!("../assets/fonts/Inter-Medium.ttf"),
-    include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
-    include_bytes!("../assets/fonts/Literata-Regular.ttf"),
-    include_bytes!("../assets/fonts/Literata-Italic.ttf"),
+    asset!("fonts/Inter-Regular.ttf"),
+    asset!("fonts/Inter-Medium.ttf"),
+    asset!("fonts/Inter-SemiBold.ttf"),
+    asset!("fonts/Literata-Regular.ttf"),
+    asset!("fonts/Literata-Italic.ttf"),
 ];
 
 fn main() {

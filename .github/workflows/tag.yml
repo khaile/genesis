@@ -3,7 +3,7 @@ name: Tag
 on:
   push:
     branches: [main]
-    paths: [Cargo.toml]
+    paths: [crates/genesis/Cargo.toml]
   workflow_dispatch:
 
 # Serialize so two quick pushes can't race to create the same tag.
@@ -28,9 +28,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          version=$(cargo pkgid | cut -d# -f2 | cut -d@ -f2)
+          version=$(cargo pkgid -p genesis | cut -d# -f2 | cut -d@ -f2)
           if [ -z "$version" ]; then
-            echo "::error::Could not find [package] version in Cargo.toml"
+            echo "::error::Could not find [package] version in crates/genesis/Cargo.toml"
             exit 1
           fi
 
