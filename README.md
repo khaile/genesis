@@ -19,8 +19,9 @@ Runs on macOS and Linux, on both x86_64 and arm64.
   (pure Rust), page navigation, zoom, fit-to-width and full screen.
 - **Resume where you left off** – page and zoom are saved per document and
   shown as progress in the library.
-- **Contents, bookmarks, text selection** – the PDF outline in a sidebar,
-  `b`/`m` for bookmarks, drag to select text and `⌘C` to copy.
+- **Contents, bookmarks, highlights, text selection** – the PDF outline in a
+  sidebar, `b`/`m` for bookmarks, drag to select text, highlight it in seven
+  colors, and `⌘C` to copy.
 - **Explain a passage** – select text and ask any OpenAI-compatible model
   (llama.cpp, Ollama, LM Studio, or a hosted API) to explain it inline.
   Thinking, reasoning effort, and sampling parameters are configurable in

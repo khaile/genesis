@@ -9,7 +9,10 @@ use std::{
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 
-pub use genesis_types::{Bookmark, Document, LibraryEntry, ReadingState};
+pub use genesis_types::{
+    Bookmark, Document, Highlight, HighlightColor, LibraryEntry, ReadingState, ranges_cover,
+};
+pub use highlights::HighlightChange;
 
 /// Bookkeeping for one object in the Hugging Face bucket.
 #[derive(Clone, Debug)]
@@ -114,6 +117,7 @@ impl Db {
 
 mod bookmarks;
 mod documents;
+mod highlights;
 mod schema;
 mod sync;
 

@@ -5,7 +5,9 @@
 //! document or a text glyph without pulling in SQLite, GPUI, or the rasterizer.
 
 mod document;
+mod highlight;
 mod pdf;
 
 pub use document::{Bookmark, Document, LibraryEntry, ReadingState};
+pub use highlight::{Highlight, HighlightColor, ranges_cover};
 pub use pdf::{PageRect, SearchMatch, TextGlyph, TocEntry};

@@ -236,3 +236,174 @@ fn a_bucket_view_includes_documents_shared_through_the_sync_journal() {
             .is_none()
     );
 }
+
+#[test]
+fn highlights_toggle_recolor_and_cascade() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_document(&sample_document("abc")).unwrap();
+
+    assert!(db.highlights("abc").unwrap().is_empty());
+
+    // A new highlight is stored with its range, color, and passage.
+    let change = db
+        .toggle_highlight(
+            "abc",
+            2,
+            30,
+            10,
+            HighlightColor::Yellow,
+            passage("a passage"),
+        )
+        .unwrap();
+    let HighlightChange::Added(added) = change else {
+        panic!("expected the first toggle to add a highlight");
+    };
+    assert_eq!((added.start, added.end), (10, 30), "ends are ordered");
+    assert_eq!(db.highlights("abc").unwrap(), vec![added.clone()]);
+
+    // Toggling the same color over a range it already covers removes it.
+    let change = db
+        .toggle_highlight(
+            "abc",
+            2,
+            12,
+            14,
+            HighlightColor::Yellow,
+            passage("a passage"),
+        )
+        .unwrap();
+    assert_eq!(change, HighlightChange::Removed(1));
+    assert!(db.highlights("abc").unwrap().is_empty());
+
+    // A different color recolors only the selection. The glyphs it does not
+    // cover stay in the old color.
+    db.toggle_highlight("abc", 2, 10, 20, HighlightColor::Yellow, passage("first"))
+        .unwrap();
+    let change = db
+        .toggle_highlight("abc", 2, 15, 25, HighlightColor::Blue, labeled)
+        .unwrap();
+    let HighlightChange::Added(blue) = change else {
+        panic!("expected a recolor to add a highlight");
+    };
+    assert_eq!(blue.color, HighlightColor::Blue);
+    assert_eq!((blue.start, blue.end), (15, 25));
+    let stored = db.highlights("abc").unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].color, HighlightColor::Yellow);
+    assert_eq!((stored[0].start, stored[0].end), (10, 14));
+    assert_eq!(stored[0].text, "10-14");
+    assert_eq!(stored[1].color, HighlightColor::Blue);
+    assert_eq!((stored[1].start, stored[1].end), (15, 25));
+
+    // Highlights on another page do not overlap.
+    db.toggle_highlight(
+        "abc",
+        3,
+        15,
+        25,
+        HighlightColor::Green,
+        passage("other page"),
+    )
+    .unwrap();
+    assert_eq!(db.highlights("abc").unwrap().len(), 3);
+
+    // Removing a document removes its highlights.
+    db.remove_document_and_mark_deleted("abc").unwrap();
+    assert!(db.highlights("abc").unwrap().is_empty());
+}
+
+#[test]
+fn a_highlight_with_an_unknown_color_still_reads() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_document(&sample_document("abc")).unwrap();
+    db.toggle_highlight("abc", 0, 1, 2, HighlightColor::Purple, passage("x"))
+        .unwrap();
+    db.lock()
+        .execute("UPDATE highlights SET color = 'chartreuse'", [])
+        .unwrap();
+
+    let stored = db.highlights("abc").unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].color, HighlightColor::Yellow);
+}
+
+#[test]
+fn a_wider_selection_extends_an_existing_highlight() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_document(&sample_document("abc")).unwrap();
+    db.toggle_highlight("abc", 0, 10, 20, HighlightColor::Yellow, passage("core"))
+        .unwrap();
+
+    // Selecting only part of the highlight and picking its color removes it.
+    db.toggle_highlight("abc", 0, 12, 18, HighlightColor::Yellow, passage("part"))
+        .unwrap();
+    assert!(db.highlights("abc").unwrap().is_empty());
+
+    // Selecting a wider range and picking the same color extends it.
+    db.toggle_highlight("abc", 0, 10, 20, HighlightColor::Yellow, passage("core"))
+        .unwrap();
+    db.toggle_highlight("abc", 0, 5, 25, HighlightColor::Yellow, passage("wider"))
+        .unwrap();
+    let stored = db.highlights("abc").unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!((stored[0].start, stored[0].end), (5, 25));
+    assert_eq!(stored[0].text, "wider");
+
+    // Overlapping one end and picking the same color keeps the other end.
+    db.toggle_highlight("abc", 0, 20, 40, HighlightColor::Yellow, labeled)
+        .unwrap();
+    let stored = db.highlights("abc").unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!((stored[0].start, stored[0].end), (5, 40));
+    assert_eq!(stored[0].text, "5-40");
+}
+
+#[test]
+fn recoloring_the_middle_keeps_both_sides() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_document(&sample_document("abc")).unwrap();
+    db.toggle_highlight("abc", 0, 10, 40, HighlightColor::Yellow, labeled)
+        .unwrap();
+
+    db.toggle_highlight("abc", 0, 15, 25, HighlightColor::Blue, labeled)
+        .unwrap();
+    let stored = db.highlights("abc").unwrap();
+    assert_eq!(stored.len(), 3);
+    assert_eq!(
+        (
+            stored[0].color,
+            stored[0].start,
+            stored[0].end,
+            stored[0].text.as_str()
+        ),
+        (HighlightColor::Yellow, 10, 14, "10-14")
+    );
+    assert_eq!(
+        (
+            stored[1].color,
+            stored[1].start,
+            stored[1].end,
+            stored[1].text.as_str()
+        ),
+        (HighlightColor::Blue, 15, 25, "15-25")
+    );
+    assert_eq!(
+        (
+            stored[2].color,
+            stored[2].start,
+            stored[2].end,
+            stored[2].text.as_str()
+        ),
+        (HighlightColor::Yellow, 26, 40, "26-40")
+    );
+}
+
+/// Passage text that names the range, so a trimmed piece is distinguishable
+/// from the selection that produced it.
+fn labeled(start: usize, end: usize) -> String {
+    format!("{start}-{end}")
+}
+
+fn passage(text: &str) -> impl Fn(usize, usize) -> String + '_ {
+    move |_, _| text.to_string()
+}

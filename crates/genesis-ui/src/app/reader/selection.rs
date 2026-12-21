@@ -1,5 +1,6 @@
 //! Selection gestures and copying for the reader.
 
+use genesis_core::db::{HighlightChange, HighlightColor};
 use genesis_pdf::text_flow::TextFlow;
 use gpui_kit::{ClickEvent, ClipboardItem, Context, Window};
 use rust_i18n::t;
@@ -92,5 +93,71 @@ impl GenesisApp {
             StatusKind::Success,
             cx,
         );
+    }
+
+    /// Apply `color` to the selected passage, or remove the highlight when
+    /// that color already covers the whole selection.
+    pub(crate) fn toggle_highlight(&mut self, color: HighlightColor, cx: &mut Context<Self>) {
+        let Some((document_id, page, start, end, glyphs)) =
+            self.reader.as_ref().and_then(|reader| {
+                let selection = reader.selection?;
+                let (start, end) = selection.range();
+                let text = TextFlow::new(&reader.text).text(start, end);
+                if text.trim().is_empty() {
+                    return None;
+                }
+                Some((
+                    reader.document.id.clone(),
+                    reader.page,
+                    start,
+                    end,
+                    reader.text.clone(),
+                ))
+            })
+        else {
+            return;
+        };
+        match self.library.toggle_highlight(
+            &document_id,
+            page,
+            start,
+            end,
+            color,
+            move |start, end| TextFlow::new(&glyphs).text(start, end),
+        ) {
+            Ok(change) => {
+                self.reload_highlights();
+                if let Some(reader) = self.reader.as_mut() {
+                    reader.selection = None;
+                    reader.selecting = false;
+                }
+                let (message, kind) = match change {
+                    HighlightChange::Added(_) => {
+                        (t!("status.highlight_added"), StatusKind::Success)
+                    }
+                    HighlightChange::Removed(_) => {
+                        (t!("status.highlight_removed"), StatusKind::Info)
+                    }
+                };
+                self.set_status(message, kind, cx);
+            }
+            Err(error) => self.set_status(
+                t!("status.highlight_failed", error = error.to_string()),
+                StatusKind::Error,
+                cx,
+            ),
+        }
+        cx.notify();
+    }
+
+    /// Re-read the open document's highlights after a change.
+    fn reload_highlights(&mut self) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        reader.highlights = self
+            .library
+            .highlights(&reader.document.id)
+            .unwrap_or_default();
     }
 }

@@ -16,6 +16,8 @@ use gpui_kit::{
 };
 use rust_i18n::t;
 
+use genesis_core::db::{HighlightColor, ranges_cover};
+
 use crate::{
     app::GenesisApp,
     components::{ButtonCursorExt, button, icon_button, serif_heading},
@@ -28,7 +30,7 @@ mod outline;
 mod page;
 mod sidebar;
 
-use page::{GlyphRange, MatchMark, PageMarks, TileSpan, selectable_page};
+use page::{GlyphRange, HighlightMark, MatchMark, PageMarks, TileSpan, selectable_page};
 use sidebar::SidebarResize;
 
 /// Horizontal padding around the page (32px on each side).
@@ -44,9 +46,13 @@ const POPUP_ICON: f32 = 15.0;
 /// Vertical padding that keeps the popup button square around its icon.
 const POPUP_BUTTON_PAD: f32 = 5.5;
 /// Estimated popup width, for placing it on the page.
-const POPUP_WIDTH: f32 = 70.4;
+const POPUP_WIDTH: f32 = 226.0;
 /// Estimated popup height, for placing it on the page.
-const POPUP_HEIGHT: f32 = 33.0;
+const POPUP_HEIGHT: f32 = 26.0;
+/// Hit box of one highlight color in the selection popup.
+const POPUP_SWATCH: f32 = 22.0;
+/// The colored dot drawn inside a swatch.
+const POPUP_DOT: f32 = 14.0;
 
 impl GenesisApp {
     pub(crate) fn render_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -58,13 +64,38 @@ impl GenesisApp {
         let tiles = reader.tiles.clone();
         let spans: Vec<(f32, f32)> = reader.layout.spans().collect();
         let text = reader.text.clone();
-        let selection = reader.selection.map(|selection| {
-            let (start, end) = selection.range();
-            GlyphRange::new(start, end)
-        });
+        let selection_bounds = reader.selection.map(|selection| selection.range());
+        let selection = selection_bounds.map(|(start, end)| GlyphRange::new(start, end));
         let selection_head = reader.selection.map(|selection| selection.head);
         let selecting = reader.selecting;
+        let highlight_marks: Vec<HighlightMark> = reader
+            .highlights
+            .iter()
+            .filter(|highlight| highlight.page == page)
+            .map(|highlight| HighlightMark {
+                range: GlyphRange::new(highlight.start, highlight.end),
+                color: highlight.color,
+            })
+            .collect();
+        // A swatch is ringed only when this color already covers the whole
+        // selection, which is the click that removes it. A mere overlap
+        // recolors or extends, so it must not offer removal.
+        let active_colors: Vec<HighlightColor> = HighlightColor::ALL
+            .into_iter()
+            .filter(|color| {
+                selection_bounds.is_some_and(|(start, end)| {
+                    let ranges: Vec<(usize, usize)> = reader
+                        .highlights
+                        .iter()
+                        .filter(|highlight| highlight.page == page && highlight.color == *color)
+                        .map(|highlight| (highlight.start, highlight.end))
+                        .collect();
+                    ranges_cover(&ranges, start, end)
+                })
+            })
+            .collect();
         let marks = PageMarks {
+            highlights: highlight_marks,
             selection,
             matches: reader
                 .find
@@ -201,6 +232,15 @@ impl GenesisApp {
                     (glyph.rect.bottom_right_y * display.height + GAP)
                         .min((display.height - POPUP_HEIGHT - 8.0).max(8.0))
                 };
+                let mut swatches = Vec::new();
+                for (index, color) in HighlightColor::ALL.into_iter().enumerate() {
+                    swatches.push(self.highlight_swatch(
+                        index,
+                        color,
+                        active_colors.contains(&color),
+                        cx,
+                    ));
+                }
                 page_column = page_column.child(
                     div()
                         .absolute()
@@ -227,7 +267,8 @@ impl GenesisApp {
                                     t!("reader.explain_selection"),
                                     Self::on_explain_popup_click,
                                     cx,
-                                )),
+                                ))
+                                .child(div().flex().items_center().gap_0p5().children(swatches)),
                         ),
                 );
             }
@@ -352,6 +393,52 @@ impl GenesisApp {
             .on_click(cx.listener(handler))
     }
 
+    /// One color choice in the selection popup: a colored dot, ringed when
+    /// that color already covers the whole selection.
+    fn highlight_swatch(
+        &self,
+        index: usize,
+        color: HighlightColor,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let name = highlight_label(color);
+        let label: SharedString = if active {
+            t!("reader.highlight_remove", color = name)
+        } else {
+            t!("reader.highlight_apply", color = name)
+        }
+        .into_owned()
+        .into();
+        let dot = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(POPUP_DOT + 4.0))
+            .rounded_full()
+            .cursor_pointer()
+            .when(active, |this| this.border_1().border_color(theme::ink()))
+            .child(
+                div()
+                    .size(px(POPUP_DOT))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(theme::highlight_swatch(color)),
+            );
+        button(("highlight-swatch", index))
+            .ghost()
+            .cursor_pointer()
+            .tooltip(label.clone())
+            .accessibility_label(label)
+            .with_size(px(POPUP_SWATCH))
+            .p_0()
+            .rounded_full()
+            .child(dot)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                this.toggle_highlight(color, cx);
+            }))
+    }
+
     fn find_bar(&mut self, cx: &mut Context<Self>) -> Div {
         let Some(find) = self.reader.as_ref().and_then(|reader| reader.find.as_ref()) else {
             return div();
@@ -424,4 +511,19 @@ impl GenesisApp {
                     .on_click(cx.listener(|this, _, _, cx| this.close_find(cx))),
             )
     }
+}
+
+/// The name of a highlight color, for tooltips and accessibility labels.
+fn highlight_label(color: HighlightColor) -> SharedString {
+    match color {
+        HighlightColor::Red => t!("reader.color_red"),
+        HighlightColor::Orange => t!("reader.color_orange"),
+        HighlightColor::Yellow => t!("reader.color_yellow"),
+        HighlightColor::Green => t!("reader.color_green"),
+        HighlightColor::Blue => t!("reader.color_blue"),
+        HighlightColor::Purple => t!("reader.color_purple"),
+        HighlightColor::Gray => t!("reader.color_gray"),
+    }
+    .into_owned()
+    .into()
 }

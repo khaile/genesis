@@ -6,6 +6,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use genesis_core::db::HighlightColor;
 use gpui_kit::{
     App, FontWeight, Hsla, Rems, Rgba, SharedString,
     component::{Theme, ThemeMode},
@@ -201,6 +202,37 @@ pub fn accent_soft(alpha: f32) -> Hsla {
     hsla.opacity(alpha)
 }
 
+/// The full-strength color of a highlight.
+fn highlight_rgb(color: HighlightColor) -> Rgba {
+    match color {
+        HighlightColor::Red => rgb(0xee2c22),
+        HighlightColor::Orange => rgb(0xef8600),
+        HighlightColor::Yellow => rgb(0xefbd00),
+        HighlightColor::Green => rgb(0x19bc32),
+        HighlightColor::Blue => rgb(0x006bee),
+        HighlightColor::Purple => rgb(0x9643c0),
+        HighlightColor::Gray => rgb(0x7b7b80),
+    }
+}
+
+/// A highlight painted over a page: the palette color, translucent enough to
+/// keep the text readable. Dark pages take a little more of it.
+#[must_use]
+pub fn highlight(color: HighlightColor) -> Hsla {
+    let alpha = match mode() {
+        Mode::Light => 0.32,
+        Mode::Dark => 0.42,
+    };
+    let hsla: Hsla = highlight_rgb(color).into();
+    hsla.opacity(alpha)
+}
+
+/// A highlight swatch at full strength, for the selection popup.
+#[must_use]
+pub fn highlight_swatch(color: HighlightColor) -> Rgba {
+    highlight_rgb(color)
+}
+
 /// Hairline borders.
 #[must_use]
 pub fn border() -> Hsla {
@@ -330,7 +362,9 @@ fn apply_palette(theme: &mut Theme) {
 
     colors.muted = canvas;
     colors.muted_foreground = muted;
-    colors.accent = surface;
+    // Hover and selected tint for menu items, ghost buttons and list rows:
+    // the same gray a selected control fills with, so hovers match focus.
+    colors.accent = canvas;
     colors.accent_foreground = ink;
 
     colors.button = surface;
