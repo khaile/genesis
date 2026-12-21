@@ -39,7 +39,7 @@ Runs on macOS and Linux, on both x86_64 and arm64.
 Prebuilt releases are available for macOS and Linux (x86_64 and arm64):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/khaile/genesis/main/install.sh | sh
+curl -fsSL https://genesis.khaile.dev/install.sh | sh
 ```
 
 On macOS this puts `Genesis.app` in `/Applications` (or `~/Applications`); on
@@ -105,8 +105,6 @@ export HF_BUCKET=namespace/bucket
 export HF_S3_ACCESS_KEY=HFAK...
 export HF_S3_SECRET_KEY=...
 ```
-
-![Settings](assets/docs/settings.png)
 
 ## Where your data lives
 
