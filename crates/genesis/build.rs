@@ -3,13 +3,24 @@
 //! `GENESIS_COMMIT` can be set by packaging to describe a release exactly;
 //! otherwise the commit comes from the checkout, when there is one.
 
-use std::{env, path::Path, process::Command};
+use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-env-changed=GENESIS_COMMIT");
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/refs");
-    println!("cargo:rerun-if-changed=.git/packed-refs");
+    if let Some(root) = repo_root() {
+        println!(
+            "cargo:rerun-if-changed={}",
+            root.join(".git/HEAD").display()
+        );
+        println!(
+            "cargo:rerun-if-changed={}",
+            root.join(".git/refs").display()
+        );
+        println!(
+            "cargo:rerun-if-changed={}",
+            root.join(".git/packed-refs").display()
+        );
+    }
 
     let commit = env::var("GENESIS_COMMIT")
         .ok()
@@ -20,12 +31,25 @@ fn main() {
     println!("cargo:rustc-env=GENESIS_COMMIT={commit}");
 }
 
+/// Workspace root, which holds `.git`. The package lives under `crates/`.
+fn repo_root() -> Option<PathBuf> {
+    let mut dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").ok()?);
+    loop {
+        if dir.join(".git").exists() {
+            return Some(dir);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
 /// The short hash of the checked-out commit, if this is a git checkout.
 fn git_commit() -> Option<String> {
-    if !Path::new(".git").exists() {
-        return None;
-    }
+    let root = repo_root()?;
     let output = Command::new("git")
+        .args(["-C"])
+        .arg(&root)
         .args(["rev-parse", "--short=12", "HEAD"])
         .output()
         .ok()?;

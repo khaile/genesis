@@ -28,7 +28,7 @@ use genesis_core::{
 };
 use genesis_pdf::{
     page_layout::{DEFAULT_ASPECT, PageLayout},
-    pdf::{MAX_RENDER_WIDTH, PdfEvents, PdfRenderer, RenderOutcome, SearchMatch},
+    pdf::{MAX_RENDER_WIDTH, PageTone, PdfEvents, PdfRenderer, RenderOutcome, SearchMatch},
     text_flow::{TextFlow, inferred_break},
     text_layer::{PageRect, TextGlyph},
     thumbnails::ThumbnailEvents,
@@ -498,6 +498,17 @@ impl GenesisApp {
     /// The interface scale: every design length multiplies by it.
     pub(crate) fn text_scale(&self) -> f32 {
         self.font.scale()
+    }
+
+    /// How rasterized pages tone for the active theme.
+    pub(crate) fn page_tone(&self) -> PageTone {
+        match crate::theme::mode() {
+            crate::theme::Mode::Light => PageTone::Natural,
+            crate::theme::Mode::Dark => PageTone::Recolor {
+                background: [0x1c, 0x1a, 0x17],
+                ink: [0xeb, 0xe5, 0xd8],
+            },
+        }
     }
 
     /// Increase or decrease the interface font size, previewing immediately.
@@ -1018,10 +1029,12 @@ impl GenesisApp {
         }
         let (doc_id, generation, page) =
             (reader.document.id.clone(), reader.generation, reader.page);
-        self.renderer.viewport(&doc_id, page, width, first, last);
+        let tone = self.page_tone();
+        self.renderer
+            .viewport(&doc_id, page, width, first, last, tone);
         for index in requests {
             self.renderer
-                .render(&doc_id, generation, page, width, index);
+                .render(&doc_id, generation, page, width, index, tone);
         }
     }
 
@@ -1070,12 +1083,14 @@ impl GenesisApp {
                 tile,
                 text,
                 elapsed_ms,
+                tone,
             } => {
                 let matches = self.reader.as_ref().is_some_and(|reader| {
                     reader.document.id == doc_id
                         && reader.generation == generation
                         && reader.page == page
                         && reader.requested_width == width
+                        && tone == self.page_tone()
                 });
                 if matches
                     && let Some(reader) = self.reader.as_mut()
@@ -1308,7 +1323,7 @@ impl GenesisApp {
         self.view = View::Library;
         self.reader = None;
         // Drop any queued page rasterization for the document being closed.
-        self.renderer.viewport("", 0, 0, 1, 0);
+        self.renderer.viewport("", 0, 0, 1, 0, PageTone::Natural);
         self.dialog = None;
         if from_reader {
             self.library_view.reload_at_first_page();
@@ -2286,10 +2301,12 @@ impl GenesisApp {
                     reader.requested_tiles.extend(requests.iter().copied());
                     reader.loading = true;
                 }
-                self.renderer.viewport(&doc_id, page, width, first, last);
+                let tone = self.page_tone();
+                self.renderer
+                    .viewport(&doc_id, page, width, first, last, tone);
                 for index in requests {
                     self.renderer
-                        .render(&doc_id, generation, page, width, index);
+                        .render(&doc_id, generation, page, width, index, tone);
                 }
             }
         }

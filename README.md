@@ -6,7 +6,8 @@
 
 A quiet, local-first PDF reader built with [Rune](https://github.com/anomalyco/rune),
 SQLite, and optional Hugging Face Storage Bucket sync.
-macOS and Linux, on x86_64 and arm64.
+
+Runs on macOS and Linux, on both x86_64 and arm64.
 
 ![reader-screen](assets/docs/reader-screen.png)
 
@@ -18,8 +19,9 @@ macOS and Linux, on x86_64 and arm64.
   (pure Rust), page navigation, zoom, fit-to-width and full screen.
 - **Resume where you left off** – page and zoom are saved per document and
   shown as progress in the library.
-- **Contents, bookmarks, text selection** – the PDF outline in a sidebar,
-  `b` / `m` for bookmarks, drag to select text and `⌘C` to copy.
+- **Contents, bookmarks, highlights, text selection** – the PDF outline in a
+  sidebar, `b`/`m` for bookmarks, drag to select text, highlight it in seven
+  colors, and `⌘C` to copy.
 - **Explain a passage** – select text and ask any OpenAI-compatible model
   (llama.cpp, Ollama, LM Studio, or a hosted API) to explain it inline.
   Thinking, reasoning effort, and sampling parameters are configurable in
@@ -29,7 +31,7 @@ macOS and Linux, on x86_64 and arm64.
   (for example [hf-mount](https://github.com/huggingface/hf-mount)) to skip the
   network round trips, with optional auto sync at launch and every five minutes.
 - **In-app updates** – check for a newer GitHub release from **Genesis →
-  Check for Updates…** (or the About dialog), download and verify it, install
+  Check for Updates…**, download and verify it, install
   it in place, and restart.
 
 ## Install
@@ -37,7 +39,7 @@ macOS and Linux, on x86_64 and arm64.
 Prebuilt releases are available for macOS and Linux (x86_64 and arm64):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/khaile/genesis/main/install.sh | sh
+curl -fsSL https://genesis.khaile.dev/install.sh | sh
 ```
 
 On macOS this puts `Genesis.app` in `/Applications` (or `~/Applications`); on
@@ -59,8 +61,7 @@ Requires Rust 1.88 or newer.
 
 The project is a Cargo workspace:
 
-- `genesis` (repository root) – the binary entry point that wires services
-  together.
+- `crates/genesis` – the binary entry point that wires services together.
 - `crates/genesis-ui` – the Rune application layer: views, theme, fonts, and
   shared UI state.
 - `crates/genesis-core` – documents, library state, preferences, bucket sync,
@@ -103,8 +104,6 @@ export HF_BUCKET=namespace/bucket
 export HF_S3_ACCESS_KEY=HFAK...
 export HF_S3_SECRET_KEY=...
 ```
-
-![Settings](assets/docs/settings.png)
 
 ## Where your data lives
 

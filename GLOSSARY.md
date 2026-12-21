@@ -11,6 +11,7 @@ Domain language for Genesis. Use these terms in code, reviews, and design notes.
 - **Settings modal**: The preferences editor, shown over the current page (library or reader) so closing it returns to the same reading position.
 - **Reading state**: The last page and zoom for a document.
 - **Bookmark**: A saved page in a document.
+- **Highlight**: A colored glyph range on one page, stored with the passage's text. Picking a color that already covers the whole selection removes those highlights. Any other pick recolors only the selected glyphs; the rest of an overlapping highlight stays.
 - **Contents**: The PDF outline (table of contents).
 - **Cover**: The cached first-page thumbnail for a document.
 - **Bucket**: A Hugging Face Storage Bucket that stores PDFs, reached through the S3 protocol or through a local mount of the bucket.

@@ -14,7 +14,10 @@ use tokio::sync::mpsc as async_mpsc;
 
 use crate::{
     config::BucketConfig,
-    db::{Bookmark, Db, Document, LibraryEntry, ReadingState},
+    db::{
+        Bookmark, Db, Document, Highlight, HighlightChange, HighlightColor, LibraryEntry,
+        ReadingState,
+    },
     import::{import_pdf_file, normalize_document_name},
     message::Message,
 };
@@ -397,6 +400,28 @@ impl Library {
     /// Remove a page bookmark.
     pub fn remove_bookmark(&self, document_id: &str, page: u32) -> Result<()> {
         self.core.db.remove_bookmark(document_id, page)
+    }
+
+    /// A document's highlights, ordered by page and position.
+    pub fn highlights(&self, document_id: &str) -> Result<Vec<Highlight>> {
+        self.core.db.highlights(document_id)
+    }
+
+    /// Add, recolor, or remove a highlight over a glyph range; returns what
+    /// happened so the caller can report it. `text_for` supplies the passage
+    /// of each range written, including a piece trimmed off an old highlight.
+    pub fn toggle_highlight(
+        &self,
+        document_id: &str,
+        page: u32,
+        start: usize,
+        end: usize,
+        color: HighlightColor,
+        text_for: impl Fn(usize, usize) -> String,
+    ) -> Result<HighlightChange> {
+        self.core
+            .db
+            .toggle_highlight(document_id, page, start, end, color, text_for)
     }
 
     /// Where a document's cached cover thumbnail lives.

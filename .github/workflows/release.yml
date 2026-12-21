@@ -58,7 +58,7 @@ jobs:
           done
           iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
-          sed -e "s/__VERSION__/${VERSION}/g" packaging/Info.plist \
+          sed -e "s/__VERSION__/${VERSION}/g" packages/Info.plist \
             > "$APP/Contents/Info.plist"
 
           codesign --force --deep --sign - "$APP"
@@ -109,13 +109,13 @@ jobs:
                    "dist/$NAME/share/metainfo"
           install -Dm755 target/release/genesis "dist/$NAME/genesis"
           cp README.md LICENSE "dist/$NAME/"
-          cp packaging/io.github.khaile.genesis.desktop "dist/$NAME/share/applications/"
+          cp packages/io.github.khaile.genesis.desktop "dist/$NAME/share/applications/"
           cp assets/logo/genesis-icon-256.png \
             "dist/$NAME/share/icons/hicolor/256x256/apps/genesis.png"
           sed -e "s|<release version=\"[^\"]*\" date=\"[^\"]*\"/>|<release version=\"${VERSION}\" date=\"$(date -u +%F)\"/>|" \
-            packaging/io.github.khaile.genesis.appdata.xml \
+            packages/io.github.khaile.genesis.appdata.xml \
             > "dist/$NAME/share/metainfo/io.github.khaile.genesis.appdata.xml"
-          install -Dm755 packaging/install.sh "dist/$NAME/install.sh"
+          install -Dm755 packages/install.sh "dist/$NAME/install.sh"
           tar -czf "dist/$NAME.tar.gz" -C dist "$NAME"
 
       - name: Package AppImage
@@ -128,14 +128,14 @@ jobs:
                    "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
                    "$APPDIR/usr/share/metainfo"
           install -Dm755 target/release/genesis "$APPDIR/usr/bin/genesis"
-          install -Dm755 packaging/AppRun "$APPDIR/AppRun"
-          cp packaging/io.github.khaile.genesis.desktop "$APPDIR/io.github.khaile.genesis.desktop"
-          cp packaging/io.github.khaile.genesis.desktop "$APPDIR/usr/share/applications/"
+          install -Dm755 packages/AppRun "$APPDIR/AppRun"
+          cp packages/io.github.khaile.genesis.desktop "$APPDIR/io.github.khaile.genesis.desktop"
+          cp packages/io.github.khaile.genesis.desktop "$APPDIR/usr/share/applications/"
           cp assets/logo/genesis-icon-256.png "$APPDIR/genesis.png"
           cp assets/logo/genesis-icon-256.png \
             "$APPDIR/usr/share/icons/hicolor/256x256/apps/genesis.png"
           sed -e "s|<release version=\"[^\"]*\" date=\"[^\"]*\"/>|<release version=\"${VERSION}\" date=\"$(date -u +%F)\"/>|" \
-            packaging/io.github.khaile.genesis.appdata.xml \
+            packages/io.github.khaile.genesis.appdata.xml \
             > "$APPDIR/usr/share/metainfo/io.github.khaile.genesis.appdata.xml"
 
           case "${{ matrix.arch }}" in
