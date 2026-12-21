@@ -271,7 +271,7 @@ impl GenesisApp {
                 let id = rename_id.clone();
                 let label = t!("library.rename_file").into_owned();
                 menu = menu.item(
-                    PopupMenuItem::element(menu_row(IconName::Pencil, label.clone()))
+                    PopupMenuItem::element(menu_row(IconName::Pencil, label.clone(), false))
                         .accessibility_label(label)
                         .on_click(move |_, window, cx| {
                             rename_app.update(cx, |this, cx| {
@@ -284,7 +284,7 @@ impl GenesisApp {
             let id = reveal_id.clone();
             let label = t!("library.show_on_device").into_owned();
             menu = menu.item(
-                PopupMenuItem::element(menu_row(IconName::LocateFixed, label.clone()))
+                PopupMenuItem::element(menu_row(IconName::LocateFixed, label.clone(), false))
                     .accessibility_label(label)
                     .on_click(move |_, _, cx| {
                         reveal_app.update(cx, |this, cx| this.show_document_on_disk(&id, cx));
@@ -295,7 +295,7 @@ impl GenesisApp {
                 let id = remove_id.clone();
                 let label = t!("library.remove_from_library").into_owned();
                 menu = menu.item(
-                    PopupMenuItem::element(menu_row(IconName::Trash, label.clone()))
+                    PopupMenuItem::element(menu_row(IconName::Trash, label.clone(), true))
                         .accessibility_label(label)
                         .on_click(move |_, window, cx| {
                             remove_app.update(cx, |this, cx| {
@@ -537,20 +537,32 @@ impl GenesisApp {
                         )),
                     )
                     .when(belongs_here, |this| {
+                        let label: SharedString =
+                            t!("library.remove_from_library").into_owned().into();
                         this.child(
-                            icon_button(
-                                format!("remove-{document_id}"),
-                                IconName::Trash,
-                                t!("library.remove_from_library"),
-                            )
-                            .ghost()
-                            .small()
-                            .on_click(cx.listener(
-                                move |this, _: &ClickEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    this.confirm_remove_document(document_id.clone(), window, cx);
-                                },
-                            )),
+                            button(format!("remove-{document_id}"))
+                                .tooltip(label.clone())
+                                .accessibility_label(label)
+                                .ghost()
+                                .small()
+                                // Color the icon itself so the ghost hover
+                                // (which recolors the button's text) leaves
+                                // it danger red.
+                                .child(
+                                    Icon::new(IconName::Trash)
+                                        .small()
+                                        .text_color(theme::danger()),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.confirm_remove_document(
+                                            document_id.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
                         )
                     }),
             )
@@ -864,6 +876,7 @@ fn pdf_file_icon() -> Div {
 fn menu_row(
     icon: IconName,
     label: impl Into<SharedString>,
+    danger: bool,
 ) -> impl Fn(&mut Window, &mut App) -> AnyElement + 'static {
     let label: SharedString = label.into();
     move |_, _| {
@@ -873,6 +886,7 @@ fn menu_row(
             .items_center()
             .gap_1()
             .min_w(px(0.))
+            .when(danger, |this| this.text_color(theme::danger()))
             .child(Icon::new(icon).xsmall().cursor_pointer())
             .child(
                 div()

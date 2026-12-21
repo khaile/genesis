@@ -45,10 +45,12 @@ const POPUP_BUTTON: f32 = 26.0;
 const POPUP_ICON: f32 = 15.0;
 /// Vertical padding that keeps the popup button square around its icon.
 const POPUP_BUTTON_PAD: f32 = 5.5;
+/// Padding between the popup buttons and the wrapper behind them.
+const POPUP_PAD: f32 = 4.0;
 /// Estimated popup width, for placing it on the page.
-const POPUP_WIDTH: f32 = 226.0;
+const POPUP_WIDTH: f32 = 226.0 + POPUP_PAD * 2.0;
 /// Estimated popup height, for placing it on the page.
-const POPUP_HEIGHT: f32 = 26.0;
+const POPUP_HEIGHT: f32 = 26.0 + POPUP_PAD * 2.0;
 /// Hit box of one highlight color in the selection popup.
 const POPUP_SWATCH: f32 = 22.0;
 /// The colored dot drawn inside a swatch.
@@ -254,6 +256,12 @@ impl GenesisApp {
                                 .flex()
                                 .items_center()
                                 .gap_1()
+                                .p(px(POPUP_PAD))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(theme::border())
+                                .bg(theme::surface())
+                                .shadow_lg()
                                 .child(self.popup_button(
                                     "copy-selection-popup",
                                     IconName::Copy,
