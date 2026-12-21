@@ -322,11 +322,6 @@ impl GenesisApp {
                                 app.show_document_on_disk(&reveal_id)
                             },
                         ),
-                    )
-                    .child(
-                        text("›")
-                            .font(theme::body(scale, 14.0, theme::WEIGHT_REGULAR))
-                            .color(theme::faint()),
                     ),
             )
     }
