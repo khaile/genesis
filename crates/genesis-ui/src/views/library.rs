@@ -15,14 +15,13 @@ use crate::{
 impl GenesisApp {
     pub(crate) fn library_view_el(&self) -> El {
         let scale = self.text_scale();
-        let syncing = self.sync_running;
         let has_bucket = self.bucket_config.has_target();
 
         let mut page = col()
             .key("library")
             .grow(1.0)
             .min_h(0.0)
-            .child(self.library_header(syncing));
+            .child(self.library_header());
 
         if self.library_view.has_entries() || !self.library_view.query().is_empty() {
             page = page.child(self.library_search_bar());
@@ -116,7 +115,7 @@ impl GenesisApp {
             )
     }
 
-    fn library_header(&self, syncing: bool) -> El {
+    fn library_header(&self) -> El {
         let scale = self.text_scale();
         let title_row = row().center_y().gap(theme::rem(scale, 12.0)).child(
             text(brand::DISPLAY_NAME)
@@ -141,7 +140,7 @@ impl GenesisApp {
                 })
         };
 
-        let mut actions = row()
+        let actions = row()
             .center_y()
             .gap(theme::rem(scale, 8.0))
             .child(layout_button(
@@ -157,38 +156,7 @@ impl GenesisApp {
                 "Gallery view",
                 layout == LibraryLayout::Gallery,
                 LibraryLayout::Gallery,
-            ))
-            .child(
-                components::button("library-open", "Open PDF", ButtonKind::Ghost, scale)
-                    .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| app.pick_pdf(tx)),
-            )
-            .child(
-                components::button(
-                    "library-sync",
-                    if syncing { "Syncing…" } else { "Sync bucket" },
-                    ButtonKind::Ghost,
-                    scale,
-                )
-                .opacity(if syncing { 0.5 } else { 1.0 })
-                .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| app.start_sync(tx)),
-            )
-            .child(
-                components::button("library-settings", "Settings", ButtonKind::Ghost, scale)
-                    .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| app.open_settings(tx)),
-            );
-        // The menu bar is macOS-only, so other platforms keep a button.
-        if !cfg!(target_os = "macos") {
-            actions = actions.child(
-                components::icon_button(
-                    "library-about",
-                    "ⓘ",
-                    format!("About {}", brand::DISPLAY_NAME),
-                    ButtonKind::Ghost,
-                    scale,
-                )
-                .on_press(|app: &mut GenesisApp, _: &mut rune::Tx| app.show_about()),
-            );
-        }
+            ));
 
         row()
             .key("library-header")
