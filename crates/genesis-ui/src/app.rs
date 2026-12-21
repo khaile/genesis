@@ -21,7 +21,7 @@ use crate::{
 };
 use genesis_core::{
     config::BucketConfig,
-    db::{Bookmark, Document},
+    db::{Bookmark, Document, Highlight, HighlightChange, HighlightColor, ranges_cover},
     library::{Library, LibraryEvent, LibraryEvents},
     llm::LlmConfig,
     preferences::Preferences,
@@ -327,6 +327,8 @@ pub(crate) struct ReaderState {
     pub selection: Option<SelectionState>,
     /// The explanation card, if one was asked for on this document.
     pub explain: Option<ExplainState>,
+    /// Colored highlights on this document's pages.
+    pub highlights: Vec<Highlight>,
     /// Scroll position feedback shared with the page viewport.
     pub scroll: Rc<RefCell<ScrollSignal>>,
     /// The tile range last acted on, so scroll bookkeeping only rebuilds on change.
@@ -443,7 +445,8 @@ impl GenesisApp {
             library_events,
             build,
         } = services;
-        let (library_view, thumbnail_events) = LibraryView::start(library.clone());
+        let (mut library_view, thumbnail_events) = LibraryView::start(library.clone());
+        library_view.set_layout(crate::library_view::LibraryLayout::load(&prefs));
         let (renderer, render_events) = PdfRenderer::start();
         Self::spawn_render_pump(handle.clone(), render_events);
         Self::spawn_library_pump(handle.clone(), library_events);
@@ -457,7 +460,7 @@ impl GenesisApp {
         let auto_update = crate::update::load_auto_update(&prefs);
         let update = UpdateController::new(build);
 
-        let app = Self {
+        let mut app = Self {
             library,
             prefs,
             library_view,
@@ -488,6 +491,7 @@ impl GenesisApp {
             llm_test_sequence: 0,
             explain_sequence: 0,
         };
+        app.refresh_library_page_size();
         app.schedule_auto_sync();
         if app.auto_update {
             app.schedule_update_check(Duration::from_secs(2));
@@ -866,6 +870,7 @@ impl GenesisApp {
         let bookmarks = self.library.bookmarks(&document.id).unwrap_or_default();
         let generation = self.next_generation();
         self.renderer.open(&document.id, path, generation);
+        let highlights = self.library.highlights(&document.id).unwrap_or_default();
         self.reader = Some(ReaderState {
             document,
             page,
@@ -895,6 +900,7 @@ impl GenesisApp {
             find: None,
             selection: None,
             explain: None,
+            highlights,
             scroll: Rc::new(RefCell::new(ScrollSignal::default())),
             last_visible_range: None,
             viewport: [0.0, 0.0],
@@ -1181,6 +1187,7 @@ impl GenesisApp {
             return;
         }
         self.window_width = width;
+        self.refresh_library_page_size();
         if self.view == View::Reader {
             let Some(reader) = self.reader.as_ref() else {
                 return;
@@ -1203,7 +1210,76 @@ impl GenesisApp {
     pub(crate) fn set_window_height(&mut self, height: f32) {
         if (self.window_height - height).abs() >= 0.5 {
             self.window_height = height;
+            self.refresh_library_page_size();
         }
+    }
+
+    /// Size a library page to the window: a fixed list page, or as many
+    /// gallery cards as fit.
+    pub(crate) fn refresh_library_page_size(&mut self) {
+        use crate::library_view::{LibraryLayout, PAGE_SIZE};
+        let size = match self.library_view.layout() {
+            LibraryLayout::List => PAGE_SIZE,
+            LibraryLayout::Gallery => {
+                crate::views::library::gallery_page_size(self.window_width, self.window_height)
+            }
+        };
+        self.library_view.set_page_size(size);
+    }
+
+    /// Switch the library between the list and the cover gallery.
+    pub(crate) fn set_library_layout(
+        &mut self,
+        layout: crate::library_view::LibraryLayout,
+        tx: &mut Tx,
+    ) {
+        if self.library_view.layout() == layout {
+            return;
+        }
+        self.library_view.set_layout(layout);
+        let _ = layout.save(&self.prefs);
+        self.refresh_library_page_size();
+        tx.request_poll();
+    }
+
+    /// Open the actions menu of one library document.
+    pub(crate) fn open_document_menu(&mut self, document_id: &str, tx: &mut Tx) {
+        let Some(entry) = self
+            .library_view
+            .rows()
+            .iter()
+            .find(|entry| entry.document.id == document_id)
+        else {
+            return;
+        };
+        let document = entry.document.clone();
+        let belongs_here = !self.bucket_config.has_target()
+            || document
+                .bucket
+                .as_deref()
+                .is_none_or(|bucket| bucket == self.bucket_config.scope_id());
+        let mut menu = rune::PopupMenu::new();
+        if belongs_here {
+            menu = menu.item(rune::PopupItem::new("rename", "Rename File"));
+        }
+        menu = menu.item(rune::PopupItem::new("reveal", "Show file on this device"));
+        if belongs_here {
+            menu = menu.item(rune::PopupItem::new("remove", "Remove from library"));
+        }
+        let anchor = format!("menu-{document_id}");
+        tx.popup_menu(
+            menu,
+            anchor,
+            move |app: &mut GenesisApp, picked: Option<&str>, tx: &mut Tx| {
+                match picked {
+                    Some("rename") => app.confirm_rename_document(&document.id),
+                    Some("reveal") => app.show_document_on_disk(&document.id),
+                    Some("remove") => app.confirm_remove_document(&document.id),
+                    _ => {}
+                }
+                tx.request_poll();
+            },
+        );
     }
 
     // ------------------------------------------------------------------
@@ -2183,6 +2259,100 @@ impl GenesisApp {
             reader.explain = None;
         }
         tx.request_poll();
+    }
+
+    /// Apply `color` to the selected passage, or remove the highlight when
+    /// that color already covers the whole selection.
+    pub(crate) fn toggle_highlight(&mut self, color: HighlightColor, tx: &mut Tx) {
+        let Some((document_id, page, start, end, glyphs)) =
+            self.reader.as_ref().and_then(|reader| {
+                let selection = reader.selection.as_ref()?;
+                let (start, end) = {
+                    let layer = reader.layer.as_ref()?;
+                    layer.glyphs_in(selection.range.clone())?
+                };
+                let text = TextFlow::new(&reader.text).text(start, end);
+                if text.trim().is_empty() {
+                    return None;
+                }
+                Some((
+                    reader.document.id.clone(),
+                    reader.page,
+                    start,
+                    end,
+                    reader.text.clone(),
+                ))
+            })
+        else {
+            return;
+        };
+        let outcome = self.library.toggle_highlight(
+            &document_id,
+            page,
+            start,
+            end,
+            color,
+            move |start, end| TextFlow::new(&glyphs).text(start, end),
+        );
+        match outcome {
+            Ok(change) => {
+                self.reload_highlights();
+                if let Some(reader) = self.reader.as_mut() {
+                    reader.selection = None;
+                }
+                let (message, kind) = match change {
+                    HighlightChange::Added(_) => {
+                        ("Highlighted the selection.", StatusKind::Success)
+                    }
+                    HighlightChange::Removed(_) => ("Highlight removed.", StatusKind::Info),
+                };
+                self.set_status(message, kind, tx);
+            }
+            Err(error) => self.set_status(
+                format!("Could not update the highlight: {error}"),
+                StatusKind::Error,
+                tx,
+            ),
+        }
+    }
+
+    /// Re-read the open document's highlights after a change.
+    pub(crate) fn reload_highlights(&mut self) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        reader.highlights = self
+            .library
+            .highlights(&reader.document.id)
+            .unwrap_or_default();
+    }
+
+    /// Colors that already cover the whole selection, for ringed swatches.
+    pub(crate) fn selection_cover_colors(&self) -> Vec<HighlightColor> {
+        let Some(reader) = self.reader.as_ref() else {
+            return Vec::new();
+        };
+        let Some(selection) = reader.selection.as_ref() else {
+            return Vec::new();
+        };
+        let Some(layer) = reader.layer.as_ref() else {
+            return Vec::new();
+        };
+        let Some((start, end)) = layer.glyphs_in(selection.range.clone()) else {
+            return Vec::new();
+        };
+        HighlightColor::ALL
+            .into_iter()
+            .filter(|color| {
+                let ranges: Vec<(usize, usize)> = reader
+                    .highlights
+                    .iter()
+                    .filter(|highlight| highlight.page == reader.page && highlight.color == *color)
+                    .map(|highlight| (highlight.start, highlight.end))
+                    .collect();
+                ranges_cover(&ranges, start, end)
+            })
+            .collect()
     }
 
     // ------------------------------------------------------------------

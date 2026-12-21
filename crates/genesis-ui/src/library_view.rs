@@ -9,13 +9,60 @@ use std::{
     path::PathBuf,
 };
 
+use anyhow::Result;
 use rune::Pixels;
 
-use genesis_core::{db::LibraryEntry, library::Library};
+use genesis_core::{db::LibraryEntry, library::Library, preferences::Preferences};
 use genesis_pdf::thumbnails::{Thumbnail, ThumbnailEvents, ThumbnailService};
 
-/// Documents shown on one library page.
-const PAGE_SIZE: usize = 10;
+/// Documents shown on one library page in the list.
+pub(crate) const PAGE_SIZE: usize = 10;
+/// Preference key for the library layout.
+const KEY_LAYOUT: &str = "ui.library_layout";
+
+/// How the library shows documents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LibraryLayout {
+    /// One document per row, with its details.
+    #[default]
+    List,
+    /// Cover cards in a wrapping grid.
+    Gallery,
+}
+
+impl LibraryLayout {
+    /// The stored spelling of this layout.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Gallery => "gallery",
+        }
+    }
+
+    /// Parse a stored value, accepting either case; `None` when unknown.
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "list" => Some(Self::List),
+            "gallery" => Some(Self::Gallery),
+            _ => None,
+        }
+    }
+
+    /// Read the stored layout, falling back to the list.
+    pub(crate) fn load(prefs: &Preferences) -> Self {
+        prefs
+            .get(KEY_LAYOUT)
+            .ok()
+            .flatten()
+            .and_then(|value| Self::parse(&value))
+            .unwrap_or_default()
+    }
+
+    /// Persist this layout.
+    pub(crate) fn save(self, prefs: &Preferences) -> Result<()> {
+        prefs.set(KEY_LAYOUT, self.as_str())
+    }
+}
 
 /// Where the view reads documents and asks for covers.
 trait CoverSource {
@@ -51,6 +98,9 @@ pub(crate) struct LibraryView {
     rows: Vec<LibraryEntry>,
     query: String,
     page: usize,
+    /// Documents shown on one page; the gallery sizes it to the window.
+    page_size: usize,
+    layout: LibraryLayout,
     covers: HashMap<String, Pixels>,
     /// Covers requested from the worker and not delivered yet.
     requested: HashSet<String>,
@@ -72,6 +122,8 @@ impl LibraryView {
             rows: Vec::new(),
             query: String::new(),
             page: 0,
+            page_size: PAGE_SIZE,
+            layout: LibraryLayout::default(),
             covers: HashMap::new(),
             requested: HashSet::new(),
         }
@@ -96,13 +148,35 @@ impl LibraryView {
     }
 
     pub(crate) fn page_count(&self) -> usize {
-        self.rows.len().div_ceil(PAGE_SIZE).max(1)
+        self.rows.len().div_ceil(self.page_size).max(1)
+    }
+
+    /// Show `size` documents per page, keeping the page in range and the
+    /// visible covers requested.
+    pub(crate) fn set_page_size(&mut self, size: usize) {
+        let size = size.max(1);
+        if size == self.page_size {
+            return;
+        }
+        self.page_size = size;
+        self.page = self.page.min(self.page_count() - 1);
+        self.sync_covers();
+    }
+
+    /// How the library shows documents.
+    pub(crate) fn layout(&self) -> LibraryLayout {
+        self.layout
+    }
+
+    /// Switch the library between the list and the cover gallery.
+    pub(crate) fn set_layout(&mut self, layout: LibraryLayout) {
+        self.layout = layout;
     }
 
     /// Row indices `[start, end)` shown on the current page.
     pub(crate) fn page_bounds(&self) -> (usize, usize) {
-        let start = (self.page * PAGE_SIZE).min(self.rows.len());
-        let end = (start + PAGE_SIZE).min(self.rows.len());
+        let start = (self.page * self.page_size).min(self.rows.len());
+        let end = (start + self.page_size).min(self.rows.len());
         (start, end)
     }
 

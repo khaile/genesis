@@ -148,8 +148,9 @@ pub fn divider() -> El {
     el().w_full().h(1.0).fill(theme::border())
 }
 
-/// The thin footer shown at the bottom of every view.
-pub fn status_bar(app: &GenesisApp, hint: &str) -> El {
+/// The thin footer shown at the bottom of every view. `location` names the
+/// bucket or mounted folder in use, when one is configured.
+pub fn status_bar(app: &GenesisApp, hint: &str, location: Option<String>) -> El {
     let scale = app.text_scale();
     let (message, color) = match &app.status {
         Some(status) => (
@@ -176,6 +177,11 @@ pub fn status_bar(app: &GenesisApp, hint: &str) -> El {
             row()
                 .center_y()
                 .gap(theme::rem(scale, 8.0))
+                .children(location.map(|location| {
+                    text(location)
+                        .font(theme::body(scale, 11.5, theme::WEIGHT_REGULAR))
+                        .color(theme::faint())
+                }))
                 .child(
                     el().size(theme::rem(scale, 5.0), theme::rem(scale, 5.0))
                         .radius(theme::rem(scale, 2.5))

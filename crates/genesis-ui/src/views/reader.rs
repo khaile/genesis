@@ -73,6 +73,7 @@ impl GenesisApp {
             .child(components::status_bar(
                 self,
                 "← → pages · f fit · c contents · b bookmark · m bookmarks · e explain · ⌘F find · ⌘C copy · esc library",
+                None,
             ))
     }
 
@@ -95,10 +96,10 @@ impl GenesisApp {
             }
         };
 
+        let compact = self.window_width < 1000.0;
         row()
             .key("reader-toolbar")
             .center_y()
-            .justify_between()
             .h(theme::rem(scale, 56.0))
             .px(theme::rem(scale, 20.0))
             .border_sides([0.0, 0.0, 1.0, 0.0], theme::border())
@@ -113,36 +114,27 @@ impl GenesisApp {
                     )
                     .child(el().h(theme::rem(scale, 22.0)).w(1.0).fill(theme::border()))
                     .child(
-                        col()
-                            .gap(theme::rem(scale, 2.0))
-                            .max_w(theme::rem(scale, 300.0))
-                            .child(
-                                text(reader.document.title.clone())
-                                    .font(theme::serif(scale, 21.0, theme::WEIGHT_REGULAR))
-                                    .color(theme::ink())
-                                    .truncate(),
-                            )
-                            .child(components::eyebrow(
-                                reader.document.file_name.clone(),
-                                scale,
-                            )),
-                    )
-                    .child(el().h(theme::rem(scale, 22.0)).w(1.0).fill(theme::border()))
-                    .child(
-                        components::button("contents-toggle", "Contents", ButtonKind::Ghost, scale)
-                            .fill(if contents_shown {
-                                theme::accent_soft(0.14)
-                            } else {
-                                rune::Color::TRANSPARENT
-                            })
-                            .on_press(|app: &mut GenesisApp, tx: &mut Tx| {
-                                app.toggle_sidebar(SidebarTab::Contents, tx)
-                            }),
+                        components::button(
+                            "contents-toggle",
+                            if compact { "▤" } else { "Contents" },
+                            ButtonKind::Ghost,
+                            scale,
+                        )
+                        .fill(if contents_shown {
+                            theme::accent_soft(0.14)
+                        } else {
+                            rune::Color::TRANSPARENT
+                        })
+                        .on_press(|app: &mut GenesisApp, tx: &mut Tx| {
+                            app.toggle_sidebar(SidebarTab::Contents, tx)
+                        }),
                     )
                     .child(
                         components::button(
                             "bookmark-toggle",
-                            if is_bookmarked {
+                            if compact {
+                                "⚑"
+                            } else if is_bookmarked {
                                 "Bookmarked"
                             } else {
                                 "Bookmark"
@@ -156,6 +148,30 @@ impl GenesisApp {
                             rune::Color::TRANSPARENT
                         })
                         .on_press(|app: &mut GenesisApp, tx: &mut Tx| app.toggle_bookmark(tx)),
+                    ),
+            )
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .justify_center()
+                    .center_y()
+                    .px(theme::rem(scale, 16.0))
+                    .child(
+                        col()
+                            .gap(theme::rem(scale, 2.0))
+                            .min_w(0.0)
+                            .items_center()
+                            .child(
+                                text(reader.document.title.clone())
+                                    .font(theme::serif(scale, 21.0, theme::WEIGHT_REGULAR))
+                                    .color(theme::ink())
+                                    .truncate(),
+                            )
+                            .child(components::eyebrow(
+                                reader.document.file_name.clone(),
+                                scale,
+                            )),
                     ),
             )
             .child(
@@ -833,7 +849,7 @@ impl GenesisApp {
         selection: &crate::app::SelectionState,
         scale: f32,
     ) -> El {
-        const WIDTH: f32 = 140.0;
+        const WIDTH: f32 = 226.0;
         const HEIGHT: f32 = 32.0;
         const GAP: f32 = 4.0;
         let right = selection.anchor.bottom_right_x * reader.display_width + GAP;
@@ -897,8 +913,58 @@ impl GenesisApp {
                             }
                         },
                     ),
-                ),
+                )
+                .child({
+                    let active = self.selection_cover_colors();
+                    let mut swatches = row().center_y().gap(theme::rem(scale, 2.0));
+                    for (index, color) in genesis_core::db::HighlightColor::ALL
+                        .into_iter()
+                        .enumerate()
+                    {
+                        swatches = swatches.child(self.highlight_swatch(
+                            index,
+                            color,
+                            active.contains(&color),
+                            scale,
+                        ));
+                    }
+                    swatches
+                }),
         )
+    }
+
+    /// One color choice in the selection popup: a colored dot, ringed when
+    /// that color already covers the whole selection.
+    fn highlight_swatch(
+        &self,
+        index: usize,
+        color: genesis_core::db::HighlightColor,
+        active: bool,
+        scale: f32,
+    ) -> El {
+        let dot = theme::rem(scale, 14.0);
+        let label = format!("{color:?} highlight");
+        el().key(format!("highlight-swatch-{index}"))
+            .role("button")
+            .label(label)
+            .size(theme::rem(scale, 22.0), theme::rem(scale, 22.0))
+            .center()
+            .radius(theme::rem(scale, 11.0))
+            .hover(theme::surface())
+            .cursor(Cursor::Pointer)
+            .on_any_press(
+                move |app: &mut GenesisApp, _button, p: rune::PointerEvent, tx: &mut Tx| {
+                    if p.x >= 0.0 && p.y >= 0.0 && p.x <= p.w && p.y <= p.h {
+                        app.toggle_highlight(color, tx);
+                    }
+                },
+            )
+            .child(
+                el().size(dot, dot)
+                    .radius(dot / 2.0)
+                    .fill(theme::highlight_swatch(color))
+                    .border(if active { 1.0 } else { 0.0 }, theme::ink()),
+            )
     }
 
     /// The inline explanation card, anchored next to the passage it explains.
@@ -1050,11 +1116,20 @@ impl GenesisApp {
         reader: &ReaderState,
         layer: &crate::app::PageTextLayer,
     ) -> Vec<TextHighlight> {
-        let Some(find) = reader.find.as_ref() else {
-            return Vec::new();
-        };
         let mut inactive = Vec::new();
         let mut active = Vec::new();
+        for highlight in reader
+            .highlights
+            .iter()
+            .filter(|highlight| highlight.page == reader.page)
+        {
+            if let Some(range) = layer.byte_range(highlight.start, highlight.end) {
+                inactive.push(TextHighlight::new(range, theme::highlight(highlight.color)));
+            }
+        }
+        let Some(find) = reader.find.as_ref() else {
+            return inactive;
+        };
         for (index, matched) in find.matches.iter().enumerate() {
             if matched.page != reader.page {
                 continue;

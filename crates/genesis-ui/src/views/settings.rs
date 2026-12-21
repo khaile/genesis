@@ -314,6 +314,12 @@ impl GenesisApp {
                         settings.theme_preference = preference;
                     }
                     preference.apply();
+                    // Rendered pages are toned for the theme, so redraw the
+                    // reader underneath the modal.
+                    if let Some(reader) = app.reader.as_mut() {
+                        reader.requested_width = 0;
+                    }
+                    app.request_page_render(tx);
                     tx.request_poll();
                 }),
             );

@@ -8,6 +8,7 @@ use crate::{
     app::GenesisApp,
     components::{self, ButtonKind},
     i18n::{t, tr},
+    library_view::{LibraryLayout, PAGE_SIZE},
     theme,
 };
 
@@ -21,7 +22,7 @@ impl GenesisApp {
             .key("library")
             .grow(1.0)
             .min_h(0.0)
-            .child(self.library_header(syncing, has_bucket));
+            .child(self.library_header(syncing));
 
         if self.library_view.has_entries() || !self.library_view.query().is_empty() {
             page = page.child(self.library_search_bar());
@@ -31,19 +32,27 @@ impl GenesisApp {
             page = page.child(self.empty_library());
         } else {
             let (start, end) = self.library_view.page_bounds();
-            let mut list =
-                components::scroll_column(format!("library-list-{}", self.library_view.page()))
-                    .px(theme::rem(scale, 48.0))
-                    .pb(theme::rem(scale, 40.0));
-            for index in start..end {
-                list = list.child(self.library_row(index));
+            if self.library_view.layout() == LibraryLayout::Gallery {
+                let (_, card_width, _) = gallery_metrics(self.window_width - GALLERY_SIDE_PADDING);
+                page = page.child(self.library_gallery(start, end, card_width));
+            } else {
+                let mut list =
+                    components::scroll_column(format!("library-list-{}", self.library_view.page()))
+                        .px(theme::rem(scale, 48.0))
+                        .pb(theme::rem(scale, 40.0));
+                for index in start..end {
+                    list = list.child(self.library_row(index));
+                }
+                page = page.child(list);
             }
-            page = page.child(list).child(self.library_pagination());
+            page = page.child(self.library_pagination());
         }
 
+        let location = has_bucket.then(|| self.bucket_config.location_label());
         page.child(components::status_bar(
             self,
             "⌘O open · ⌘S sync · ⌘, settings · drop a PDF anywhere",
+            location,
         ))
     }
 
@@ -107,7 +116,7 @@ impl GenesisApp {
             )
     }
 
-    fn library_header(&self, syncing: bool, has_bucket: bool) -> El {
+    fn library_header(&self, syncing: bool) -> El {
         let scale = self.text_scale();
         let title_row = row().center_y().gap(theme::rem(scale, 12.0)).child(
             text(brand::DISPLAY_NAME)
@@ -115,9 +124,40 @@ impl GenesisApp {
                 .color(theme::ink()),
         );
 
+        let layout = self.library_view.layout();
+        let layout_button = |key: &'static str,
+                             glyph: &'static str,
+                             label: &'static str,
+                             chosen: bool,
+                             layout: LibraryLayout| {
+            components::icon_button(key, glyph, label, ButtonKind::Ghost, scale)
+                .fill(if chosen {
+                    theme::accent_soft(0.14)
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .on_press(move |app: &mut GenesisApp, tx: &mut rune::Tx| {
+                    app.set_library_layout(layout, tx)
+                })
+        };
+
         let mut actions = row()
             .center_y()
             .gap(theme::rem(scale, 8.0))
+            .child(layout_button(
+                "library-list",
+                "☰",
+                "List view",
+                layout == LibraryLayout::List,
+                LibraryLayout::List,
+            ))
+            .child(layout_button(
+                "library-gallery",
+                "▦",
+                "Gallery view",
+                layout == LibraryLayout::Gallery,
+                LibraryLayout::Gallery,
+            ))
             .child(
                 components::button("library-open", "Open PDF", ButtonKind::Ghost, scale)
                     .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| app.pick_pdf(tx)),
@@ -164,21 +204,7 @@ impl GenesisApp {
                     .child(title_row)
                     .child(components::eyebrow("A quiet place to read PDFs", scale)),
             )
-            .child(
-                col()
-                    .items_end()
-                    .gap(theme::rem(scale, 8.0))
-                    .child(actions)
-                    .child(
-                        text(if has_bucket {
-                            self.bucket_config.location_label()
-                        } else {
-                            t("library.no_bucket")
-                        })
-                        .font(theme::body(scale, 11.0, theme::WEIGHT_REGULAR))
-                        .color(theme::faint()),
-                    ),
-            )
+            .child(col().items_end().gap(theme::rem(scale, 8.0)).child(actions))
     }
 
     fn library_row(&self, index: usize) -> El {
@@ -337,6 +363,118 @@ impl GenesisApp {
             )
     }
 
+    /// One page of documents as cover cards, each `card_width` wide.
+    fn library_gallery(&self, start: usize, end: usize, card_width: f32) -> El {
+        let scale = self.text_scale();
+        let mut grid = row()
+            .flex_wrap()
+            .items_start()
+            .gap(theme::rem(scale, GALLERY_GAP));
+        for index in start..end {
+            grid = grid.child(self.library_card(index, card_width));
+        }
+        components::scroll_column("library-gallery")
+            .px(theme::rem(scale, GALLERY_SIDE_PADDING / 2.0))
+            .pb(theme::rem(scale, 40.0))
+            .child(grid)
+    }
+
+    /// A document as a cover card: the cover, its progress, and a menu of
+    /// file actions.
+    fn library_card(&self, index: usize, card_width: f32) -> El {
+        let scale = self.text_scale();
+        let entry = &self.library_view.rows()[index];
+        let document = &entry.document;
+        let reading = entry.reading;
+        let open_id = document.id.clone();
+        let menu_id = document.id.clone();
+        let page_count = document.page_count.unwrap_or(0);
+        let opened = reading.updated_at > 0;
+        let progress = if page_count > 0 && opened {
+            ((reading.page as f32 + 1.0) / page_count as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let meta = match (page_count, opened) {
+            (count, true) if count > 0 => tr(
+                "library.meta_page",
+                &[
+                    ("page".to_string(), (reading.page + 1).to_string()),
+                    ("count".to_string(), count.to_string()),
+                ],
+            ),
+            (count, _) if count > 0 => tr(
+                "library.meta_pages",
+                &[("count".to_string(), count.to_string())],
+            ),
+            _ => t("library.meta_not_opened"),
+        };
+        let cover = match self.library_view.cover(&document.id) {
+            Some(image) => el().w_full().h_full().pixels_fit(image, SurfaceFit::Fit),
+            None => pdf_file_icon(),
+        };
+        col()
+            .key(document.id.clone())
+            .w(card_width)
+            .gap(theme::rem(scale, 8.0))
+            .padding(theme::rem(scale, 8.0))
+            .radius(theme::rem(scale, 6.0))
+            .hover(theme::surface())
+            .child(
+                el().w_full()
+                    .h(card_width * COVER_ASPECT)
+                    .radius(theme::rem(scale, 3.0))
+                    .clip_soft(0.0)
+                    .border(1.0, theme::border())
+                    .fill(theme::surface())
+                    .cursor(Cursor::Pointer)
+                    .label(document.title.clone())
+                    .on_press(move |app: &mut GenesisApp, tx: &mut rune::Tx| {
+                        app.open_document_by_id(&open_id, tx)
+                    })
+                    .child(cover),
+            )
+            .child(
+                row()
+                    .center_y()
+                    .justify_between()
+                    .gap(theme::rem(scale, 8.0))
+                    .child(
+                        text(meta)
+                            .grow(1.0)
+                            .truncate()
+                            .font(theme::body(scale, 11.0, theme::WEIGHT_REGULAR))
+                            .color(theme::muted()),
+                    )
+                    .child(
+                        components::icon_button(
+                            format!("menu-{menu_id}"),
+                            "⋯",
+                            "More actions",
+                            ButtonKind::Ghost,
+                            scale,
+                        )
+                        .on_press(
+                            move |app: &mut GenesisApp, tx: &mut rune::Tx| {
+                                app.open_document_menu(&menu_id, tx)
+                            },
+                        ),
+                    ),
+            )
+            .child(
+                el().w_full()
+                    .h(theme::rem(scale, 3.0))
+                    .radius(theme::rem(scale, 2.0))
+                    .fill(theme::border())
+                    .child(
+                        el().h_full()
+                            .radius(theme::rem(scale, 2.0))
+                            .w(theme::rem(scale, card_width) * progress)
+                            .fill(theme::accent()),
+                    ),
+            )
+    }
+
     /// Title search shown above the document list.
     fn library_search_bar(&self) -> El {
         let scale = self.text_scale();
@@ -451,4 +589,71 @@ fn pdf_file_icon() -> El {
                 .h(1.5)
                 .fill(theme::ink().alpha(0.2)),
         )
+}
+
+/// Horizontal padding on each side of the gallery grid.
+const GALLERY_SIDE_PADDING: f32 = 96.0;
+/// Space between gallery cards.
+const GALLERY_GAP: f32 = 20.0;
+/// Narrowest gallery card; the grid fits as many columns of this as it can.
+const MIN_CARD_WIDTH: f32 = 176.0;
+/// Height of a card's cover per pixel of card width, from the original
+/// 176 x 226 cover box, so a stretched card keeps its proportions.
+const COVER_ASPECT: f32 = 226.0 / 176.0;
+/// Height of everything below the cover in a card: padding, the progress row,
+/// its gaps and the progress bar.
+const CARD_CHROME_HEIGHT: f32 = 94.0;
+
+/// Cover cards per row and each card's (width, cover height) for a gallery
+/// `available` pixels wide: as many columns as fit at the narrowest card,
+/// then the leftover width shared between them so the row fills the window.
+fn gallery_metrics(available: f32) -> (usize, f32, f32) {
+    let columns = (((available + GALLERY_GAP) / (MIN_CARD_WIDTH + GALLERY_GAP))
+        .floor()
+        .max(1.0)) as usize;
+    // A pixel of slack keeps layout rounding from wrapping the last card.
+    let width = ((available - 1.0 - GALLERY_GAP * (columns - 1) as f32) / columns as f32).max(1.0);
+    (columns, width, width * COVER_ASPECT)
+}
+
+/// Cover cards that fit in a window of `width` x `height` logical pixels,
+/// used as the gallery's page size.
+pub(crate) fn gallery_page_size(width: f32, height: f32) -> usize {
+    // The header, search bar, pagination and status bar around the grid.
+    const CHROME_HEIGHT: f32 = 250.0;
+
+    let (columns, _, cover_height) = gallery_metrics(width - GALLERY_SIDE_PADDING);
+    // A partly visible row is still usable: the gallery scrolls.
+    let rows = ((height - CHROME_HEIGHT + GALLERY_GAP)
+        / (cover_height + CARD_CHROME_HEIGHT + GALLERY_GAP))
+        .ceil()
+        .max(1.0);
+    ((columns as f32 * rows) as usize).clamp(PAGE_SIZE, 60)
+}
+
+#[cfg(test)]
+mod gallery_tests {
+    use super::{GALLERY_GAP, gallery_metrics, gallery_page_size};
+
+    #[test]
+    fn gallery_page_grows_with_the_window() {
+        // The default window fits two rows of five covers.
+        assert_eq!(gallery_page_size(1121.0, 813.0), 10);
+        // A taller window fits more rows.
+        assert!(gallery_page_size(1121.0, 1400.0) > 10);
+        // A narrow window never drops below a list page.
+        assert_eq!(gallery_page_size(400.0, 400.0), 10);
+    }
+
+    #[test]
+    fn gallery_cards_fill_their_row() {
+        // Five columns at the default window, stretched across all of it.
+        let (columns, width, _) = gallery_metrics(1025.0);
+        assert_eq!(columns, 5);
+        let used = width * columns as f32 + GALLERY_GAP * (columns - 1) as f32;
+        assert!((used - 1025.0).abs() <= 1.5, "used {used} of 1025");
+
+        // A wider window fits more columns instead of leaving a gap.
+        assert!(gallery_metrics(1600.0).0 > columns);
+    }
 }

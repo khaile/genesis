@@ -21,8 +21,7 @@ use vello_cpu::{
 };
 
 use crate::{
-    RgbaImage,
-    image_regions,
+    RgbaImage, image_regions,
     page_layout::{DEFAULT_ASPECT, PageLayout},
     text_flow::TextFlow,
     text_layer::{TextGlyph, extract_text},

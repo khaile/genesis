@@ -6,6 +6,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use genesis_core::db::HighlightColor;
 use rune::tok::Family;
 use rune::{Color, TextStyle};
 
@@ -235,6 +236,36 @@ pub fn accent_active() -> Color {
 #[must_use]
 pub fn accent_soft(alpha: f32) -> Color {
     palette().accent.alpha(alpha)
+}
+
+/// The full-strength color of a highlight.
+fn highlight_rgb(color: HighlightColor) -> Color {
+    match color {
+        HighlightColor::Red => Color::srgb(0xee2c22),
+        HighlightColor::Orange => Color::srgb(0xef8600),
+        HighlightColor::Yellow => Color::srgb(0xefbd00),
+        HighlightColor::Green => Color::srgb(0x19bc32),
+        HighlightColor::Blue => Color::srgb(0x006bee),
+        HighlightColor::Purple => Color::srgb(0x9643c0),
+        HighlightColor::Gray => Color::srgb(0x7b7b80),
+    }
+}
+
+/// A highlight painted over a page: the palette color, translucent enough to
+/// keep the text readable. Dark pages take a little more of it.
+#[must_use]
+pub fn highlight(color: HighlightColor) -> Color {
+    let alpha = match mode() {
+        Mode::Light => 0.32,
+        Mode::Dark => 0.42,
+    };
+    highlight_rgb(color).alpha(alpha)
+}
+
+/// A highlight swatch at full strength, for the selection popup.
+#[must_use]
+pub fn highlight_swatch(color: HighlightColor) -> Color {
+    highlight_rgb(color)
 }
 
 /// Hairline borders.
