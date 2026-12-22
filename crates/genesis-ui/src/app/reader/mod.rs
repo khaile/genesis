@@ -198,19 +198,24 @@ impl GenesisApp {
     }
 }
 
-/// Schemes a PDF link may open, and whether the URI is well formed enough to
-/// hand to the system.
+/// URI schemes a PDF link may open. Anything else (a `file:` path, a custom
+/// handler) is not something a document should be able to launch.
+const SAFE_SCHEMES: [&str; 3] = ["http", "https", "mailto"];
+
+/// Whether a PDF link's URI may be handed to the system, and is well formed
+/// enough to do so.
 ///
-/// Anything else (a `file:` path, a custom handler) is not something a
-/// document should be able to launch. [`Uri`] is the HTTP-shaped parser, so it
-/// validates http(s) addresses but cannot classify opaque ones (`mailto:`
-/// parses as an authority with no scheme); the scheme is split off by hand and
-/// the parser only confirms the rest.
+/// [`Uri`] is the HTTP-shaped parser, so it validates http(s) addresses but
+/// cannot classify opaque ones (`mailto:` parses as an authority with no
+/// scheme); the scheme is split off by hand and the parser confirms the rest.
 fn is_safe_uri(uri: &str) -> bool {
     let scheme = uri
         .split_once(':')
         .map(|(scheme, _)| scheme.to_ascii_lowercase());
-    matches!(scheme.as_deref(), Some("http" | "https" | "mailto")) && uri.parse::<Uri>().is_ok()
+    scheme
+        .as_deref()
+        .is_some_and(|scheme| SAFE_SCHEMES.contains(&scheme))
+        && uri.parse::<Uri>().is_ok()
 }
 
 /// Hand a URL to the platform's default handler.

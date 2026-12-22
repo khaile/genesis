@@ -18,11 +18,53 @@ use genesis_types::PageRect;
 
 pub use genesis_types::{LinkTarget, PageLink};
 
+// PDF dictionary keys and names read from link annotations (ISO 32000-1
+// §12.5.6). Named so the extraction reads as the spec's structure instead of
+// bare strings.
+/// Page entry listing the page's annotations.
+const KEY_ANNOTS: &str = "Annots";
+/// Annotation subtype.
+const KEY_SUBTYPE: &str = "Subtype";
+/// Annotation rectangle, in user space.
+const KEY_RECT: &str = "Rect";
+/// Action dictionary of an annotation.
+const KEY_ACTION: &str = "A";
+/// Action type name.
+const KEY_ACTION_TYPE: &str = "S";
+/// External URL of a URI action.
+const KEY_URI: &str = "URI";
+/// Destination of a GoTo action.
+const KEY_ACTION_DESTINATION: &str = "D";
+/// Direct destination on the annotation itself.
+const KEY_DESTINATION: &str = "Dest";
+
+/// The annotation subtype that can be clicked.
+const SUBTYPE_LINK: &str = "Link";
+/// Action type that opens a URL.
+const ACTION_URI: &str = "URI";
+/// Action type that jumps to a destination in the document.
+const ACTION_GOTO: &str = "GoTo";
+
+/// Prefix of a URL that spells out its scheme.
+const HTTP_PREFIX: &str = "http://";
+/// Secure-scheme prefix, also assumed when opening a bare `www.` host.
+const HTTPS_PREFIX: &str = "https://";
+/// Prefix of a host-only URL.
+const WWW_PREFIX: &str = "www.";
 /// Prefixes that mark a run of text as a URL, matched case-insensitively.
-const URL_PREFIXES: [&str; 3] = ["https://", "http://", "www."];
+const URL_PREFIXES: [&str; 3] = [HTTPS_PREFIX, HTTP_PREFIX, WWW_PREFIX];
 
 /// Most line breaks joined back together inside one wrapped URL.
 const MAX_URL_LINE_JOINS: usize = 3;
+
+/// Characters a wrapped line of a URL can end with: separators that a URL
+/// almost never ends on, so a line break right after one is a wrap, not the
+/// end of the URL.
+const URL_CONTINUES_AFTER: &[char] = &['/', '-', '_', '=', '&', '?', '#', '+', '~', ':', '%'];
+
+/// Characters the next line can start with to continue the URL above: the
+/// separators that most often begin a wrapped segment.
+const URL_CONTINUES_BEFORE: &[char] = &['/', '?', '&', '=', '#', '+', '_', '-'];
 
 /// Trailing characters that are sentence punctuation rather than part of a
 /// URL. Narrower than [`char::is_ascii_punctuation`] on purpose: `/`, `=`,
@@ -41,7 +83,7 @@ pub fn extract_links(pdf: &Pdf, page_index: u32) -> Vec<PageLink> {
     let Some(page) = pages.get(page_index as usize) else {
         return Vec::new();
     };
-    let Some(annots) = page.raw().get::<Array>("Annots") else {
+    let Some(annots) = page.raw().get::<Array>(KEY_ANNOTS) else {
         return Vec::new();
     };
     let (width, height) = page.render_dimensions();
@@ -55,12 +97,12 @@ pub fn extract_links(pdf: &Pdf, page_index: u32) -> Vec<PageLink> {
 
     for annot in annots.iter::<Dict>() {
         let is_link = annot
-            .get::<Name>("Subtype")
-            .is_some_and(|subtype| subtype.as_str() == "Link");
+            .get::<Name>(KEY_SUBTYPE)
+            .is_some_and(|subtype| subtype.as_str() == SUBTYPE_LINK);
         if !is_link {
             continue;
         }
-        let Some(rect) = annot.get::<Rect>("Rect") else {
+        let Some(rect) = annot.get::<Rect>(KEY_RECT) else {
             continue;
         };
         let Some(target) = link_target(&annot, xref, &indices) else {
@@ -105,20 +147,20 @@ fn link_target(
     xref: &XRef,
     page_index: &HashMap<ObjectIdentifier, u32>,
 ) -> Option<LinkTarget> {
-    if let Some(action) = annot.get::<Dict>("A")
-        && let Some(kind) = action.get::<Name>("S")
+    if let Some(action) = annot.get::<Dict>(KEY_ACTION)
+        && let Some(kind) = action.get::<Name>(KEY_ACTION_TYPE)
     {
         match kind.as_str() {
-            "URI" => {
-                if let Some(uri) = action.get::<PdfString>("URI") {
+            ACTION_URI => {
+                if let Some(uri) = action.get::<PdfString>(KEY_URI) {
                     let uri = toc::decode_pdf_string(uri.as_bytes()).trim().to_string();
                     if !uri.is_empty() {
                         return Some(LinkTarget::Uri(uri));
                     }
                 }
             }
-            "GoTo" => {
-                if let Some(destination) = action.get::<Object>("D")
+            ACTION_GOTO => {
+                if let Some(destination) = action.get::<Object>(KEY_ACTION_DESTINATION)
                     && let Some(page) = toc::resolve_destination(destination, xref, page_index)
                 {
                     return Some(LinkTarget::Page(page));
@@ -127,7 +169,7 @@ fn link_target(
             _ => {}
         }
     }
-    let destination = annot.get::<Object>("Dest")?;
+    let destination = annot.get::<Object>(KEY_DESTINATION)?;
     toc::resolve_destination(destination, xref, page_index).map(LinkTarget::Page)
 }
 
@@ -176,8 +218,8 @@ pub fn text_links(glyphs: &[TextGlyph]) -> Vec<PageLink> {
                 .flat_map(|(start, end)| stream[*start..=*end].iter().map(|(ch, _)| *ch))
                 .collect();
             if is_usable_url(&text) {
-                let target = if text.to_ascii_lowercase().starts_with("www.") {
-                    format!("https://{text}")
+                let target = if text.to_ascii_lowercase().starts_with(WWW_PREFIX) {
+                    format!("{HTTPS_PREFIX}{text}")
                 } else {
                     text
                 };
@@ -243,10 +285,8 @@ fn scan_url(stream: &[(char, usize)], index: usize) -> Option<(Vec<(usize, usize
                 && stream.get(cursor + 1).is_some_and(|(next, _)| {
                     let previous = stream[cursor - 1].0;
                     !next.is_whitespace()
-                        && (matches!(
-                            previous,
-                            '/' | '-' | '_' | '=' | '&' | '?' | '#' | '+' | '~' | ':' | '%'
-                        ) || matches!(next, '/' | '?' | '&' | '=' | '#' | '+' | '_' | '-'))
+                        && (URL_CONTINUES_AFTER.contains(&previous)
+                            || URL_CONTINUES_BEFORE.contains(next))
                 });
             if !continues {
                 break;
@@ -334,11 +374,11 @@ fn trim_url_end(stream: &[(char, usize)], url_start: usize, segments: &mut Vec<(
 fn is_usable_url(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if let Some(rest) = lower
-        .strip_prefix("http://")
-        .or_else(|| lower.strip_prefix("https://"))
+        .strip_prefix(HTTP_PREFIX)
+        .or_else(|| lower.strip_prefix(HTTPS_PREFIX))
     {
         !rest.is_empty()
-    } else if let Some(rest) = lower.strip_prefix("www.") {
+    } else if let Some(rest) = lower.strip_prefix(WWW_PREFIX) {
         !rest.is_empty()
     } else {
         false
