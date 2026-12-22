@@ -5,8 +5,8 @@
 //! constructing a `Button` or a clickable `div` by hand.
 
 use gpui_kit::{
-    CursorStyle, Div, ElementId, SharedString, Styled, assets::IconName, component::button::Button,
-    div, prelude::*, px,
+    CursorStyle, Div, ElementId, Hsla, SharedString, Stateful, Styled, assets::IconName,
+    component::button::Button, div, prelude::*, px,
 };
 
 use crate::theme;
@@ -90,6 +90,43 @@ pub fn v_divider() -> Div {
 #[must_use]
 pub fn h_divider() -> Div {
     div().h(px(1.)).w_full().bg(theme::border())
+}
+
+/// A small rounded chip: an optional colored dot before the label.
+///
+/// Selected chips take `color` (the accent when `None`) for their border,
+/// tint, and text; unselected ones stay neutral until hovered. Callers attach
+/// `on_click` (and `clickable`) when the chip filters or toggles.
+pub fn chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    color: Option<Hsla>,
+    selected: bool,
+) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let tint: Hsla = color.unwrap_or_else(|| theme::accent().into());
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1()
+        .px(px(8.))
+        .py(px(3.))
+        .rounded(px(4.))
+        .border_1()
+        .text_size(theme::rem(11.))
+        .when(selected, |this| {
+            this.border_color(tint.opacity(0.55))
+                .bg(tint.opacity(0.12))
+                .text_color(tint)
+        })
+        .when(!selected, |this| {
+            this.border_color(theme::border())
+                .text_color(theme::muted())
+                .hover(|style| style.bg(theme::surface()))
+        })
+        .children(color.map(|color| div().size(px(5.)).rounded_full().bg(color)))
+        .child(label)
 }
 
 /// Centered title-and-hint placeholder for an empty sidebar list.

@@ -202,6 +202,20 @@ pub fn accent_soft(alpha: f32) -> Hsla {
     hsla.opacity(alpha)
 }
 
+/// A category's chip color from its stored hue (degrees).
+///
+/// Saturation and lightness follow the active mode so the chip text stays
+/// readable on paper and on charcoal; the hue itself is carried by the
+/// category, so a rename keeps its color.
+#[must_use]
+pub fn category_color(hue: u32) -> Hsla {
+    let lightness = match mode() {
+        Mode::Light => 0.38,
+        Mode::Dark => 0.66,
+    };
+    hsla((hue % 360) as f32 / 360.0, 0.55, lightness, 1.0)
+}
+
 /// The full-strength color of a highlight.
 fn highlight_rgb(color: HighlightColor) -> Rgba {
     match color {
@@ -406,4 +420,17 @@ fn apply_palette(theme: &mut Theme) {
     colors.scrollbar_thumb = border;
     colors.scrollbar_thumb_hover = muted;
     colors.skeleton = canvas;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::category_color;
+
+    #[test]
+    fn category_colors_follow_the_hue() {
+        assert_eq!(category_color(20), category_color(20));
+        assert_ne!(category_color(20), category_color(200));
+        // Hues wrap around a full turn.
+        assert_eq!(category_color(20), category_color(380));
+    }
 }

@@ -15,6 +15,9 @@ Runs on macOS and Linux, on both x86_64 and arm64.
 
 - **Library** – import PDFs with the file picker or drag & drop; files are
   stored content-addressed with cached cover thumbnails.
+- **Categories** – label documents in the library and filter by category, with
+  chips under the search bar. Categories are local to this device and are not
+  uploaded to the bucket.
 - **Reader** – crisp page rendering with [hayro](https://github.com/LaurenzV/hayro)
   (pure Rust), page navigation, zoom, fit-to-width and full screen.
 - **Resume where you left off** – page and zoom are saved per document and

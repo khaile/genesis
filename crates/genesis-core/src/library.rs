@@ -417,6 +417,57 @@ impl Library {
             .toggle_highlight(document_id, page, start, end, color, text_for)
     }
 
+    /// Every category in the library, sorted case-insensitively.
+    pub fn categories(&self) -> Result<Vec<String>> {
+        self.core.db.list_categories()
+    }
+
+    /// Every stored category color, including names no document uses any
+    /// more, so re-created categories keep the color they had.
+    pub fn category_colors(&self) -> Result<std::collections::HashMap<String, u32>> {
+        self.core.db.category_colors()
+    }
+
+    /// Replace a document's categories, returning the stored (normalized)
+    /// names. An empty list clears them.
+    pub fn set_categories(&self, document_id: &str, categories: &[String]) -> Result<Vec<String>> {
+        let normalized = normalize_categories(categories);
+        self.core
+            .db
+            .replace_document_categories(document_id, &normalized)?;
+        Ok(normalized)
+    }
+
+    /// Rename a category in every document, merging it into an existing one of
+    /// the same new name. The category keeps its color. Returns the stored
+    /// name.
+    pub fn rename_category(&self, old: &str, input: &str) -> Result<String> {
+        let new = input.trim();
+        if new.is_empty() {
+            bail!("A category name cannot be empty.");
+        }
+        let old = old.trim();
+        if old.is_empty() {
+            bail!("the category is no longer in the library");
+        }
+        if !self
+            .core
+            .db
+            .list_categories()?
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(old))
+        {
+            bail!("the category is no longer in the library");
+        }
+        self.core.db.rename_category(old, new)?;
+        Ok(new.to_string())
+    }
+
+    /// Remove a category from every document that has it.
+    pub fn delete_category(&self, category: &str) -> Result<()> {
+        self.core.db.delete_category(category)
+    }
+
     /// Where a document's cached cover thumbnail lives.
     #[must_use]
     pub fn cover_path(&self, document_id: &str) -> PathBuf {
@@ -587,6 +638,26 @@ async fn handle_command(core: &Core, command: Command, events: &EventSink) {
 
 fn emit(events: &EventSink, event: LibraryEvent) {
     let _ = events.send(event);
+}
+
+/// Trim, drop empty names, and keep one spelling per category (the first).
+/// Names are compared with Unicode lowercase here so one document never
+/// stores two names that differ only in case; the database's own identity is
+/// SQLite's `NOCASE`, which folds ASCII letters only.
+fn normalize_categories(categories: &[String]) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for category in categories {
+        let category = category.trim();
+        if category.is_empty()
+            || kept
+                .iter()
+                .any(|name| name.to_lowercase() == category.to_lowercase())
+        {
+            continue;
+        }
+        kept.push(category.to_string());
+    }
+    kept
 }
 
 fn remove_if_exists(path: &Path, warnings: &mut Vec<String>) {
@@ -1097,6 +1168,48 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, vec!["B.pdf".to_string()]);
+    }
+
+    #[test]
+    fn categories_are_normalized_deduped_and_shared() {
+        let fixture = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.pdf");
+        std::fs::write(&path, sample_pdf("a")).unwrap();
+        let document = fixture.library.import_file(&path).unwrap();
+
+        let saved = fixture
+            .library
+            .set_categories(
+                &document.id,
+                &[
+                    " Physics ".to_string(),
+                    "physics".to_string(),
+                    String::new(),
+                    "Research".to_string(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(saved, vec!["Physics".to_string(), "Research".to_string()]);
+        assert_eq!(fixture.library.categories().unwrap(), saved);
+        assert_eq!(fixture.library.entries().unwrap()[0].categories, saved);
+
+        // Names differing only in case are one category, non-ASCII too.
+        let saved = fixture
+            .library
+            .set_categories(&document.id, &["Café".to_string(), "CAFÉ".to_string()])
+            .unwrap();
+        assert_eq!(saved, vec!["Café".to_string()]);
+
+        // Renaming a category that no longer exists is an error, not a
+        // silent color change.
+        assert!(fixture.library.rename_category("Ghost", "Nothing").is_err());
+
+        fixture.library.delete_category("physics").unwrap();
+        assert_eq!(
+            fixture.library.categories().unwrap(),
+            vec!["Café".to_string()]
+        );
     }
 
     #[test]

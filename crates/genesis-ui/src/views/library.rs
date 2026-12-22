@@ -25,10 +25,14 @@ use genesis_core::brand;
 
 use crate::{
     app::{GenesisApp, View},
-    components::{ButtonCursorExt, ClickableExt, button, eyebrow, icon_button, serif_heading},
+    components::{
+        ButtonCursorExt, ClickableExt, button, chip, eyebrow, icon_button, serif_heading,
+    },
     library_view::{LibraryLayout, PAGE_SIZE},
     theme,
 };
+
+use super::category_picker::CategoryPicker;
 
 impl GenesisApp {
     pub(crate) fn render_library(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -53,6 +57,9 @@ impl GenesisApp {
 
         if self.library_view.has_entries() || !self.library_view.query().is_empty() {
             page = page.child(self.library_search_bar());
+        }
+        if !self.library_view.categories().is_empty() {
+            page = page.child(self.library_category_filters(cx));
         }
 
         if self.library_view.rows().is_empty() {
@@ -239,6 +246,7 @@ impl GenesisApp {
         let reading = entry.reading;
         let open_id = document.id.clone();
         let title = document.title.clone();
+        let categories = entry.categories.clone();
         let page_count = document.page_count.unwrap_or(0);
         let opened = reading.updated_at > 0;
         let progress = if page_count > 0 && opened {
@@ -253,6 +261,7 @@ impl GenesisApp {
             (count, _) if count > 0 => t!("library.meta_pages", count = count).into_owned(),
             _ => t!("library.meta_not_opened").into_owned(),
         };
+        let meta = categories_suffix(meta, &categories);
         // Renaming or removing a document shared from another bucket happens
         // from that bucket's view, as in the list.
         let belongs_here = !self.bucket_config.has_target()
@@ -265,7 +274,22 @@ impl GenesisApp {
         let rename_id = document.id.clone();
         let remove_id = document.id.clone();
         let reveal_id = document.id.clone();
+        let categorize_id = document.id.clone();
         let menu = move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            // Categories are local metadata, so any document can be
+            // categorized from here, also one shared from another bucket.
+            let categorize_app = app.clone();
+            let id = categorize_id.clone();
+            let label = t!("library.categorize").into_owned();
+            menu = menu.item(
+                PopupMenuItem::element(menu_row(IconName::Tag, label.clone(), false))
+                    .accessibility_label(label)
+                    .on_click(move |_, window, cx| {
+                        categorize_app.update(cx, |this, cx| {
+                            this.confirm_categorize_document(id.clone(), window, cx);
+                        });
+                    }),
+            );
             if belongs_here {
                 let rename_app = app.clone();
                 let id = rename_id.clone();
@@ -391,10 +415,12 @@ impl GenesisApp {
         let document = &entry.document;
         let reading = entry.reading;
         let page_count = document.page_count.unwrap_or(0);
+        let categories = entry.categories.clone();
         let document_id = document.id.clone();
         let open_id = document.id.clone();
         let rename_id = document.id.clone();
         let reveal_id = document.id.clone();
+        let categorize_id = document.id.clone();
         // A document shared with another bucket (same PDF, synced there too)
         // is shown here but belongs to its home bucket; renaming or removing
         // it must happen from that bucket's view. With no bucket configured the
@@ -482,7 +508,15 @@ impl GenesisApp {
                             .gap_3()
                             .text_size(theme::rem(12.))
                             .text_color(theme::muted())
-                            .child(meta),
+                            .child(meta)
+                            .children(categories.iter().map(|name| {
+                                chip(
+                                    format!("badge-{document_id}-{name}"),
+                                    name.clone(),
+                                    Some(theme::category_color(self.library_view.hue(name))),
+                                    true,
+                                )
+                            })),
                     ),
             )
             .child(
@@ -523,6 +557,21 @@ impl GenesisApp {
                     })
                     .child(
                         icon_button(
+                            format!("categorize-{categorize_id}"),
+                            IconName::Tag,
+                            t!("library.categorize"),
+                        )
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.confirm_categorize_document(categorize_id.clone(), window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        icon_button(
                             format!("reveal-{reveal_id}"),
                             IconName::LocateFixed,
                             t!("library.show_on_device"),
@@ -553,16 +602,10 @@ impl GenesisApp {
                                         .small()
                                         .text_color(theme::danger()),
                                 )
-                                .on_click(cx.listener(
-                                    move |this, _: &ClickEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        this.confirm_remove_document(
-                                            document_id.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                )),
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.confirm_remove_document(document_id.clone(), window, cx);
+                                })),
                         )
                     }),
             )
@@ -582,8 +625,85 @@ impl GenesisApp {
         )
     }
 
+    /// One chip per category, plus "All", filtering the library.
+    fn library_category_filters(&mut self, cx: &mut Context<Self>) -> Div {
+        let selected = self.library_view.category().map(str::to_string);
+        let categories = self.library_view.categories();
+
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .px(px(48.))
+            .pb(px(14.))
+            .child(
+                chip(
+                    "category-all",
+                    t!("library.all_categories"),
+                    None,
+                    selected.is_none(),
+                )
+                .clickable()
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.filter_library_category(None, cx);
+                })),
+            );
+        for category in categories {
+            let is_selected = selected
+                .as_deref()
+                .is_some_and(|selected| selected.eq_ignore_ascii_case(&category));
+            let filter = category.clone();
+            let rename = category.clone();
+            row = row.child(
+                chip(
+                    format!("category-filter-{category}"),
+                    category.clone(),
+                    Some(theme::category_color(self.library_view.hue(&category))),
+                    is_selected,
+                )
+                .clickable()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.filter_library_category(Some(filter.clone()), cx);
+                }))
+                .child(
+                    div()
+                        .id(format!("category-rename-{category}"))
+                        .clickable()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.confirm_rename_category(rename.clone(), window, cx);
+                        }))
+                        .child(
+                            Icon::new(IconName::Pencil)
+                                .xsmall()
+                                .text_color(theme::faint()),
+                        ),
+                ),
+            );
+        }
+        row
+    }
+
     fn empty_library(&mut self, cx: &mut Context<Self>) -> Div {
-        if !self.library_view.query().trim().is_empty() {
+        let query = self.library_view.query().trim().to_string();
+        let category = self.library_view.category().map(str::to_string);
+        if !query.is_empty() || category.is_some() {
+            let (title, hint) = if query.is_empty() {
+                (
+                    t!(
+                        "library.no_category_match_title",
+                        category = category.unwrap_or_default()
+                    )
+                    .into_owned(),
+                    t!("library.no_category_match_hint").into_owned(),
+                )
+            } else {
+                (
+                    t!("library.no_match_title", query = query).into_owned(),
+                    t!("library.no_match_hint").into_owned(),
+                )
+            };
             return div()
                 .flex()
                 .flex_col()
@@ -592,22 +712,12 @@ impl GenesisApp {
                 .justify_center()
                 .gap_3()
                 .px(px(48.))
-                .child(
-                    serif_heading(
-                        t!(
-                            "library.no_match_title",
-                            query = self.library_view.query().trim()
-                        ),
-                        30.,
-                        34.,
-                    )
-                    .text_color(theme::ink()),
-                )
+                .child(serif_heading(title, 30., 34.).text_color(theme::ink()))
                 .child(
                     div()
                         .text_size(theme::rem(13.5))
                         .text_color(theme::muted())
-                        .child(t!("library.no_match_hint")),
+                        .child(hint),
                 );
         }
         div()
@@ -759,6 +869,169 @@ impl GenesisApp {
         });
     }
 
+    /// Ask for a document's categories and save them when confirmed.
+    pub(crate) fn confirm_categorize_document(
+        &mut self,
+        document_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self
+            .library_view
+            .rows()
+            .iter()
+            .find(|entry| entry.document.id == document_id)
+        else {
+            return;
+        };
+        let document = entry.document.clone();
+        let categories = self.library_view.categories();
+        let colors = self.library.category_colors().unwrap_or_default();
+        let selected = entry.categories.clone();
+        let picker = cx.new(|cx| CategoryPicker::new(categories, selected, colors, window, cx));
+        let input = picker.read(cx).input().clone();
+        let initial_focus = Cell::new(true);
+        let app = cx.entity();
+
+        let enter_picker = picker.clone();
+        let enter_document = document.clone();
+        cx.subscribe_in(
+            &input,
+            window,
+            move |this, _input, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::PressEnter { .. }) {
+                    return;
+                }
+                // Enter takes the best suggestion (or creates the typed name)
+                // while there is something to add; on an empty field it saves.
+                let accepted =
+                    enter_picker.update(cx, |picker, cx| picker.accept_typed(window, cx));
+                if !accepted {
+                    let categories = enter_picker.read(cx).categories_to_save(cx);
+                    this.categorize_document_now(&enter_document, &categories, cx);
+                    window.close_dialog(cx);
+                }
+            },
+        )
+        .detach();
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                input.focus_handle(cx).focus(window, cx);
+                input.update(cx, |input, cx| input.select_all(window, cx));
+            }
+            let ok_picker = picker.clone();
+            let ok_document = document.clone();
+            let ok_app = app.clone();
+            let save_picker = picker.clone();
+            let save_document = document.clone();
+            let save_app = app.clone();
+            dialog
+                .title(t!(
+                    "library.categorize_title",
+                    title = document.title.clone()
+                ))
+                .close_button(false)
+                .child(picker.clone())
+                .footer(
+                    DialogFooter::new().child(
+                        button("categorize-save")
+                            .label(t!("common.save"))
+                            .icon(IconName::Check)
+                            .primary()
+                            .on_click(move |_, window, cx| {
+                                let categories = save_picker.read(cx).categories_to_save(cx);
+                                save_app.update(cx, |this, cx| {
+                                    this.categorize_document_now(&save_document, &categories, cx)
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    ),
+                )
+                .on_ok(move |_, _, cx| {
+                    let categories = ok_picker.read(cx).categories_to_save(cx);
+                    ok_app.update(cx, |this, cx| {
+                        this.categorize_document_now(&ok_document, &categories, cx)
+                    });
+                    true
+                })
+        });
+    }
+
+    /// Ask for a category's new name and apply it to every document.
+    pub(crate) fn confirm_rename_category(
+        &mut self,
+        category: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(category.clone()));
+        let initial_focus = Cell::new(true);
+        let app = cx.entity();
+
+        let enter_category = category.clone();
+        cx.subscribe_in(
+            &input,
+            window,
+            move |this, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let value = input.read(cx).value().to_string();
+                    this.rename_category_now(&enter_category, &value, cx);
+                    window.close_dialog(cx);
+                }
+            },
+        )
+        .detach();
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                input.focus_handle(cx).focus(window, cx);
+                input.update(cx, |input, cx| input.select_all(window, cx));
+            }
+            let ok_input = input.clone();
+            let ok_category = category.clone();
+            let ok_app = app.clone();
+            let save_input = input.clone();
+            let save_category = category.clone();
+            let save_app = app.clone();
+            dialog
+                .title(t!(
+                    "library.rename_category_title",
+                    category = category.clone()
+                ))
+                .close_button(false)
+                .child(Input::new(&input))
+                .child(
+                    div()
+                        .text_size(theme::rem(11.5))
+                        .text_color(theme::muted())
+                        .child(t!("library.rename_category_hint")),
+                )
+                .footer(
+                    DialogFooter::new().child(
+                        button("rename-category-save")
+                            .label(t!("common.save"))
+                            .icon(IconName::Check)
+                            .primary()
+                            .on_click(move |_, window, cx| {
+                                let value = save_input.read(cx).value().to_string();
+                                save_app.update(cx, |this, cx| {
+                                    this.rename_category_now(&save_category, &value, cx)
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    ),
+                )
+                .on_ok(move |_, _, cx| {
+                    let value = ok_input.read(cx).value().to_string();
+                    ok_app.update(cx, |this, cx| {
+                        this.rename_category_now(&ok_category, &value, cx)
+                    });
+                    true
+                })
+        });
+    }
+
     pub(crate) fn confirm_remove_document(
         &mut self,
         document_id: String,
@@ -816,6 +1089,18 @@ impl GenesisApp {
         self.reader = None;
         self.reload_library();
         cx.notify();
+    }
+}
+
+/// A card's meta line with its categories after it, kept to one line:
+/// `"Page 3 of 120 · Physics +2"`.
+fn categories_suffix(meta: String, categories: &[String]) -> String {
+    let Some(first) = categories.first() else {
+        return meta;
+    };
+    match categories.len() {
+        1 => format!("{meta} · {first}"),
+        count => format!("{meta} · {first} +{}", count - 1),
     }
 }
 

@@ -28,6 +28,16 @@ impl GenesisApp {
         }
     }
 
+    /// Apply a category filter to the library (or clear it with `None`).
+    pub(crate) fn filter_library_category(
+        &mut self,
+        category: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.library_view.set_category_filter(category);
+        cx.notify();
+    }
+
     /// Remove a document's database row, local PDF and cached cover.
     pub(crate) fn remove_document_now(&mut self, document: &Document, cx: &mut Context<Self>) {
         match self.library.remove(&document.id) {
@@ -112,6 +122,60 @@ impl GenesisApp {
                     title = document.title,
                     error = error.to_string()
                 ),
+                StatusKind::Error,
+                cx,
+            ),
+        }
+    }
+
+    /// Replace a document's categories with the picker's choice.
+    pub(crate) fn categorize_document_now(
+        &mut self,
+        document: &Document,
+        categories: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        match self.library.set_categories(&document.id, categories) {
+            Ok(saved) => {
+                self.reload_library();
+                if saved.is_empty() {
+                    self.set_status(t!("status.categories_cleared"), StatusKind::Success, cx);
+                } else {
+                    self.set_status(
+                        t!("status.categorized", categories = saved.join(", ")),
+                        StatusKind::Success,
+                        cx,
+                    );
+                }
+            }
+            Err(error) => self.set_status(
+                t!("status.categorize_failed", error = error.to_string()),
+                StatusKind::Error,
+                cx,
+            ),
+        }
+    }
+
+    /// Rename a category in every document, keeping a filter on it in sync.
+    pub(crate) fn rename_category_now(&mut self, old: &str, input: &str, cx: &mut Context<Self>) {
+        match self.library.rename_category(old, input) {
+            Ok(renamed) => {
+                if self
+                    .library_view
+                    .category()
+                    .is_some_and(|category| category.eq_ignore_ascii_case(old))
+                {
+                    self.library_view.set_category_filter(Some(renamed.clone()));
+                }
+                self.reload_library();
+                self.set_status(
+                    t!("status.category_renamed", category = renamed),
+                    StatusKind::Success,
+                    cx,
+                );
+            }
+            Err(error) => self.set_status(
+                t!("status.category_rename_failed", error = error.to_string()),
                 StatusKind::Error,
                 cx,
             ),

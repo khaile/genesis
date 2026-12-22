@@ -26,6 +26,7 @@ icon_assets!(
         Sparkles,
         Sun,
         SunMoon,
+        Tag,
         Trash
     ]
 );
@@ -86,6 +87,7 @@ mod tests {
         assert!(AppAssets.load("icons/moon.svg").unwrap().is_some());
         assert!(AppAssets.load("icons/sun-moon.svg").unwrap().is_some());
         assert!(AppAssets.load("icons/palette.svg").unwrap().is_some());
+        assert!(AppAssets.load("icons/tag.svg").unwrap().is_some());
         assert!(AppAssets.load(APP_ICON).unwrap().is_some());
         assert!(
             AppAssets

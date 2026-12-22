@@ -1,5 +1,6 @@
 //! Shared view chrome.
 
+pub mod category_picker;
 pub mod library;
 pub mod reader;
 pub mod settings;
