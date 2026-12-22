@@ -2443,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "genesis"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "genesis-core",
  "genesis-ui",
@@ -2480,7 +2480,7 @@ dependencies = [
 
 [[package]]
 name = "genesis-pdf"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "genesis-types",
@@ -2496,11 +2496,11 @@ dependencies = [
 
 [[package]]
 name = "genesis-types"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "genesis-ui"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "anyhow",
  "genesis-core",
