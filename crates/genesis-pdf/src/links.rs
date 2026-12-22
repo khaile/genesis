@@ -24,6 +24,12 @@ const URL_PREFIXES: [&str; 3] = ["https://", "http://", "www."];
 /// Most line breaks joined back together inside one wrapped URL.
 const MAX_URL_LINE_JOINS: usize = 3;
 
+/// Trailing characters that are sentence punctuation rather than part of a
+/// URL. Narrower than [`char::is_ascii_punctuation`] on purpose: `/`, `=`,
+/// `&`, `#`, `-`, `_` and friends are URL-significant, and brackets are
+/// handled separately by balancing them.
+const TRAILING_PUNCTUATION: &[char] = &['.', ',', ';', ':', '!', '?', '\'', '"', '*'];
+
 /// Extract the links of page `page_index`, in normalized page coordinates.
 ///
 /// Only `/Link` annotations are read: an external `/URI` action becomes
@@ -200,6 +206,11 @@ pub fn text_links(glyphs: &[TextGlyph]) -> Vec<PageLink> {
 
 /// Whether a URL prefix starts at `index`, on a word boundary.
 fn url_prefix_at(stream: &[(char, usize)], index: usize) -> bool {
+    // Every prefix starts with a letter, so most positions are rejected
+    // before comparing any prefix.
+    if !matches!(stream[index].0.to_ascii_lowercase(), 'h' | 'w') {
+        return false;
+    }
     let preceded_by_word = index > 0 && stream[index - 1].0.is_alphanumeric();
     if preceded_by_word {
         return false;
@@ -261,44 +272,61 @@ fn scan_url(stream: &[(char, usize)], index: usize) -> Option<(Vec<(usize, usize
 /// Drop sentence punctuation and closing brackets that are not part of the
 /// URL from the end of the last segment. `url_start` is where the whole URL
 /// begins, so brackets opened on an earlier line still count.
+///
+/// Bracket balance is counted once and then kept current as characters are
+/// dropped, so trimming is linear in the URL length rather than one recount
+/// per bracket.
 fn trim_url_end(stream: &[(char, usize)], url_start: usize, segments: &mut Vec<(usize, usize)>) {
+    let Some(&(_, last)) = segments.last() else {
+        return;
+    };
+    // Net (opened - closed) count for ( ), [ ] and { }.
+    let mut balance = [0i32; 3];
+    for (ch, _) in &stream[url_start..=last] {
+        match ch {
+            '(' => balance[0] += 1,
+            ')' => balance[0] -= 1,
+            '[' => balance[1] += 1,
+            ']' => balance[1] -= 1,
+            '{' => balance[2] += 1,
+            '}' => balance[2] -= 1,
+            _ => {}
+        }
+    }
+
     while let Some(&(start, end)) = segments.last() {
-        let mut end = end;
-        while end >= start {
-            let ch = stream[end].0;
+        let mut kept = None;
+        for position in (start..=end).rev() {
+            let ch = stream[position].0;
+            let slot = match ch {
+                ')' => Some(0),
+                ']' => Some(1),
+                '}' => Some(2),
+                _ => None,
+            };
             let trimmed = match ch {
-                '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '*' => true,
-                ')' | ']' | '}' => {
-                    let open = match ch {
-                        ')' => '(',
-                        ']' => '[',
-                        _ => '{',
-                    };
-                    let opened = stream[url_start..=end]
-                        .iter()
-                        .filter(|(c, _)| *c == open)
-                        .count();
-                    let closed = stream[url_start..=end]
-                        .iter()
-                        .filter(|(c, _)| *c == ch)
-                        .count();
-                    closed > opened
-                }
-                _ => false,
+                ')' | ']' | '}' => slot.is_some_and(|slot| balance[slot] < 0),
+                _ => TRAILING_PUNCTUATION.contains(&ch),
             };
             if !trimmed {
+                kept = Some(position);
                 break;
             }
-            end -= 1;
+            if let Some(slot) = slot {
+                balance[slot] += 1;
+            }
         }
-        if end < start {
-            segments.pop();
-            continue;
+        match kept {
+            Some(position) => {
+                if let Some(last) = segments.last_mut() {
+                    last.1 = position;
+                }
+                break;
+            }
+            None => {
+                segments.pop();
+            }
         }
-        if let Some(last) = segments.last_mut() {
-            last.1 = end;
-        }
-        break;
     }
 }
 
@@ -436,6 +464,22 @@ mod tests {
         assert_eq!(
             links[0].target,
             LinkTarget::Uri("https://example.com/Foo_(bar)".to_string())
+        );
+    }
+
+    #[test]
+    fn trims_long_runs_of_unbalanced_closers() {
+        // A pathological run must stay linear: the URL is counted once, not
+        // once per dropped bracket.
+        let glyphs = vec![
+            glyph("https://example.com/a", line(0.1, 0.4, 0.1)),
+            glyph(&")".repeat(1024), line(0.4, 0.5, 0.1)),
+        ];
+        let links = text_links(&glyphs);
+        assert_eq!(links.len(), 1, "got {links:?}");
+        assert_eq!(
+            links[0].target,
+            LinkTarget::Uri("https://example.com/a".to_string())
         );
     }
 
