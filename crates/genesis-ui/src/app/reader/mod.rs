@@ -15,10 +15,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use genesis_core::db::Document;
+use genesis_pdf::links::LinkTarget;
 use genesis_pdf::page_layout::{DEFAULT_ASPECT, PageLayout};
 use genesis_pdf::pdf::PageTone;
 use gpui_kit::{Context, ScrollHandle, Window};
 use rust_i18n::t;
+use ureq::http::Uri;
 
 use super::{GenesisApp, PageSize, ReaderState, SidebarTab, StatusKind, View};
 
@@ -106,6 +108,7 @@ impl GenesisApp {
             scroll_to_bottom_pending: false,
             last_turn_direction: 0,
             text: Arc::new(Vec::new()),
+            links: Arc::new(Vec::new()),
             selection: None,
             selecting: false,
             explain: None,
@@ -122,6 +125,46 @@ impl GenesisApp {
 
     fn reader_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
+    }
+
+    /// Follow a link clicked on a page: open external URLs in the browser and
+    /// jump to pages inside the document.
+    pub(crate) fn activate_link(
+        &mut self,
+        target: LinkTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Link overlays sit above the page, but its window-level mouse
+        // handlers still fire; ignore clicks while the settings modal covers
+        // the reader, as selection does.
+        if self.settings.is_some() {
+            return;
+        }
+        match target {
+            LinkTarget::Uri(uri) => {
+                if !is_safe_uri(&uri) {
+                    self.set_status(
+                        t!("status.open_link_unsupported", url = uri),
+                        StatusKind::Error,
+                        cx,
+                    );
+                    return;
+                }
+                if let Err(error) = open_url_in_browser(&uri) {
+                    self.set_status(
+                        t!(
+                            "status.open_link_failed",
+                            url = uri,
+                            error = error.to_string()
+                        ),
+                        StatusKind::Error,
+                        cx,
+                    );
+                }
+            }
+            LinkTarget::Page(page) => self.jump_to_page(page, window, cx),
+        }
     }
 
     pub(crate) fn persist_progress(&mut self) {
@@ -155,9 +198,62 @@ impl GenesisApp {
     }
 }
 
+/// URI schemes a PDF link may open. Anything else (a `file:` path, a custom
+/// handler) is not something a document should be able to launch.
+const SAFE_SCHEMES: [&str; 3] = ["http", "https", "mailto"];
+
+/// Whether a PDF link's URI may be handed to the system, and is well formed
+/// enough to do so.
+///
+/// [`Uri`] is the HTTP-shaped parser, so it validates http(s) addresses but
+/// cannot classify opaque ones (`mailto:` parses as an authority with no
+/// scheme); the scheme is split off by hand and the parser confirms the rest.
+fn is_safe_uri(uri: &str) -> bool {
+    let scheme = uri
+        .split_once(':')
+        .map(|(scheme, _)| scheme.to_ascii_lowercase());
+    scheme
+        .as_deref()
+        .is_some_and(|scheme| SAFE_SCHEMES.contains(&scheme))
+        && uri.parse::<Uri>().is_ok()
+}
+
+/// Hand a URL to the platform's default handler.
+fn open_url_in_browser(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn()?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn()?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = url;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "opening links is not supported on this platform",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width};
+    use super::{READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, is_safe_uri};
+
+    #[test]
+    fn only_web_and_mail_links_may_launch() {
+        assert!(is_safe_uri("https://example.com/a?b=1"));
+        assert!(is_safe_uri("HTTP://example.com"));
+        assert!(is_safe_uri("mailto:reader@example.com"));
+        assert!(!is_safe_uri("file:///etc/passwd"));
+        assert!(!is_safe_uri("javascript:alert(1)"));
+        assert!(!is_safe_uri("example.com/no-scheme"));
+        // Malformed URLs are rejected even with an allowed scheme.
+        assert!(!is_safe_uri("https://exa mple.com"));
+    }
 
     #[test]
     fn sidebar_width_stays_within_bounds() {

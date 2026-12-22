@@ -83,6 +83,13 @@ impl TextFlow {
         self.glyphs.push(glyph);
     }
 
+    /// The character stream with the glyph each character maps to. Implied
+    /// and explicit breaks appear as `' '` or `'\n'` and map to the following
+    /// glyph.
+    pub fn chars(&self) -> impl Iterator<Item = (char, usize)> + '_ {
+        self.chars.iter().copied().zip(self.glyphs.iter().copied())
+    }
+
     /// Case-insensitive matches of `query`, as inclusive glyph ranges.
     ///
     /// Whitespace in the query is collapsed, so "hello   world" matches across

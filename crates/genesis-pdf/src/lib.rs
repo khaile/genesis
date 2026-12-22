@@ -6,6 +6,7 @@
 //! [`text_flow`], so geometry and text breaks are computed once.
 
 mod image_regions;
+pub mod links;
 pub mod page_layout;
 pub mod pdf;
 pub mod text_flow;

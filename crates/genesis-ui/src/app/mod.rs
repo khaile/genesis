@@ -46,6 +46,7 @@ use genesis_core::{
     preferences::Preferences,
 };
 use genesis_pdf::{
+    links::PageLink,
     page_layout::PageLayout,
     pdf::{PageTone, PdfEvents, PdfRenderer, SearchMatch},
     text_layer::{PageRect, TextGlyph},
@@ -241,6 +242,8 @@ pub(crate) struct ReaderState {
     /// Direction of the last page turn: 1 forward, -1 backward, 0 none.
     last_turn_direction: i64,
     pub text: Arc<Vec<TextGlyph>>,
+    /// Clickable link regions of the current page.
+    pub links: Arc<Vec<PageLink>>,
     pub selection: Option<Selection>,
     pub selecting: bool,
     /// The last "explain this passage" request, shown in the sidebar.

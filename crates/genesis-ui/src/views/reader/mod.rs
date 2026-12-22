@@ -9,6 +9,7 @@ use gpui_kit::{
         input::Input,
         scroll::ScrollableElement as _,
         spinner::Spinner,
+        tooltip::Tooltip,
     },
     div,
     prelude::*,
@@ -17,10 +18,11 @@ use gpui_kit::{
 use rust_i18n::t;
 
 use genesis_core::db::{HighlightColor, ranges_cover};
+use genesis_pdf::links::LinkTarget;
 
 use crate::{
     app::GenesisApp,
-    components::{ButtonCursorExt, button, icon_button, serif_heading},
+    components::{ButtonCursorExt, ClickableExt, button, icon_button, serif_heading},
     theme,
 };
 
@@ -64,6 +66,7 @@ impl GenesisApp {
         let page = reader.page;
         let zoom = reader.zoom;
         let tiles = reader.tiles.clone();
+        let links = reader.links.clone();
         let spans: Vec<(f32, f32)> = reader.layout.spans().collect();
         let text = reader.text.clone();
         let selection_bounds = reader.selection.map(|selection| selection.range());
@@ -211,6 +214,38 @@ impl GenesisApp {
                 .shadow_lg()
                 .bg(theme::page_background())
                 .child(column);
+            // Link annotations become transparent click targets over the
+            // page. They sit above the page's text handlers and stop the
+            // press, so clicking a link activates it instead of starting a
+            // selection.
+            for (index, link) in links.iter().enumerate() {
+                let target = link.target.clone();
+                let label: SharedString = match &link.target {
+                    LinkTarget::Uri(uri) => uri.clone().into(),
+                    LinkTarget::Page(page) => t!("reader.link_page_tooltip", page = page + 1)
+                        .into_owned()
+                        .into(),
+                };
+                page_column = page_column.child(
+                    div()
+                        .id(("pdf-link", index))
+                        .absolute()
+                        .left(px(link.rect.top_left_x * display.width))
+                        .top(px(link.rect.top_left_y * display.height))
+                        .w(px(link.rect.width() * display.width))
+                        .h(px(link.rect.height() * display.height))
+                        .clickable()
+                        .aria_label(label.clone())
+                        .tooltip({
+                            let label = label.clone();
+                            move |window, cx| Tooltip::new(label.clone()).build(window, cx)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.activate_link(target.clone(), window, cx);
+                        })),
+                );
+            }
             if !selecting
                 && selection.is_some_and(|range| range.len() > 1)
                 && let Some(glyph) = selection_head.and_then(|head| text.get(head))
