@@ -1,0 +1,492 @@
+//! Clickable links on a PDF page: link annotations, plus URLs printed as
+//! plain text.
+
+use std::collections::HashMap;
+
+use hayro::{
+    hayro_interpret::util::TransformExt,
+    hayro_syntax::{
+        Pdf,
+        object::{Array, Dict, Name, Object, ObjectIdentifier, Rect, String as PdfString},
+        xref::XRef,
+    },
+    kurbo::Point,
+};
+
+use crate::{text_flow::TextFlow, text_layer::TextGlyph, toc};
+use genesis_types::PageRect;
+
+pub use genesis_types::{LinkTarget, PageLink};
+
+/// Prefixes that mark a run of text as a URL, matched case-insensitively.
+const URL_PREFIXES: [&str; 3] = ["https://", "http://", "www."];
+
+/// Most line breaks joined back together inside one wrapped URL.
+const MAX_URL_LINE_JOINS: usize = 3;
+
+/// Extract the links of page `page_index`, in normalized page coordinates.
+///
+/// Only `/Link` annotations are read: an external `/URI` action becomes
+/// [`LinkTarget::Uri`], and a destination to another page of the document
+/// becomes [`LinkTarget::Page`].
+#[must_use]
+pub fn extract_links(pdf: &Pdf, page_index: u32) -> Vec<PageLink> {
+    let pages = pdf.pages();
+    let Some(page) = pages.get(page_index as usize) else {
+        return Vec::new();
+    };
+    let Some(annots) = page.raw().get::<Array>("Annots") else {
+        return Vec::new();
+    };
+    let (width, height) = page.render_dimensions();
+    if width <= 0.0 || height <= 0.0 {
+        return Vec::new();
+    }
+    let xref = pdf.xref();
+    let indices = toc::page_index(pdf);
+    let transform = page.initial_transform(true).to_kurbo();
+    let mut links = Vec::new();
+
+    for annot in annots.iter::<Dict>() {
+        let is_link = annot
+            .get::<Name>("Subtype")
+            .is_some_and(|subtype| subtype.as_str() == "Link");
+        if !is_link {
+            continue;
+        }
+        let Some(rect) = annot.get::<Rect>("Rect") else {
+            continue;
+        };
+        let Some(target) = link_target(&annot, xref, &indices) else {
+            continue;
+        };
+        // Annotation rectangles are in user space, like glyph positions, so
+        // the page's initial transform maps both into the same coordinates.
+        let corners = [
+            Point::new(rect.x0, rect.y0),
+            Point::new(rect.x1, rect.y0),
+            Point::new(rect.x1, rect.y1),
+            Point::new(rect.x0, rect.y1),
+        ];
+        let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+        let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for corner in corners {
+            let point = transform * corner;
+            min_x = min_x.min(point.x);
+            min_y = min_y.min(point.y);
+            max_x = max_x.max(point.x);
+            max_y = max_y.max(point.y);
+        }
+        let rect = PageRect::new(
+            (min_x / f64::from(width)).clamp(0.0, 1.0) as f32,
+            (min_y / f64::from(height)).clamp(0.0, 1.0) as f32,
+            (max_x / f64::from(width)).clamp(0.0, 1.0) as f32,
+            (max_y / f64::from(height)).clamp(0.0, 1.0) as f32,
+        );
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            continue;
+        }
+        links.push(PageLink { rect, target });
+    }
+
+    links
+}
+
+/// What a link annotation points at: its action first, then a direct
+/// destination.
+fn link_target(
+    annot: &Dict<'_>,
+    xref: &XRef,
+    page_index: &HashMap<ObjectIdentifier, u32>,
+) -> Option<LinkTarget> {
+    if let Some(action) = annot.get::<Dict>("A")
+        && let Some(kind) = action.get::<Name>("S")
+    {
+        match kind.as_str() {
+            "URI" => {
+                if let Some(uri) = action.get::<PdfString>("URI") {
+                    let uri = toc::decode_pdf_string(uri.as_bytes()).trim().to_string();
+                    if !uri.is_empty() {
+                        return Some(LinkTarget::Uri(uri));
+                    }
+                }
+            }
+            "GoTo" => {
+                if let Some(destination) = action.get::<Object>("D")
+                    && let Some(page) = toc::resolve_destination(destination, xref, page_index)
+                {
+                    return Some(LinkTarget::Page(page));
+                }
+            }
+            _ => {}
+        }
+    }
+    let destination = annot.get::<Object>("Dest")?;
+    toc::resolve_destination(destination, xref, page_index).map(LinkTarget::Page)
+}
+
+/// Every link on a page: its annotations, plus URLs printed as plain text that
+/// no annotation already covers.
+#[must_use]
+pub fn page_links(pdf: &Pdf, page_index: u32, glyphs: &[TextGlyph]) -> Vec<PageLink> {
+    let mut links = extract_links(pdf, page_index);
+    for link in text_links(glyphs) {
+        // An annotation is the document's own word on what is clickable, so
+        // a URL touching one is not added as a second target on top of it.
+        if !links
+            .iter()
+            .any(|existing| overlaps(existing.rect, link.rect))
+        {
+            links.push(link);
+        }
+    }
+    links
+}
+
+/// Whether two page rectangles share area. Edges that only touch do not
+/// count, so adjacent lines of a wrapped URL stay separate links.
+fn overlaps(a: PageRect, b: PageRect) -> bool {
+    a.top_left_x < b.bottom_right_x
+        && b.top_left_x < a.bottom_right_x
+        && a.top_left_y < b.bottom_right_y
+        && b.top_left_y < a.bottom_right_y
+}
+
+/// URLs printed as plain text, with no link annotation behind them.
+///
+/// A URL wrapped over several lines yields one link per line, all pointing at
+/// the joined URL, so every part of it stays clickable.
+#[must_use]
+pub fn text_links(glyphs: &[TextGlyph]) -> Vec<PageLink> {
+    let stream: Vec<(char, usize)> = TextFlow::new(glyphs).chars().collect();
+    let mut links = Vec::new();
+    let mut index = 0;
+    while index < stream.len() {
+        if url_prefix_at(&stream, index)
+            && let Some((segments, end)) = scan_url(&stream, index)
+        {
+            let text: String = segments
+                .iter()
+                .flat_map(|(start, end)| stream[*start..=*end].iter().map(|(ch, _)| *ch))
+                .collect();
+            if is_usable_url(&text) {
+                let target = if text.to_ascii_lowercase().starts_with("www.") {
+                    format!("https://{text}")
+                } else {
+                    text
+                };
+                for (start, end) in segments {
+                    let first = stream[start].1;
+                    let last = stream[end].1;
+                    let rect = glyphs[first..=last]
+                        .iter()
+                        .map(|glyph| glyph.rect)
+                        .reduce(|a, b| a.union(b));
+                    if let Some(rect) = rect {
+                        links.push(PageLink {
+                            rect,
+                            target: LinkTarget::Uri(target.clone()),
+                        });
+                    }
+                }
+            }
+            index = end;
+            continue;
+        }
+        index += 1;
+    }
+    links
+}
+
+/// Whether a URL prefix starts at `index`, on a word boundary.
+fn url_prefix_at(stream: &[(char, usize)], index: usize) -> bool {
+    let preceded_by_word = index > 0 && stream[index - 1].0.is_alphanumeric();
+    if preceded_by_word {
+        return false;
+    }
+    URL_PREFIXES.iter().any(|prefix| {
+        let mut chars = stream[index..].iter().map(|(ch, _)| *ch);
+        prefix.chars().all(|expected| {
+            chars
+                .next()
+                .is_some_and(|ch| ch.eq_ignore_ascii_case(&expected))
+        })
+    })
+}
+
+/// Scan one URL starting at `index`, as line segments of stream indices plus
+/// where the scan stopped.
+///
+/// The scan stops at whitespace, angle brackets, or a line break that does not
+/// look like a wrapped continuation, then trims trailing punctuation and
+/// unbalanced closing brackets.
+fn scan_url(stream: &[(char, usize)], index: usize) -> Option<(Vec<(usize, usize)>, usize)> {
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    let mut segment_start = index;
+    let mut cursor = index;
+    let mut joins = 0;
+    while cursor < stream.len() {
+        let (ch, _) = stream[cursor];
+        if ch == '\n' {
+            let continues = joins < MAX_URL_LINE_JOINS
+                && stream.get(cursor + 1).is_some_and(|(next, _)| {
+                    let previous = stream[cursor - 1].0;
+                    !next.is_whitespace()
+                        && (matches!(
+                            previous,
+                            '/' | '-' | '_' | '=' | '&' | '?' | '#' | '+' | '~' | ':' | '%'
+                        ) || matches!(next, '/' | '?' | '&' | '=' | '#' | '+' | '_' | '-'))
+                });
+            if !continues {
+                break;
+            }
+            segments.push((segment_start, cursor - 1));
+            cursor += 1;
+            segment_start = cursor;
+            joins += 1;
+            continue;
+        }
+        if ch.is_whitespace() || matches!(ch, '<' | '>') {
+            break;
+        }
+        cursor += 1;
+    }
+    if cursor > segment_start {
+        segments.push((segment_start, cursor - 1));
+    }
+    trim_url_end(stream, index, &mut segments);
+    (!segments.is_empty()).then_some((segments, cursor))
+}
+
+/// Drop sentence punctuation and closing brackets that are not part of the
+/// URL from the end of the last segment. `url_start` is where the whole URL
+/// begins, so brackets opened on an earlier line still count.
+fn trim_url_end(stream: &[(char, usize)], url_start: usize, segments: &mut Vec<(usize, usize)>) {
+    while let Some(&(start, end)) = segments.last() {
+        let mut end = end;
+        while end >= start {
+            let ch = stream[end].0;
+            let trimmed = match ch {
+                '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '*' => true,
+                ')' | ']' | '}' => {
+                    let open = match ch {
+                        ')' => '(',
+                        ']' => '[',
+                        _ => '{',
+                    };
+                    let opened = stream[url_start..=end]
+                        .iter()
+                        .filter(|(c, _)| *c == open)
+                        .count();
+                    let closed = stream[url_start..=end]
+                        .iter()
+                        .filter(|(c, _)| *c == ch)
+                        .count();
+                    closed > opened
+                }
+                _ => false,
+            };
+            if !trimmed {
+                break;
+            }
+            end -= 1;
+        }
+        if end < start {
+            segments.pop();
+            continue;
+        }
+        if let Some(last) = segments.last_mut() {
+            last.1 = end;
+        }
+        break;
+    }
+}
+
+/// Whether a detected run is a URL worth opening rather than a bare prefix.
+fn is_usable_url(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+    {
+        !rest.is_empty()
+    } else if let Some(rest) = lower.strip_prefix("www.") {
+        !rest.is_empty()
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A two-page PDF whose first page links to a URL and to the second page.
+    fn pdf_with_links() -> Vec<u8> {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] \
+             /Annots [5 0 R 6 0 R 7 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>",
+            "<< /Type /Annot /Subtype /Link /Rect [20 250 120 270] \
+             /A << /S /URI /URI (https://example.com/a) >> >>",
+            "<< /Type /Annot /Subtype /Link /Rect [20 200 120 220] \
+             /Dest [4 0 R /Fit] >>",
+            // Not a link: a text annotation with a URL action must be ignored.
+            "<< /Type /Annot /Subtype /Text /Rect [20 150 120 170] \
+             /A << /S /URI /URI (https://example.com/b) >> >>",
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", index + 1, object).as_bytes());
+        }
+        let xref_offset = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn reads_uri_and_page_links() {
+        let pdf = Pdf::new(pdf_with_links()).unwrap();
+        let links = extract_links(&pdf, 0);
+        assert_eq!(links.len(), 2, "got {links:?}");
+        assert_eq!(
+            links[0].target,
+            LinkTarget::Uri("https://example.com/a".to_string())
+        );
+        assert_eq!(links[1].target, LinkTarget::Page(1));
+        // The rectangle is normalized to the page and flipped to top-left
+        // origin: y runs from 250..270 in user space, near the top of a
+        // 300pt-tall page.
+        let rect = links[0].rect;
+        assert!((rect.top_left_x - 0.1).abs() < 0.001);
+        assert!((rect.bottom_right_x - 0.6).abs() < 0.001);
+        assert!((rect.top_left_y - 0.1).abs() < 0.001);
+        assert!((rect.bottom_right_y - 1.0 / 6.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn pages_without_links_return_nothing() {
+        let pdf = Pdf::new(pdf_with_links()).unwrap();
+        assert!(extract_links(&pdf, 1).is_empty());
+        assert!(extract_links(&pdf, 9).is_empty());
+    }
+
+    fn glyph(text: &str, rect: PageRect) -> TextGlyph {
+        TextGlyph {
+            text: text.to_string(),
+            rect,
+        }
+    }
+
+    fn line(x0: f32, x1: f32, y: f32) -> PageRect {
+        PageRect::new(x0, y, x1, y + 0.02)
+    }
+
+    #[test]
+    fn finds_urls_printed_as_text() {
+        let glyphs = vec![
+            glyph("Visit ", line(0.05, 0.15, 0.1)),
+            glyph("https://example.com/a", line(0.15, 0.45, 0.1)),
+            glyph(".", line(0.45, 0.46, 0.1)),
+        ];
+        let links = text_links(&glyphs);
+        assert_eq!(links.len(), 1, "got {links:?}");
+        assert_eq!(
+            links[0].target,
+            LinkTarget::Uri("https://example.com/a".to_string())
+        );
+        // The trailing period is not part of the clickable region.
+        assert!((links[0].rect.top_left_x - 0.15).abs() < 0.001);
+        assert!((links[0].rect.bottom_right_x - 0.45).abs() < 0.001);
+    }
+
+    #[test]
+    fn trims_sentence_punctuation_but_keeps_balanced_brackets() {
+        let glyphs = vec![
+            glyph("See (", line(0.05, 0.1, 0.1)),
+            glyph("https://example.com/a)", line(0.1, 0.4, 0.1)),
+            glyph(").", line(0.4, 0.42, 0.1)),
+        ];
+        let links = text_links(&glyphs);
+        assert_eq!(links.len(), 1, "got {links:?}");
+        assert_eq!(
+            links[0].target,
+            LinkTarget::Uri("https://example.com/a".to_string())
+        );
+
+        // A closing bracket that belongs to the URL stays.
+        let glyphs = vec![glyph("https://example.com/Foo_(bar)", line(0.1, 0.4, 0.1))];
+        let links = text_links(&glyphs);
+        assert_eq!(
+            links[0].target,
+            LinkTarget::Uri("https://example.com/Foo_(bar)".to_string())
+        );
+    }
+
+    #[test]
+    fn a_bare_www_host_opens_as_https() {
+        let glyphs = vec![glyph("www.example.com/x", line(0.1, 0.4, 0.1))];
+        let links = text_links(&glyphs);
+        assert_eq!(
+            links[0].target,
+            LinkTarget::Uri("https://www.example.com/x".to_string())
+        );
+    }
+
+    #[test]
+    fn a_wrapped_url_is_joined_and_clickable_on_every_line() {
+        let glyphs = vec![
+            glyph("https://example.com/long/", line(0.1, 0.5, 0.1)),
+            glyph("/path", line(0.1, 0.2, 0.3)),
+        ];
+        let links = text_links(&glyphs);
+        assert_eq!(links.len(), 2, "got {links:?}");
+        let target = LinkTarget::Uri("https://example.com/long//path".to_string());
+        assert_eq!(links[0].target, target);
+        assert_eq!(links[1].target, target);
+        // Each line points at its own slice of the page.
+        assert!((links[0].rect.top_left_y - 0.1).abs() < 0.001);
+        assert!((links[1].rect.top_left_y - 0.3).abs() < 0.001);
+    }
+
+    #[test]
+    fn annotation_links_win_over_text_detection() {
+        let pdf = Pdf::new(pdf_with_links()).unwrap();
+        // The URL sits inside the first annotation's rectangle
+        // (x 0.1..0.6, y 0.1..1/6 in normalized coordinates).
+        let inside = vec![glyph("https://example.com/a", line(0.2, 0.5, 0.12))];
+        let links = page_links(&pdf, 0, &inside);
+        assert_eq!(links.len(), 2, "got {links:?}");
+
+        // Partially overlapping counts as covered: the annotation already
+        // makes that area clickable, even though its center lies outside.
+        let partial = vec![glyph("https://example.com/c", line(0.55, 0.75, 0.12))];
+        let links = page_links(&pdf, 0, &partial);
+        assert_eq!(links.len(), 2, "got {links:?}");
+
+        // Below it, the same URL is not covered, so it is added.
+        let outside = vec![glyph("https://example.com/b", line(0.2, 0.5, 0.8))];
+        let links = page_links(&pdf, 0, &outside);
+        assert_eq!(links.len(), 3, "got {links:?}");
+        assert_eq!(
+            links[2].target,
+            LinkTarget::Uri("https://example.com/b".to_string())
+        );
+    }
+}

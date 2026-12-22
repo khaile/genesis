@@ -1,5 +1,6 @@
 //! Page navigation, zoom, and scroll-triggered page turns.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{Context, ScrollDelta, ScrollEvent, ScrollHandle, Window};
@@ -26,7 +27,8 @@ impl GenesisApp {
             .get(next as usize)
             .copied()
             .unwrap_or(reader.page_aspect);
-        reader.text = std::sync::Arc::new(Vec::new());
+        reader.text = Arc::new(Vec::new());
+        reader.links = Arc::new(Vec::new());
         reader.selection = None;
         reader.requested_width = 0;
         reader.loading = true;

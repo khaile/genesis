@@ -210,6 +210,7 @@ impl GenesisApp {
                 tone,
                 tile,
                 text,
+                links,
                 elapsed_ms,
             } => {
                 let matches = self.reader.as_ref().is_some_and(|reader| {
@@ -225,6 +226,7 @@ impl GenesisApp {
                 {
                     *slot = Some(tile.image);
                     reader.text = text;
+                    reader.links = links;
                     reader.requested_tiles.remove(&tile.index);
                     reader.loading = false;
                     if reader.scroll_to_bottom_pending && tile.index == 0 {
