@@ -69,6 +69,10 @@ actions!(
         FirstPage,
         /// Go to the last reader page.
         LastPage,
+        /// Scroll the reader page content up.
+        ScrollUp,
+        /// Scroll the reader page content down.
+        ScrollDown,
         /// Zoom the reader page in.
         ZoomIn,
         /// Zoom the reader page out.
@@ -128,6 +132,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", BackToLibrary, Some("Settings")),
         KeyBinding::new("left", PrevPage, Some(READER_CONTEXT)),
         KeyBinding::new("right", NextPage, Some(READER_CONTEXT)),
+        KeyBinding::new("up", ScrollUp, Some(READER_CONTEXT)),
+        KeyBinding::new("down", ScrollDown, Some(READER_CONTEXT)),
         KeyBinding::new("k", PrevPage, Some(READER_CONTEXT)),
         KeyBinding::new("j", NextPage, Some(READER_CONTEXT)),
         KeyBinding::new("space", NextPage, Some(READER_CONTEXT)),
@@ -813,6 +819,8 @@ impl Render for GenesisApp {
             .on_action(cx.listener(Self::handle_prev_page))
             .on_action(cx.listener(Self::handle_first_page))
             .on_action(cx.listener(Self::handle_last_page))
+            .on_action(cx.listener(Self::handle_scroll_up))
+            .on_action(cx.listener(Self::handle_scroll_down))
             .on_action(cx.listener(Self::handle_zoom_in))
             .on_action(cx.listener(Self::handle_zoom_out))
             .on_action(cx.listener(Self::handle_zoom_reset))

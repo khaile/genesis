@@ -3,12 +3,50 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::{Context, ScrollDelta, ScrollEvent, ScrollHandle, Window};
+use gpui_kit::{Context, ScrollDelta, ScrollEvent, ScrollHandle, Window, point, px};
 
 use super::{MAX_ZOOM, MIN_ZOOM};
 use crate::app::GenesisApp;
 
+/// How far one Up/Down key press scrolls the page content, in logical pixels.
+const KEY_SCROLL_STEP: f32 = 100.0;
+
 impl GenesisApp {
+    /// Scroll the page content one key step in `direction` (+1 up, -1 down),
+    /// clamped to the page's scroll range. At the edge of the page, the key
+    /// press turns to the neighbouring page instead.
+    pub(crate) fn scroll_page(
+        &mut self,
+        direction: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at_edge = {
+            let Some(reader) = self.reader.as_mut() else {
+                return;
+            };
+
+            let handle = &reader.scroll_handle;
+            let offset = handle.offset();
+            let max_y = f32::from(handle.max_offset().y);
+            let next_y = (f32::from(offset.y) + direction * KEY_SCROLL_STEP).clamp(-max_y, 0.0);
+            if (next_y - f32::from(offset.y)).abs() < f32::EPSILON {
+                true
+            } else {
+                handle.set_offset(point(offset.x, px(next_y)));
+                false
+            }
+        };
+
+        if at_edge {
+            // Up heads for the previous page, down for the next.
+            self.change_page(if direction > 0.0 { -1 } else { 1 }, window, cx);
+        } else {
+            self.request_visible_tiles(window);
+            cx.notify();
+        }
+    }
+
     /// Move to `page` (clamped to the document) and reset per-page state,
     /// unless it is the page already shown. `scroll_to_bottom` decides where
     /// the new page starts.
@@ -16,6 +54,7 @@ impl GenesisApp {
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
+
         reader.active_toc = None;
         let next = page.min(reader.page_count.saturating_sub(1));
         if next == reader.page {
@@ -27,6 +66,7 @@ impl GenesisApp {
             .get(next as usize)
             .copied()
             .unwrap_or(reader.page_aspect);
+
         reader.text = Arc::new(Vec::new());
         reader.links = Arc::new(Vec::new());
         reader.selection = None;

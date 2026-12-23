@@ -2,8 +2,8 @@
 
 use super::{
     About, BackToLibrary, CheckForUpdates, CopySelection, ExplainSelection, Find, FirstPage,
-    GenesisApp, LastPage, NextPage, OpenFile, OpenSettings, PrevPage, Quit, SettingsTab,
-    SidebarTab, SyncNow, ToggleBookmark, ToggleBookmarksPanel, ToggleContentsPanel,
+    GenesisApp, LastPage, NextPage, OpenFile, OpenSettings, PrevPage, Quit, ScrollDown, ScrollUp,
+    SettingsTab, SidebarTab, SyncNow, ToggleBookmark, ToggleBookmarksPanel, ToggleContentsPanel,
     ToggleFullscreen, ZoomIn, ZoomOut, ZoomReset,
 };
 use gpui_kit::prelude::*;
@@ -52,6 +52,24 @@ impl GenesisApp {
         cx: &mut Context<Self>,
     ) {
         self.change_page(-1, window, cx);
+    }
+
+    pub(super) fn handle_scroll_up(
+        &mut self,
+        _: &ScrollUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll_page(1.0, window, cx);
+    }
+
+    pub(super) fn handle_scroll_down(
+        &mut self,
+        _: &ScrollDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll_page(-1.0, window, cx);
     }
 
     pub(super) fn handle_first_page(
