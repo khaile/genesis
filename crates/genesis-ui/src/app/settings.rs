@@ -312,6 +312,12 @@ impl GenesisApp {
 
     pub(crate) fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let config = self.collect_bucket_config(cx);
+
+        if let Err(message) = config.validate_for_save() {
+            self.set_status(self.message_text(&message), StatusKind::Error, cx);
+            return;
+        }
+
         // Validate the sampling fields before anything is persisted, so a
         // typo keeps the modal open instead of saving a half-edited form.
         let llm = match self.collect_llm_config(cx) {
