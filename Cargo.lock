@@ -2443,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "genesis"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "genesis-core",
  "genesis-ui",
@@ -2455,7 +2455,7 @@ dependencies = [
 
 [[package]]
 name = "genesis-core"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2496,11 +2496,11 @@ dependencies = [
 
 [[package]]
 name = "genesis-types"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "genesis-ui"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "genesis-core",
