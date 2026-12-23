@@ -13,7 +13,7 @@ dirs = "7.0.0"
 hayro = "0.10.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 memmap2 = "0.9.12"
-rune = { git = "https://github.com/anomalyco/rune", rev = "c3f06a50a57bc0b7cd6edc7335913e764c13f573" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084" }
 rusqlite = { version = "0.44.0", default-features = false, features = [
     "bundled",
 ] }
@@ -56,10 +56,3 @@ new_without_default = "warn"
 should_implement_trait = "warn"
 must_use_candidate = "warn"
 unwrap_used = "warn"
-
-# Rune pins its own wgpu/naga forks; a consumer must repeat the patches at the
-# same revision or Cargo builds a mismatched GPU stack.
-[patch.crates-io]
-wgpu = { git = "https://github.com/anomalyco/rune", rev = "c3f06a50a57bc0b7cd6edc7335913e764c13f573" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "c3f06a50a57bc0b7cd6edc7335913e764c13f573" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "c3f06a50a57bc0b7cd6edc7335913e764c13f573" }
