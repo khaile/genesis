@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use genesis_core::db::Document;
+use genesis_core::db::{Document, HighlightColor};
 use genesis_pdf::links::LinkTarget;
 use genesis_pdf::page_layout::{DEFAULT_ASPECT, PageLayout};
 use genesis_pdf::pdf::PageTone;
@@ -22,7 +22,7 @@ use gpui_kit::{Context, ScrollHandle, Window};
 use rust_i18n::t;
 use ureq::http::Uri;
 
-use super::{GenesisApp, PageSize, ReaderState, SidebarTab, StatusKind, View};
+use super::{GenesisApp, PageSize, ReaderState, SidebarTab, StatusKind, UndoStep, View};
 
 /// Default width of the reader's contents/bookmarks sidebar.
 pub(crate) const SIDEBAR_WIDTH: f32 = 288.0;
@@ -39,6 +39,17 @@ pub(crate) const READER_PADDING: f32 = 64.0;
 /// Zoom bounds, as a multiplier of the reading area's width.
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 4.0;
+
+/// How many reader changes can be undone.
+const UNDO_LIMIT: usize = 20;
+
+/// Push an undo step, dropping the oldest when the stack is full.
+pub(super) fn push_undo(stack: &mut Vec<UndoStep>, step: UndoStep) {
+    if stack.len() == UNDO_LIMIT {
+        stack.remove(0);
+    }
+    stack.push(step);
+}
 
 /// Clamp a dragged sidebar edge at window x-coordinate `x` to sensible bounds.
 fn clamp_sidebar_width(x: f32, viewport: f32) -> f32 {
@@ -111,6 +122,8 @@ impl GenesisApp {
             links: Arc::new(Vec::new()),
             selection: None,
             selecting: false,
+            last_color: HighlightColor::default(),
+            undo: Vec::new(),
             explain: None,
             sidebar_tab: SidebarTab::Contents,
             show_sidebar: false,
@@ -173,6 +186,51 @@ impl GenesisApp {
                 .library
                 .save_reading_state(&reader.document.id, reader.page, reader.zoom);
         }
+    }
+
+    /// Undo the last annotation or bookmark change of the open document.
+    pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
+        let Some((document_id, step)) = self.reader.as_mut().and_then(|reader| {
+            let step = reader.undo.pop()?;
+            Some((reader.document.id.clone(), step))
+        }) else {
+            return;
+        };
+        let restored = match &step {
+            UndoStep::Highlights { highlights, .. } => {
+                self.library.replace_highlights(&document_id, highlights)
+            }
+            UndoStep::Bookmarks(bookmarks) => {
+                self.library.replace_bookmarks(&document_id, bookmarks)
+            }
+        };
+        match restored {
+            Ok(()) => match step {
+                UndoStep::Highlights { last_color, .. } => {
+                    self.reload_highlights();
+                    if let Some(reader) = self.reader.as_mut() {
+                        reader.last_color = last_color;
+                    }
+                    self.set_status(t!("status.undone"), StatusKind::Info, cx);
+                }
+                UndoStep::Bookmarks(_) => {
+                    self.reload_bookmarks();
+                    self.set_status(t!("status.bookmark_undone"), StatusKind::Info, cx);
+                }
+            },
+            Err(error) => {
+                // Keep the step so the undo can be retried.
+                if let Some(reader) = self.reader.as_mut() {
+                    push_undo(&mut reader.undo, step);
+                }
+                self.set_status(
+                    t!("status.undo_failed", error = error.to_string()),
+                    StatusKind::Error,
+                    cx,
+                );
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn back_to_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -242,6 +300,33 @@ fn open_url_in_browser(url: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, is_safe_uri};
+
+    #[test]
+    fn the_undo_stack_drops_the_oldest_step() {
+        use super::{UNDO_LIMIT, push_undo};
+        use crate::app::UndoStep;
+        use genesis_core::db::Bookmark;
+
+        let bookmark = |page: u32| Bookmark {
+            document_id: "abc".to_string(),
+            page,
+            label: None,
+            created_at: 0,
+        };
+        let mut stack = Vec::new();
+        for page in 0..(UNDO_LIMIT as u32 + 3) {
+            push_undo(&mut stack, UndoStep::Bookmarks(vec![bookmark(page)]));
+        }
+        assert_eq!(stack.len(), UNDO_LIMIT);
+        let UndoStep::Bookmarks(oldest) = &stack[0] else {
+            panic!("expected a bookmark step");
+        };
+        assert_eq!(oldest[0].page, 3);
+        let UndoStep::Bookmarks(newest) = &stack[UNDO_LIMIT - 1] else {
+            panic!("expected a bookmark step");
+        };
+        assert_eq!(newest[0].page, UNDO_LIMIT as u32 + 2);
+    }
 
     #[test]
     fn only_web_and_mail_links_may_launch() {

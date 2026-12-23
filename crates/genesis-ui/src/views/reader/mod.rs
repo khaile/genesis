@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use rust_i18n::t;
 
-use genesis_core::db::{HighlightColor, ranges_cover};
+use genesis_core::db::{AnnotationStyle, HighlightColor, ranges_cover};
 use genesis_pdf::links::LinkTarget;
 
 use crate::{
@@ -50,7 +50,7 @@ const POPUP_BUTTON_PAD: f32 = 5.5;
 /// Padding between the popup buttons and the wrapper behind them.
 const POPUP_PAD: f32 = 4.0;
 /// Estimated popup width, for placing it on the page.
-const POPUP_WIDTH: f32 = 226.0 + POPUP_PAD * 2.0;
+const POPUP_WIDTH: f32 = 260.0 + POPUP_PAD * 2.0;
 /// Estimated popup height, for placing it on the page.
 const POPUP_HEIGHT: f32 = 26.0 + POPUP_PAD * 2.0;
 /// Hit box of one highlight color in the selection popup.
@@ -71,8 +71,8 @@ impl GenesisApp {
         let text = reader.text.clone();
         let selection_bounds = reader.selection.map(|selection| selection.range());
         let selection = selection_bounds.map(|(start, end)| GlyphRange::new(start, end));
-        let selection_head = reader.selection.map(|selection| selection.head);
         let selecting = reader.selecting;
+        let last_color = reader.last_color;
         let highlight_marks: Vec<HighlightMark> = reader
             .highlights
             .iter()
@@ -80,11 +80,12 @@ impl GenesisApp {
             .map(|highlight| HighlightMark {
                 range: GlyphRange::new(highlight.start, highlight.end),
                 color: highlight.color,
+                style: highlight.style,
             })
             .collect();
         // A swatch is ringed only when this color already covers the whole
-        // selection, which is the click that removes it. A mere overlap
-        // recolors or extends, so it must not offer removal.
+        // selection as a highlight, which is the click that removes it. A mere
+        // overlap recolors or extends, so it must not offer removal.
         let active_colors: Vec<HighlightColor> = HighlightColor::ALL
             .into_iter()
             .filter(|color| {
@@ -92,13 +93,32 @@ impl GenesisApp {
                     let ranges: Vec<(usize, usize)> = reader
                         .highlights
                         .iter()
-                        .filter(|highlight| highlight.page == page && highlight.color == *color)
+                        .filter(|highlight| {
+                            highlight.page == page
+                                && highlight.color == *color
+                                && highlight.style == AnnotationStyle::Highlight
+                        })
                         .map(|highlight| (highlight.start, highlight.end))
                         .collect();
                     ranges_cover(&ranges, start, end)
                 })
             })
             .collect();
+        // The underline button is ringed when its own annotation covers the
+        // selection, so it is the click that removes it.
+        let underline_active = selection_bounds.is_some_and(|(start, end)| {
+            let ranges: Vec<(usize, usize)> = reader
+                .highlights
+                .iter()
+                .filter(|highlight| {
+                    highlight.page == page
+                        && highlight.color == last_color
+                        && highlight.style == AnnotationStyle::Underline
+                })
+                .map(|highlight| (highlight.start, highlight.end))
+                .collect();
+            ranges_cover(&ranges, start, end)
+        });
         let marks = PageMarks {
             highlights: highlight_marks,
             selection,
@@ -247,26 +267,27 @@ impl GenesisApp {
                 );
             }
             if !selecting
-                && selection.is_some_and(|range| range.len() > 1)
-                && let Some(glyph) = selection_head.and_then(|head| text.get(head))
+                && let Some((start, end)) = selection_bounds
+                && end > start
+                && let Some(glyphs) = text.get(start..=end)
             {
-                const GAP: f32 = 4.0;
-                // Sit next to the end of the selection: to the right of the
-                // cursor when there is room, otherwise to its left.
-                let right = glyph.rect.bottom_right_x * display.width + GAP;
-                let left = if right + POPUP_WIDTH <= display.width - 8.0 {
-                    right
-                } else {
-                    (glyph.rect.top_left_x * display.width - POPUP_WIDTH - GAP)
-                        .clamp(8.0, (display.width - POPUP_WIDTH - 8.0).max(8.0))
-                };
-                // Hover just above the line, or just below it when the
-                // selection starts at the top of the page.
-                let above = glyph.rect.top_left_y * display.height - POPUP_HEIGHT - GAP;
+                const GAP: f32 = 20.0;
+                // Span of the selection, in page fractions.
+                let mut span = glyphs[0].rect;
+                for glyph in &glyphs[1..] {
+                    span = span.union(glyph.rect);
+                }
+                // Centered above the selection, clamped to the page.
+                let center = (span.top_left_x + span.bottom_right_x) / 2.0 * display.width;
+                let left = (center - POPUP_WIDTH / 2.0)
+                    .clamp(8.0, (display.width - POPUP_WIDTH - 8.0).max(8.0));
+                // Sit 20px above the selection, or just below it when it
+                // starts at the top of the page.
+                let above = span.top_left_y * display.height - POPUP_HEIGHT - GAP;
                 let top = if above >= 8.0 {
                     above
                 } else {
-                    (glyph.rect.bottom_right_y * display.height + GAP)
+                    (span.bottom_right_y * display.height + GAP)
                         .min((display.height - POPUP_HEIGHT - 8.0).max(8.0))
                 };
                 let mut swatches = Vec::new();
@@ -297,6 +318,9 @@ impl GenesisApp {
                                 .border_color(theme::border())
                                 .bg(theme::surface())
                                 .shadow_lg()
+                                .child(div().flex().items_center().gap_0p5().children(swatches))
+                                .child(self.underline_button(last_color, underline_active, cx))
+                                .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(theme::border()))
                                 .child(self.popup_button(
                                     "copy-selection-popup",
                                     IconName::Copy,
@@ -310,8 +334,7 @@ impl GenesisApp {
                                     t!("reader.explain_selection"),
                                     Self::on_explain_popup_click,
                                     cx,
-                                ))
-                                .child(div().flex().items_center().gap_0p5().children(swatches)),
+                                )),
                         ),
                 );
             }
@@ -437,7 +460,7 @@ impl GenesisApp {
     }
 
     /// One color choice in the selection popup: a colored dot, ringed when
-    /// that color already covers the whole selection.
+    /// that color already covers the whole selection as a highlight.
     fn highlight_swatch(
         &self,
         index: usize,
@@ -479,6 +502,56 @@ impl GenesisApp {
             .child(dot)
             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                 this.toggle_highlight(color, cx);
+            }))
+    }
+
+    /// The popup's underline action: underlines the selection in the
+    /// last-used color, ringed when that underline already covers it.
+    fn underline_button(
+        &self,
+        color: HighlightColor,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let name = highlight_label(color);
+        let label: SharedString = if active {
+            t!("reader.underline_remove", color = name)
+        } else {
+            t!("reader.underline_apply", color = name)
+        }
+        .into_owned()
+        .into();
+        let glyph = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(POPUP_DOT + 4.0))
+            .rounded_full()
+            .when(active, |this| this.border_1().border_color(theme::ink()))
+            .child(
+                div()
+                    .text_size(theme::rem(12.))
+                    .font_weight(theme::WEIGHT_SEMIBOLD)
+                    .text_color(theme::ink())
+                    .border_b(px(1.5))
+                    // The bar previews the color the underline will use.
+                    .border_color(theme::underline(color))
+                    .child("U"),
+            );
+        button("annotation-underline")
+            .ghost()
+            .cursor_pointer()
+            .tooltip(label.clone())
+            .accessibility_label(label)
+            // The ring shows whether the click removes; assistive tech gets
+            // the pressed state too.
+            .toggled(active)
+            .with_size(px(POPUP_SWATCH))
+            .p_0()
+            .rounded_full()
+            .child(glyph)
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.toggle_underline(cx);
             }))
     }
 

@@ -8,7 +8,7 @@ use gpui_kit::{
     prelude::*, px, size,
 };
 
-use genesis_core::db::HighlightColor;
+use genesis_core::db::{AnnotationStyle, HighlightColor};
 use genesis_pdf::text_layer::{PageRect, TextGlyph};
 
 use crate::{app::GenesisApp, theme};
@@ -28,11 +28,6 @@ impl GlyphRange {
             start: start.min(end),
             end: start.max(end),
         }
-    }
-
-    /// How many glyphs the range covers.
-    pub(super) fn len(&self) -> usize {
-        self.end.saturating_sub(self.start) + 1
     }
 
     /// The glyphs the range covers.
@@ -63,6 +58,11 @@ impl TileSpan {
         y >= self.top && y < self.bottom
     }
 
+    /// Whether any part of a rect's vertical extent lies in the slice.
+    fn intersects(&self, rect: PageRect) -> bool {
+        rect.top_left_y < self.bottom && rect.bottom_right_y > self.top
+    }
+
     /// Where a page fraction sits in the slice: 0 at its top, 1 at its bottom.
     fn local(&self, y: f32) -> f32 {
         (y - self.top) / self.height()
@@ -74,23 +74,20 @@ impl TileSpan {
     }
 }
 
-/// Paint one inclusive glyph range, merging neighbours into line runs so the
-/// highlight has no seams between glyphs.
-fn paint_glyph_range(
-    window: &mut Window,
+/// How thick an underline is on screen, in logical pixels.
+const UNDERLINE_THICKNESS: f32 = 2.0;
+
+/// Merge an inclusive glyph range into per-line runs, keeping glyphs for which
+/// `keep` holds.
+fn glyph_runs(
     glyphs: &[TextGlyph],
     range: GlyphRange,
-    tile: TileSpan,
-    bounds: Bounds<Pixels>,
-    color: gpui_kit::Hsla,
-) {
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
+    keep: impl Fn(PageRect) -> bool,
+) -> Vec<PageRect> {
     let mut runs: Vec<PageRect> = Vec::new();
 
     for glyph in range.glyphs(glyphs) {
-        let center = (glyph.rect.top_left_y + glyph.rect.bottom_right_y) / 2.0;
-        if !tile.contains(center) {
+        if !keep(glyph.rect) {
             continue;
         }
 
@@ -112,16 +109,76 @@ fn paint_glyph_range(
         runs.push(rect);
     }
 
-    for run in runs {
-        let top = tile.local(run.top_left_y);
-        let bottom = tile.local(run.bottom_right_y);
-        let origin = point(
-            bounds.left() + px(run.top_left_x * width),
-            bounds.top() + px(top * height),
-        );
+    runs
+}
 
-        let quad_size = size(px(run.width() * width), px((bottom - top) * height));
-        window.paint_quad(fill(Bounds::new(origin, quad_size), color));
+/// Paint a horizontal slice of a line run, from `from` to `to` (page
+/// fractions of the height).
+fn paint_run_slice(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    tile: TileSpan,
+    run: PageRect,
+    from: f32,
+    to: f32,
+    color: gpui_kit::Hsla,
+) {
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let top = tile.local(from);
+    let bottom = tile.local(to);
+    let origin = point(
+        bounds.left() + px(run.top_left_x * width),
+        bounds.top() + px(top * height),
+    );
+
+    let quad_size = size(px(run.width() * width), px((bottom - top) * height));
+    window.paint_quad(fill(Bounds::new(origin, quad_size), color));
+}
+
+/// Paint one inclusive glyph range, merging neighbours into line runs so the
+/// highlight has no seams between glyphs.
+fn paint_glyph_range(
+    window: &mut Window,
+    glyphs: &[TextGlyph],
+    range: GlyphRange,
+    tile: TileSpan,
+    bounds: Bounds<Pixels>,
+    color: gpui_kit::Hsla,
+) {
+    for run in glyph_runs(glyphs, range, |rect| {
+        tile.contains((rect.top_left_y + rect.bottom_right_y) / 2.0)
+    }) {
+        paint_run_slice(
+            window,
+            bounds,
+            tile,
+            run,
+            run.top_left_y,
+            run.bottom_right_y,
+            color,
+        );
+    }
+}
+
+/// Paint one inclusive glyph range as a line under the text.
+fn paint_underline_range(
+    window: &mut Window,
+    glyphs: &[TextGlyph],
+    range: GlyphRange,
+    tile: TileSpan,
+    bounds: Bounds<Pixels>,
+    color: gpui_kit::Hsla,
+) {
+    // The thickness is fixed on screen, so convert it to page fractions for
+    // this tile; a zoomed-out page draws it proportionally thicker.
+    let px_per_fraction = f32::from(bounds.size.height) / tile.height();
+    let thickness = UNDERLINE_THICKNESS / px_per_fraction.max(1.0);
+    // Paint any line the slice overlaps: a thin underline at the very bottom
+    // of a glyph would otherwise be clipped away at a tile boundary.
+    for run in glyph_runs(glyphs, range, |rect| tile.intersects(rect)) {
+        let top = run.bottom_right_y - thickness;
+        paint_run_slice(window, bounds, tile, run, top, run.bottom_right_y, color);
     }
 }
 
@@ -132,11 +189,12 @@ pub(super) struct MatchMark {
     pub(super) active: bool,
 }
 
-/// One stored highlight painted over a page tile.
+/// One stored annotation painted over a page tile.
 #[derive(Clone, Copy)]
 pub(super) struct HighlightMark {
     pub(super) range: GlyphRange,
     pub(super) color: HighlightColor,
+    pub(super) style: AnnotationStyle,
 }
 
 /// Text ranges painted over a page tile: stored highlights, the user's
@@ -167,17 +225,27 @@ pub(super) fn selectable_page(
                 tracing::error!(%error, "could not paint the PDF page");
             }
 
-            // Stored highlights first, then search hits (the active one on
+            // Stored annotations first, then search hits (the active one on
             // top), then the live selection.
             for mark in &marks.highlights {
-                paint_glyph_range(
-                    window,
-                    &glyphs,
-                    mark.range,
-                    tile,
-                    bounds,
-                    theme::highlight(mark.color),
-                );
+                match mark.style {
+                    AnnotationStyle::Highlight => paint_glyph_range(
+                        window,
+                        &glyphs,
+                        mark.range,
+                        tile,
+                        bounds,
+                        theme::highlight(mark.color),
+                    ),
+                    AnnotationStyle::Underline => paint_underline_range(
+                        window,
+                        &glyphs,
+                        mark.range,
+                        tile,
+                        bounds,
+                        theme::underline(mark.color),
+                    ),
+                }
             }
 
             for active in [false, true] {
@@ -328,4 +396,65 @@ fn glyph_distance(glyph: &TextGlyph, x: f32, y: f32) -> f32 {
     };
 
     (center_y - y).abs() * 4.0 + horizontal + (center_x - x).abs() * 0.05
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GlyphRange, TileSpan, glyph_runs};
+    use genesis_pdf::text_layer::{PageRect, TextGlyph};
+
+    fn glyph(x0: f32, x1: f32, y0: f32, y1: f32) -> TextGlyph {
+        TextGlyph {
+            text: "a".to_string(),
+            rect: PageRect::new(x0, y0, x1, y1),
+        }
+    }
+
+    #[test]
+    fn glyph_runs_join_neighbours_on_a_line_but_not_across_lines() {
+        let glyphs = vec![
+            glyph(0.10, 0.20, 0.10, 0.12),
+            glyph(0.20, 0.30, 0.10, 0.12),
+            glyph(0.10, 0.20, 0.20, 0.22),
+        ];
+        let runs = glyph_runs(&glyphs, GlyphRange::new(0, 2), |_| true);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0], PageRect::new(0.10, 0.10, 0.30, 0.12));
+        assert_eq!(runs[1], PageRect::new(0.10, 0.20, 0.20, 0.22));
+    }
+
+    #[test]
+    fn glyph_runs_bridge_spaces_but_not_column_gutters() {
+        let near = vec![glyph(0.10, 0.20, 0.10, 0.12), glyph(0.22, 0.30, 0.10, 0.12)];
+        assert_eq!(glyph_runs(&near, GlyphRange::new(0, 1), |_| true).len(), 1);
+
+        let gutter = vec![glyph(0.10, 0.20, 0.10, 0.12), glyph(0.50, 0.60, 0.10, 0.12)];
+        assert_eq!(
+            glyph_runs(&gutter, GlyphRange::new(0, 1), |_| true).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn glyph_runs_keep_only_what_the_filter_accepts() {
+        let glyphs = vec![glyph(0.10, 0.20, 0.10, 0.12), glyph(0.20, 0.30, 0.10, 0.12)];
+        assert!(glyph_runs(&glyphs, GlyphRange::new(0, 1), |_| false).is_empty());
+        // Only the second glyph: the first cannot bridge into it.
+        let runs = glyph_runs(&glyphs, GlyphRange::new(0, 1), |rect| {
+            rect.top_left_x >= 0.2
+        });
+        assert_eq!(runs, vec![PageRect::new(0.20, 0.10, 0.30, 0.12)]);
+    }
+
+    #[test]
+    fn a_tile_keeps_runs_that_only_intersect_it() {
+        let tile = TileSpan::new(0.2, 0.4);
+        // The glyph's center is above the slice, but its bottom crosses in.
+        let straddling = PageRect::new(0.0, 0.18, 1.0, 0.205);
+        assert!(!tile.contains((straddling.top_left_y + straddling.bottom_right_y) / 2.0));
+        assert!(tile.intersects(straddling));
+        // A rect entirely above the slice touches neither.
+        let above = PageRect::new(0.0, 0.10, 1.0, 0.19);
+        assert!(!tile.intersects(above));
+    }
 }

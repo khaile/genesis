@@ -62,6 +62,37 @@ impl HighlightColor {
     }
 }
 
+/// How an annotation is drawn over the text it covers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AnnotationStyle {
+    /// A translucent fill behind the text.
+    #[default]
+    Highlight,
+    /// A line under the text.
+    Underline,
+}
+
+impl AnnotationStyle {
+    /// The stored spelling of this style.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Highlight => "highlight",
+            Self::Underline => "underline",
+        }
+    }
+
+    /// Parse a stored spelling, accepting either case; `None` when unknown.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "highlight" => Some(Self::Highlight),
+            "underline" => Some(Self::Underline),
+            _ => None,
+        }
+    }
+}
+
 /// A highlighted passage on one page.
 ///
 /// The range is glyph indices into the page's text layer, the same space the
@@ -81,6 +112,8 @@ pub struct Highlight {
     pub end: usize,
     /// The color it is drawn in.
     pub color: HighlightColor,
+    /// Whether it is filled or underlined.
+    pub style: AnnotationStyle,
     /// The passage's text.
     pub text: String,
     /// When it was created, as a Unix timestamp.
@@ -134,6 +167,24 @@ mod tests {
     }
 
     #[test]
+    fn styles_round_trip_through_their_stored_spelling() {
+        for style in [AnnotationStyle::Highlight, AnnotationStyle::Underline] {
+            assert_eq!(AnnotationStyle::parse(style.as_str()), Some(style));
+        }
+        assert_eq!(
+            AnnotationStyle::parse(" Underline "),
+            Some(AnnotationStyle::Underline)
+        );
+        assert_eq!(AnnotationStyle::parse("strike"), None);
+    }
+
+    #[test]
+    fn the_default_annotation_is_a_yellow_highlight() {
+        assert_eq!(HighlightColor::default(), HighlightColor::Yellow);
+        assert_eq!(AnnotationStyle::default(), AnnotationStyle::Highlight);
+    }
+
+    #[test]
     fn highlights_intersect_by_glyph_range() {
         let highlight = Highlight {
             id: 1,
@@ -142,6 +193,7 @@ mod tests {
             start: 10,
             end: 20,
             color: HighlightColor::Yellow,
+            style: AnnotationStyle::Highlight,
             text: "passage".to_string(),
             created_at: 0,
         };

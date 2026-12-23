@@ -15,8 +15,8 @@ use tokio::sync::mpsc as async_mpsc;
 use crate::{
     config::BucketConfig,
     db::{
-        Bookmark, Db, Document, Highlight, HighlightChange, HighlightColor, LibraryEntry,
-        ReadingState,
+        AnnotationStyle, Bookmark, Db, Document, Highlight, HighlightChange, HighlightColor,
+        LibraryEntry, ReadingState,
     },
     import::{import_pdf_file, normalize_document_name},
     message::Message,
@@ -400,9 +400,13 @@ impl Library {
         self.core.db.highlights(document_id)
     }
 
-    /// Add, recolor, or remove a highlight over a glyph range; returns what
+    /// Add, recolor, or remove an annotation over a glyph range; returns what
     /// happened so the caller can report it. `text_for` supplies the passage
-    /// of each range written, including a piece trimmed off an old highlight.
+    /// of each range written, including a piece trimmed off an old annotation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a toggle names its target, the glyph range, the look, and how to read the text"
+    )]
     pub fn toggle_highlight(
         &self,
         document_id: &str,
@@ -410,11 +414,23 @@ impl Library {
         start: usize,
         end: usize,
         color: HighlightColor,
+        style: AnnotationStyle,
         text_for: impl Fn(usize, usize) -> String,
     ) -> Result<HighlightChange> {
         self.core
             .db
-            .toggle_highlight(document_id, page, start, end, color, text_for)
+            .toggle_highlight(document_id, page, start, end, color, style, text_for)
+    }
+
+    /// Replace every annotation of a document with `highlights`, as one step.
+    /// Row ids are kept, so this restores exactly the annotations it undoes.
+    pub fn replace_highlights(&self, document_id: &str, highlights: &[Highlight]) -> Result<()> {
+        self.core.db.replace_highlights(document_id, highlights)
+    }
+
+    /// Replace every bookmark of a document with `bookmarks`, as one step.
+    pub fn replace_bookmarks(&self, document_id: &str, bookmarks: &[Bookmark]) -> Result<()> {
+        self.core.db.replace_bookmarks(document_id, bookmarks)
     }
 
     /// Every category in the library, sorted case-insensitively.

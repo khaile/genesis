@@ -1,7 +1,7 @@
 //! Bookmark queries.
 
 use super::now_unix;
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use super::Db;
 use genesis_types::Bookmark;
@@ -67,6 +67,41 @@ impl Db {
             "DELETE FROM bookmarks WHERE document_id = ?1 AND page = ?2",
             params![document_id, page as i64],
         )?;
+        Ok(())
+    }
+
+    /// Replace every bookmark of a document with `bookmarks`, as one step.
+    /// Used to undo a change.
+    pub fn replace_bookmarks(&self, document_id: &str, bookmarks: &[Bookmark]) -> Result<()> {
+        if let Some(foreign) = bookmarks
+            .iter()
+            .find(|bookmark| bookmark.document_id != document_id)
+        {
+            bail!(
+                "bookmark on page {} belongs to {}, not {document_id}",
+                foreign.page + 1,
+                foreign.document_id
+            );
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM bookmarks WHERE document_id = ?1",
+            [document_id],
+        )?;
+        for bookmark in bookmarks {
+            tx.execute(
+                "INSERT INTO bookmarks (document_id, page, label, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    document_id,
+                    bookmark.page as i64,
+                    bookmark.label,
+                    bookmark.created_at
+                ],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 }
