@@ -858,6 +858,42 @@ mod tests {
     }
 
     #[test]
+    fn rename_collision_retries_keep_the_disambiguated_copy() {
+        let fixture = fixture();
+        seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));
+        seed(&fixture, "pdfs/B.pdf", sample_pdf("other"));
+        fixture.library.sync_now().unwrap();
+        let document = fixture
+            .library
+            .entries()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.document.file_name == "a.pdf")
+            .unwrap()
+            .document;
+        let expected = format!("pdfs/B-{}.pdf", &document.id[..8]);
+
+        fixture.library.rename(&document.id, "B").unwrap();
+        fixture.library.sync_now().unwrap();
+        assert!(fixture.store.keys().contains(&expected));
+
+        fixture.library.sync_now().unwrap();
+        assert!(
+            fixture.store.keys().contains(&expected),
+            "a retry must not delete the copy when its key is also the source"
+        );
+
+        fixture.library.sync_now().unwrap();
+        let after = document_by_id(&fixture.library, &document.id).unwrap();
+        assert_eq!(
+            after.remote_key.as_deref(),
+            Some(expected.as_str()),
+            "a retry must not rebind the document to the colliding object's key"
+        );
+        assert!(fixture.store.keys().contains(&"pdfs/B.pdf".to_string()));
+    }
+
+    #[test]
     fn remove_marks_bucket_keys_before_deleting_the_row() {
         let fixture = fixture();
         seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));
