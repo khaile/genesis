@@ -35,7 +35,8 @@ pub fn extract_toc(pdf: &Pdf) -> Vec<TocEntry> {
     entries
 }
 
-fn page_index(pdf: &Pdf) -> HashMap<ObjectIdentifier, u32> {
+/// Map each page's object identifier to its zero-based position.
+pub(crate) fn page_index(pdf: &Pdf) -> HashMap<ObjectIdentifier, u32> {
     let mut index = HashMap::new();
     for (position, page) in pdf.pages().iter().enumerate() {
         if let Some(id) = page.raw().obj_id() {
@@ -95,7 +96,9 @@ fn walk(
     }
 }
 
-fn resolve_destination(
+/// Resolve a PDF destination (an array, a name, or a string naming one) to a
+/// zero-based page index.
+pub(crate) fn resolve_destination(
     destination: Object<'_>,
     xref: &XRef,
     page_index: &HashMap<ObjectIdentifier, u32>,
@@ -166,7 +169,7 @@ fn find_in_name_tree<'a>(node: &Dict<'a>, target: &str) -> Option<Object<'a>> {
 
 /// PDF strings are either UTF-16BE (with a BOM) or PDFDocEncoding, which is
 /// close enough to Latin-1 for titles.
-fn decode_pdf_string(bytes: &[u8]) -> String {
+pub(crate) fn decode_pdf_string(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
         let units: Vec<u16> = rest
             .as_chunks::<2>()

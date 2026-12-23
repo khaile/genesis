@@ -820,6 +820,35 @@ impl GenesisApp {
                     ),
             );
         }
+        // Link annotations become transparent click targets over the page.
+        // They sit above the page's text handlers and stop the press, so
+        // clicking a link activates it instead of starting a selection.
+        for (index, link) in reader.links.iter().enumerate() {
+            let target = link.target.clone();
+            let label = match &link.target {
+                genesis_pdf::links::LinkTarget::Uri(uri) => uri.clone(),
+                genesis_pdf::links::LinkTarget::Page(page) => {
+                    format!("Go to page {}", page + 1)
+                }
+            };
+            page_column = page_column.child(
+                el()
+                    .key(format!("page-link-{index}"))
+                    .pin(
+                        Some(link.rect.top_left_x * display_width),
+                        Some(link.rect.top_left_y * display_height),
+                        None,
+                        None,
+                    )
+                    .w(link.rect.width() * display_width)
+                    .h(link.rect.height() * display_height)
+                    .cursor(Cursor::Pointer)
+                    .label(label)
+                    .on_press(move |app: &mut GenesisApp, tx: &mut Tx| {
+                        app.activate_link(target.clone(), tx)
+                    }),
+            );
+        }
         page_column = page_column.child(
             el().key("page-overlay")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

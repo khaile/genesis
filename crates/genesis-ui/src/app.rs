@@ -311,6 +311,8 @@ pub(crate) struct ReaderState {
     /// changes by another route.
     pub active_toc: Option<usize>,
     pub text: Arc<Vec<TextGlyph>>,
+    /// Clickable link regions of the current page.
+    pub links: Arc<Vec<genesis_pdf::links::PageLink>>,
     /// Selectable text layer over the rendered page.
     pub layer: Option<PageTextLayer>,
     pub sidebar_tab: SidebarTab,
@@ -888,6 +890,7 @@ impl GenesisApp {
             collapsed_toc: HashSet::new(),
             active_toc: None,
             text: Arc::new(Vec::new()),
+            links: Arc::new(Vec::new()),
             layer: None,
             sidebar_tab: SidebarTab::Contents,
             show_sidebar: false,
@@ -1083,6 +1086,7 @@ impl GenesisApp {
                 width,
                 tile,
                 text,
+                links,
                 elapsed_ms,
                 tone,
             } => {
@@ -1106,6 +1110,7 @@ impl GenesisApp {
                         reader.text = text;
                         reader.layer = Some(PageTextLayer::new(&reader.text));
                     }
+                    reader.links = links;
                     reader.requested_tiles.remove(&tile.index);
                     reader.loading = false;
                     if reader.scroll_to_bottom_pending && tile.index == 0 {
@@ -1326,6 +1331,7 @@ impl GenesisApp {
                 .copied()
                 .unwrap_or(reader.page_aspect);
             reader.text = Arc::new(Vec::new());
+            reader.links = Arc::new(Vec::new());
             reader.layer = None;
             reader.selection = None;
             reader.requested_width = 0;
@@ -1339,6 +1345,37 @@ impl GenesisApp {
         }
         self.persist_progress();
         self.request_page_render(tx);
+    }
+
+    /// Follow a link clicked on a page: open external URLs in the browser and
+    /// jump to pages inside the document.
+    pub(crate) fn activate_link(&mut self, target: genesis_pdf::links::LinkTarget, tx: &mut Tx) {
+        // Link overlays sit above the page, but its window-level handlers
+        // still fire; ignore clicks while the settings modal covers the
+        // reader, as selection does.
+        if self.settings.is_some() {
+            return;
+        }
+        match target {
+            genesis_pdf::links::LinkTarget::Uri(uri) => {
+                if !is_safe_uri(&uri) {
+                    self.set_status(
+                        format!("This link cannot be opened: {uri}"),
+                        StatusKind::Error,
+                        tx,
+                    );
+                    return;
+                }
+                if let Err(error) = open_url_in_browser(&uri) {
+                    self.set_status(
+                        format!("Could not open {uri}: {error}"),
+                        StatusKind::Error,
+                        tx,
+                    );
+                }
+            }
+            genesis_pdf::links::LinkTarget::Page(page) => self.jump_to_page(page, tx),
+        }
     }
 
     /// Jump to the page of a contents entry and keep that entry highlighted,
@@ -2804,6 +2841,48 @@ fn lists_model(models: &[String], model: &str) -> bool {
                 .strip_prefix(model)
                 .is_some_and(|suffix| suffix.starts_with(':'))
     })
+}
+
+/// URI schemes a PDF link may open. Anything else (a `file:` path, a custom
+/// handler) is not something a document should be able to launch.
+const SAFE_SCHEMES: [&str; 3] = ["http", "https", "mailto"];
+
+/// Whether a PDF link's URI may be handed to the system, and is well formed
+/// enough to do so.
+///
+/// [`ureq::http::Uri`] is the HTTP-shaped parser, so it validates http(s)
+/// addresses but cannot classify opaque ones (`mailto:` parses as an authority
+/// with no scheme); the scheme is split off by hand and the parser confirms
+/// the rest.
+fn is_safe_uri(uri: &str) -> bool {
+    let scheme = uri
+        .split_once(':')
+        .map(|(scheme, _)| scheme.to_ascii_lowercase());
+    scheme
+        .as_deref()
+        .is_some_and(|scheme| SAFE_SCHEMES.contains(&scheme))
+        && uri.parse::<ureq::http::Uri>().is_ok()
+}
+
+/// Hand a URL to the platform's default handler.
+fn open_url_in_browser(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn()?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn()?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = url;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "opening links is not supported on this platform",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

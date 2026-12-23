@@ -267,9 +267,11 @@ struct ChatRequest<'a> {
     model: &'a str,
     messages: Vec<ChatMessage<'a>>,
     stream: bool,
-    /// Passed through to the chat template. llama.cpp only honors
-    /// `enable_thinking` from here, not as a top-level field.
-    chat_template_kwargs: ChatTemplateKwargs,
+    /// Passed through to the chat template. Some engines only read
+    /// `enable_thinking` from here, and need it to turn thinking off as well
+    /// as on. A server that does not know the parameter is retried without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<ChatTemplateKwargs>,
     /// Sampling temperature, when the user set one. Omitted otherwise:
     /// some servers reject the field, and the rest apply their own default.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -420,7 +422,7 @@ pub fn explain_streaming(
 
     prompt.push_str(&format!("Selected passage:\n\n{passage}"));
 
-    let request = ChatRequest {
+    let mut request = ChatRequest {
         model: config.model.trim(),
         messages: vec![
             ChatMessage {
@@ -433,9 +435,11 @@ pub fn explain_streaming(
             },
         ],
         stream: true,
-        chat_template_kwargs: ChatTemplateKwargs {
+        // Always sent, on or off: some engines think by default and only
+        // this flag turns that off.
+        chat_template_kwargs: Some(ChatTemplateKwargs {
             enable_thinking: config.reasoning_settings.enabled,
-        },
+        }),
         temperature: config.advanced_settings.temperature,
         top_p: config.advanced_settings.top_p,
         top_k: config.advanced_settings.top_k,
@@ -446,7 +450,7 @@ pub fn explain_streaming(
             .enabled
             .then(|| config.reasoning_settings.effort.as_str()),
     };
-    let answer = post_chat(config, &request, on_delta)?;
+    let answer = post_chat(config, &mut request, on_delta)?;
 
     let answer = normalize_answer(&answer);
     if answer.is_empty() {
@@ -515,60 +519,135 @@ fn agent() -> ureq::Agent {
 
 /// Turn a non-2xx response into an error carrying the server's own message.
 fn ensure_success(response: &mut ureq::http::Response<ureq::Body>) -> Result<()> {
-    let status = response.status();
-    if status.is_success() {
+    if response.status().is_success() {
         return Ok(());
     }
-    let code = status.as_u16();
+    let code = response.status().as_u16();
     let detail = response.body_mut().read_to_string().unwrap_or_default();
-    let detail = detail.trim();
+    Err(status_error(code, detail.trim()))
+}
+
+/// A non-2xx answer as an error carrying the server's own message.
+fn status_error(code: u16, detail: &str) -> anyhow::Error {
     let hint = match code {
         401 | 403 => " (check the API key)",
         404 => " (check the endpoint and model name)",
         _ => "",
     };
     if detail.is_empty() {
-        bail!("the model server answered HTTP {code}{hint}");
+        anyhow!("the model server answered HTTP {code}{hint}")
+    } else {
+        anyhow!("the model server answered HTTP {code}{hint}: {detail}")
     }
-    bail!("the model server answered HTTP {code}{hint}: {detail}")
+}
+
+/// The optional parameters a retry can drop, in the order they are searched
+/// for in an error message that does not name the parameter in a field.
+const RETRYABLE_PARAMS: &[&str] = &[
+    "temperature",
+    "top_p",
+    "top_k",
+    "presence_penalty",
+    "repetition_penalty",
+    "reasoning_effort",
+    "chat_template_kwargs",
+];
+
+/// The optional parameter a server rejected as unknown, from its error body.
+///
+/// OpenAI-compatible servers name it in `error.param` or in the message
+/// (`unknown parameter \`top_k\``); only rejections about the parameter itself
+/// count, not ones about a value it does not support.
+fn unknown_param(detail: &str) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_str(detail).ok()?;
+    let error = body.get("error")?;
+    let message = error.get("message")?.as_str()?.to_lowercase();
+    let unknown = message.contains("unknown parameter")
+        || message.contains("unrecognized")
+        || message.contains("unexpected keyword")
+        || message.contains("extra fields");
+    if !unknown {
+        return None;
+    }
+    if let Some(param) = error.get("param").and_then(|param| param.as_str()) {
+        return Some(param.to_string());
+    }
+    RETRYABLE_PARAMS
+        .iter()
+        .find(|param| message.contains(**param))
+        .map(|param| (*param).to_string())
+}
+
+impl ChatRequest<'_> {
+    /// Remove the optional parameter a server objected to. Returns whether
+    /// anything was removed; each parameter drops at most once, so a retry
+    /// loop always ends.
+    fn drop_param(&mut self, param: &str) -> bool {
+        match param {
+            "temperature" => self.temperature.take().is_some(),
+            "top_p" => self.top_p.take().is_some(),
+            "top_k" => self.top_k.take().is_some(),
+            "presence_penalty" => self.presence_penalty.take().is_some(),
+            "repetition_penalty" => self.repetition_penalty.take().is_some(),
+            "reasoning_effort" => self.reasoning_effort.take().is_some(),
+            "chat_template_kwargs" => self.chat_template_kwargs.take().is_some(),
+            _ => false,
+        }
+    }
 }
 
 /// Post one chat request and return the whole answer.
 ///
 /// A `text/event-stream` reply is read as server-sent events and handed to
 /// `on_delta` piece by piece; any other reply is read as one JSON body.
+///
+/// A server that rejects an optional parameter it does not know (a strict
+/// OpenAI-compatible API, say) gets one retry per rejected parameter, without
+/// it, so llama.cpp-only knobs never break a plain server.
 fn post_chat(
     config: &LlmConfig,
-    request: &ChatRequest<'_>,
+    request: &mut ChatRequest<'_>,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<String> {
-    let mut call = agent().post(&config.chat_url());
-    if !config.api_key.trim().is_empty() {
-        call = call.header("Authorization", format!("Bearer {}", config.api_key.trim()));
-    }
-    let mut response = call.send_json(request).map_err(http_error)?;
-    ensure_success(&mut response)?;
+    loop {
+        let mut call = agent().post(&config.chat_url());
+        if !config.api_key.trim().is_empty() {
+            call = call.header("Authorization", format!("Bearer {}", config.api_key.trim()));
+        }
+        let mut response = call.send_json(&*request).map_err(http_error)?;
+        if !response.status().is_success() {
+            let code = response.status().as_u16();
+            let detail = response.body_mut().read_to_string().unwrap_or_default();
+            if let Some(param) = unknown_param(&detail)
+                && request.drop_param(&param)
+            {
+                tracing::debug!(param, "retrying without an unsupported parameter");
+                continue;
+            }
+            return Err(status_error(code, detail.trim()));
+        }
 
-    let streams = response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/event-stream"));
-    if streams {
-        let reader = std::io::BufReader::new(response.body_mut().as_reader());
-        return read_event_stream(reader, on_delta);
-    }
+        let streams = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"));
+        if streams {
+            let reader = std::io::BufReader::new(response.body_mut().as_reader());
+            return read_event_stream(reader, on_delta);
+        }
 
-    let reply: ChatResponse = response
-        .body_mut()
-        .read_json()
-        .map_err(|error| anyhow!("could not read the model's reply: {error}"))?;
-    Ok(reply
-        .choices
-        .into_iter()
-        .next()
-        .map(|choice| choice.message.content)
-        .unwrap_or_default())
+        let reply: ChatResponse = response
+            .body_mut()
+            .read_json()
+            .map_err(|error| anyhow!("could not read the model's reply: {error}"))?;
+        return Ok(reply
+            .choices
+            .into_iter()
+            .next()
+            .map(|choice| choice.message.content)
+            .unwrap_or_default());
+    }
 }
 
 /// Read a server-sent-event chat stream into one answer, handing each new

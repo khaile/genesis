@@ -57,6 +57,8 @@ pub struct LibraryEntry {
     pub document: Document,
     /// Its saved reading progress.
     pub reading: ReadingState,
+    /// Category names assigned to the document, sorted case-insensitively.
+    pub categories: Vec<String>,
 }
 
 /// A page bookmarked by the reader.

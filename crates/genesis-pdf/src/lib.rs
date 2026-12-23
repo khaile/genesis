@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 mod image_regions;
+pub mod links;
 pub mod page_layout;
 pub mod pdf;
 pub mod text_flow;

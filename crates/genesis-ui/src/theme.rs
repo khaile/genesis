@@ -237,6 +237,33 @@ pub fn accent_soft(alpha: f32) -> Color {
     palette().accent.alpha(alpha)
 }
 
+/// A category's chip color from its stored hue (degrees).
+///
+/// Saturation and lightness follow the active mode so the chip text stays
+/// readable on paper and on charcoal; the hue itself is carried by the
+/// category, so a rename keeps its color.
+#[must_use]
+pub fn category_color(hue: u32) -> Color {
+    let lightness = match mode() {
+        Mode::Light => 0.38,
+        Mode::Dark => 0.66,
+    };
+    let (r, g, b) = hsl_to_rgb((hue % 360) as f32 / 360.0, 0.55, lightness);
+    Color::srgb_u8(r, g, b)
+}
+
+/// Convert an HSL color (hue in turns, saturation and lightness in 0..=1) to
+/// 8-bit sRGB.
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
+    let channel = |n: f32| {
+        let k = (n + h * 12.0) % 12.0;
+        let a = s * l.min(1.0 - l);
+        let value = l - a * (k - 3.0).min(9.0 - k).min(1.0).max(-1.0);
+        (value.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    (channel(0.0), channel(8.0), channel(4.0))
+}
+
 /// The full-strength color of a highlight.
 fn highlight_rgb(color: HighlightColor) -> Color {
     match color {
@@ -325,4 +352,17 @@ pub fn card_shadow() -> Color {
 #[must_use]
 pub fn overlay() -> Color {
     palette().overlay
+}
+
+#[cfg(test)]
+mod tests {
+    use super::category_color;
+
+    #[test]
+    fn category_colors_follow_the_hue() {
+        assert_eq!(category_color(20), category_color(20));
+        assert_ne!(category_color(20), category_color(200));
+        // Hues wrap around a full turn.
+        assert_eq!(category_color(20), category_color(380));
+    }
 }

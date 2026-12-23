@@ -67,6 +67,7 @@ impl LibraryLayout {
 /// Where the view reads documents and asks for covers.
 trait CoverSource {
     fn entries(&self) -> Vec<LibraryEntry>;
+    fn category_colors(&self) -> HashMap<String, u32>;
     fn cover_path(&self, document_id: &str) -> PathBuf;
     fn request_cover(&self, document_id: &str, path: PathBuf, cache_path: PathBuf);
 }
@@ -80,6 +81,10 @@ struct LibraryCovers {
 impl CoverSource for LibraryCovers {
     fn entries(&self) -> Vec<LibraryEntry> {
         self.library.entries().unwrap_or_default()
+    }
+
+    fn category_colors(&self) -> HashMap<String, u32> {
+        self.library.category_colors().unwrap_or_default()
     }
 
     fn cover_path(&self, document_id: &str) -> PathBuf {
@@ -97,6 +102,10 @@ pub(crate) struct LibraryView {
     entries: Vec<LibraryEntry>,
     rows: Vec<LibraryEntry>,
     query: String,
+    /// The category filter, when one is selected.
+    category: Option<String>,
+    /// Stored category colors, keyed by the stored spelling.
+    colors: HashMap<String, u32>,
     page: usize,
     /// Documents shown on one page; the gallery sizes it to the window.
     page_size: usize,
@@ -121,6 +130,8 @@ impl LibraryView {
             entries: Vec::new(),
             rows: Vec::new(),
             query: String::new(),
+            category: None,
+            colors: HashMap::new(),
             page: 0,
             page_size: PAGE_SIZE,
             layout: LibraryLayout::default(),
@@ -141,6 +152,41 @@ impl LibraryView {
 
     pub(crate) fn query(&self) -> &str {
         &self.query
+    }
+
+    /// The selected category filter, if any.
+    pub(crate) fn category(&self) -> Option<&str> {
+        self.category.as_deref()
+    }
+
+    /// Every category in the library, sorted case-insensitively. Derived from
+    /// the documents, so a category exists exactly while one has it.
+    pub(crate) fn categories(&self) -> Vec<String> {
+        let mut categories: Vec<String> = Vec::new();
+        for entry in &self.entries {
+            for category in &entry.categories {
+                if !categories
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(category))
+                {
+                    categories.push(category.clone());
+                }
+            }
+        }
+        categories.sort_by_key(|name| name.to_lowercase());
+        categories
+    }
+
+    /// The color of a category: its stored hue, or the default hue of its
+    /// name when it was never stored.
+    pub(crate) fn hue(&self, name: &str) -> u32 {
+        self.colors
+            .iter()
+            .find(|(category, _)| category.eq_ignore_ascii_case(name))
+            .map_or_else(
+                || genesis_core::db::default_category_hue(name),
+                |(_, hue)| *hue,
+            )
     }
 
     pub(crate) fn page(&self) -> usize {
@@ -192,9 +238,34 @@ impl LibraryView {
         self.sync_covers();
     }
 
+    /// Apply a category filter (or clear it with `None`), returning to the
+    /// first page.
+    pub(crate) fn set_category_filter(&mut self, category: Option<String>) {
+        if self.category == category {
+            return;
+        }
+        self.category = category;
+        self.refill_rows();
+        self.page = 0;
+        self.sync_covers();
+    }
+
     /// Reload the library, keeping the query and clamping the page.
     pub(crate) fn reload(&mut self) {
         self.entries = self.source.entries();
+        self.colors = self.source.category_colors();
+        // A category filter whose category no longer exists would hide
+        // everything while its chip is gone; clear it instead.
+        if let Some(category) = &self.category
+            && !self.entries.iter().any(|entry| {
+                entry
+                    .categories
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(category))
+            })
+        {
+            self.category = None;
+        }
         self.refill_rows();
         self.page = self.page.min(self.page_count() - 1);
         self.sync_covers();
@@ -237,7 +308,7 @@ impl LibraryView {
     }
 
     fn refill_rows(&mut self) {
-        self.rows = filter_entries(&self.entries, &self.query);
+        self.rows = filter_entries(&self.entries, &self.query, self.category.as_deref());
     }
 
     fn is_visible(&self, document_id: &str) -> bool {
@@ -273,14 +344,23 @@ impl LibraryView {
     }
 }
 
-fn filter_entries(entries: &[LibraryEntry], query: &str) -> Vec<LibraryEntry> {
+fn filter_entries(
+    entries: &[LibraryEntry],
+    query: &str,
+    category: Option<&str>,
+) -> Vec<LibraryEntry> {
     let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return entries.to_vec();
-    }
     entries
         .iter()
-        .filter(|entry| entry.document.title.to_lowercase().contains(&query))
+        .filter(|entry| query.is_empty() || entry.document.title.to_lowercase().contains(&query))
+        .filter(|entry| {
+            category.is_none_or(|category| {
+                entry
+                    .categories
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(category))
+            })
+        })
         .cloned()
         .collect()
 }
@@ -296,12 +376,17 @@ mod tests {
     #[derive(Default)]
     struct FakeCovers {
         entries: RefCell<Vec<LibraryEntry>>,
+        colors: RefCell<HashMap<String, u32>>,
         requests: RefCell<Vec<String>>,
     }
 
     impl CoverSource for Rc<FakeCovers> {
         fn entries(&self) -> Vec<LibraryEntry> {
             self.entries.borrow().clone()
+        }
+
+        fn category_colors(&self) -> HashMap<String, u32> {
+            self.colors.borrow().clone()
         }
 
         fn cover_path(&self, document_id: &str) -> PathBuf {
@@ -329,6 +414,7 @@ mod tests {
                 last_opened_at: None,
             },
             reading: ReadingState::default(),
+            categories: Vec::new(),
         }
     }
 
@@ -349,12 +435,66 @@ mod tests {
             entry("The Art of Statistics"),
             entry("All About Books"),
         ];
-        assert_eq!(filter_entries(&entries, "").len(), 3);
-        assert_eq!(filter_entries(&entries, "   ").len(), 3);
-        assert_eq!(filter_entries(&entries, "quantum").len(), 1);
-        assert_eq!(filter_entries(&entries, "ALL").len(), 1);
-        assert_eq!(filter_entries(&entries, "art").len(), 1);
-        assert!(filter_entries(&entries, "nothing").is_empty());
+        assert_eq!(filter_entries(&entries, "", None).len(), 3);
+        assert_eq!(filter_entries(&entries, "   ", None).len(), 3);
+        assert_eq!(filter_entries(&entries, "quantum", None).len(), 1);
+        assert_eq!(filter_entries(&entries, "ALL", None).len(), 1);
+        assert_eq!(filter_entries(&entries, "art", None).len(), 1);
+        assert!(filter_entries(&entries, "nothing", None).is_empty());
+    }
+
+    #[test]
+    fn category_filter_narrows_rows_and_combines_with_search() {
+        let (mut view, covers) = view(&["Quantum Computation", "The Art of Statistics"]);
+        {
+            let mut entries = covers.entries.borrow_mut();
+            entries[0].categories = vec!["Physics".to_string(), "Research".to_string()];
+            entries[1].categories = vec!["Statistics".to_string()];
+        }
+        covers
+            .colors
+            .borrow_mut()
+            .insert("Physics".to_string(), 123);
+        view.reload();
+        assert_eq!(
+            view.categories(),
+            vec![
+                "Physics".to_string(),
+                "Research".to_string(),
+                "Statistics".to_string()
+            ]
+        );
+        // A stored color is found whatever its spelling; an unseen name keeps
+        // its default hue.
+        assert_eq!(view.hue("physics"), 123);
+        assert_eq!(
+            view.hue("Unstored"),
+            genesis_core::db::default_category_hue("Unstored")
+        );
+
+        view.set_category_filter(Some("physics".to_string()));
+        assert_eq!(view.rows().len(), 1);
+        assert_eq!(view.rows()[0].document.title, "Quantum Computation");
+        assert_eq!(view.page(), 0);
+
+        // Search applies on top of the category.
+        view.set_query("art");
+        assert!(view.rows().is_empty());
+        view.set_query("quantum");
+        assert_eq!(view.rows().len(), 1);
+
+        // Clearing the category brings the other document back.
+        view.set_category_filter(None);
+        assert_eq!(view.rows().len(), 1, "the search is still applied");
+        view.set_query("");
+
+        // A reload that removes the selected category clears the filter.
+        view.set_category_filter(Some("Research".to_string()));
+        assert_eq!(view.rows().len(), 1);
+        covers.entries.borrow_mut()[0].categories.clear();
+        view.reload();
+        assert_eq!(view.category(), None);
+        assert_eq!(view.rows().len(), 2);
     }
 
     #[test]

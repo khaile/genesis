@@ -22,6 +22,7 @@ use vello_cpu::{
 
 use crate::{
     RgbaImage, image_regions,
+    links::PageLink,
     page_layout::{DEFAULT_ASPECT, PageLayout},
     text_flow::TextFlow,
     text_layer::{TextGlyph, extract_text},
@@ -151,6 +152,8 @@ pub enum RenderOutcome {
         tile: PageTile,
         /// Selectable text layer for the page.
         text: Arc<Vec<TextGlyph>>,
+        /// Clickable link regions of the page.
+        links: Arc<Vec<PageLink>>,
         /// Worker time spent on this tile, in milliseconds.
         elapsed_ms: u64,
     },
@@ -405,7 +408,7 @@ fn worker_loop(commands: mpsc::Receiver<Command>, events: mpsc::Sender<RenderOut
                 let width = width.clamp(64, MAX_RENDER_WIDTH);
                 let started = Instant::now();
                 match doc.render_tile(page, width, tile, tone) {
-                    Ok((tile, text)) => {
+                    Ok((tile, text, links)) => {
                         let _ = events.send(RenderOutcome::Rendered {
                             doc_id,
                             generation,
@@ -414,6 +417,7 @@ fn worker_loop(commands: mpsc::Receiver<Command>, events: mpsc::Sender<RenderOut
                             tone,
                             tile,
                             text,
+                            links,
                             elapsed_ms: started.elapsed().as_millis() as u64,
                         });
                     }
@@ -565,11 +569,13 @@ struct LoadedDoc {
     artifact_order: VecDeque<u32>,
 }
 
-/// What a page yields on first use: its selectable text and the regions its
-/// images cover.
+/// What a page yields on first use: its selectable text, clickable links,
+/// and the regions its images cover.
 #[derive(Clone)]
 struct PageArtifacts {
     text: Arc<Vec<TextGlyph>>,
+    /// Clickable link regions, in normalized page coordinates.
+    links: Arc<Vec<PageLink>>,
     /// Regions covered by images that should keep their printed colors, in
     /// PDF user space. Filled on first use by a themed render: natural-color
     /// pages never need them.
@@ -580,6 +586,9 @@ struct CachedTile {
     image: Arc<RgbaImage>,
     bytes: usize,
 }
+
+/// A rasterized tile plus the page's text layer and link regions.
+type RenderedTile = (PageTile, Arc<Vec<TextGlyph>>, Arc<Vec<PageLink>>);
 
 impl LoadedDoc {
     fn load(doc_id: &str, path: &Path) -> Result<Self, String> {
@@ -635,7 +644,7 @@ impl LoadedDoc {
         width: u32,
         tile_index: u32,
         tone: PageTone,
-    ) -> Result<(PageTile, Arc<Vec<TextGlyph>>), String> {
+    ) -> Result<RenderedTile, String> {
         let layout = PageLayout::new(width, page_aspect(&self.pdf, page_index)?);
         let span = layout.tile(tile_index).ok_or_else(|| {
             format!(
@@ -647,7 +656,7 @@ impl LoadedDoc {
         if let Some(cached) = self.bitmaps.get(&key) {
             let image = cached.image.clone();
             self.touch_bitmap(key);
-            let text = self.artifacts_for(page_index, false).text;
+            let artifacts = self.artifacts_for(page_index, false);
             return Ok((
                 PageTile {
                     index: tile_index,
@@ -656,12 +665,14 @@ impl LoadedDoc {
                     top: span.top,
                     bottom: span.bottom,
                 },
-                text,
+                artifacts.text,
+                artifacts.links,
             ));
         }
 
         let artifacts = self.artifacts_for(page_index, tone != PageTone::Natural);
         let text = artifacts.text;
+        let links = artifacts.links;
         let image_regions = artifacts.image_regions.unwrap_or_default();
 
         let Self {
@@ -718,6 +729,7 @@ impl LoadedDoc {
                 bottom: span.bottom,
             },
             text,
+            links,
         ))
     }
 
@@ -757,8 +769,10 @@ impl LoadedDoc {
             self.touch_artifacts(page_index);
             return artifacts;
         }
+        let text = page_text(&self.pdf, page_index);
         let artifacts = PageArtifacts {
-            text: page_text(&self.pdf, page_index),
+            links: page_links(&self.pdf, page_index, &text),
+            text,
             image_regions: with_regions
                 .then(|| Arc::new(image_regions::protected_regions(&self.pdf, page_index))),
         };
@@ -822,6 +836,17 @@ fn page_text(pdf: &Pdf, page_index: u32) -> Arc<Vec<TextGlyph>> {
             )
         })
         .unwrap_or_default()
+}
+
+/// Extract a page's link regions (annotations plus URL-looking text),
+/// dropping links that fail to parse rather than failing the page.
+fn page_links(pdf: &Pdf, page_index: u32, glyphs: &[TextGlyph]) -> Arc<Vec<PageLink>> {
+    Arc::new(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::links::page_links(pdf, page_index, glyphs)
+        }))
+        .unwrap_or_default(),
+    )
 }
 
 /// Height / width of one page, rejecting pages with no drawable size.
@@ -908,7 +933,7 @@ mod tests {
         assert_eq!(doc.page_count(), 1);
         let layout = PageLayout::new(100, 1.5);
         assert_eq!(layout.tile_count(), 1);
-        let (tile, text) = doc.render_tile(0, 100, 0, PageTone::Natural).unwrap();
+        let (tile, text, _links) = doc.render_tile(0, 100, 0, PageTone::Natural).unwrap();
         assert!(text.is_empty(), "the synthetic page has no text");
         assert_eq!(tile.count, layout.tile_count());
         assert_eq!(tile.index, 0);

@@ -10,4 +10,4 @@ mod pdf;
 
 pub use document::{Bookmark, Document, LibraryEntry, ReadingState};
 pub use highlight::{Highlight, HighlightColor, ranges_cover};
-pub use pdf::{PageRect, SearchMatch, TextGlyph, TocEntry};
+pub use pdf::{LinkTarget, PageLink, PageRect, SearchMatch, TextGlyph, TocEntry};

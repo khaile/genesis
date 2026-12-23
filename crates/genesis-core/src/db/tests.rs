@@ -404,6 +404,118 @@ fn labeled(start: usize, end: usize) -> String {
     format!("{start}-{end}")
 }
 
+#[test]
+fn renaming_a_category_moves_or_merges_its_documents() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_document(&sample_document("abc")).unwrap();
+    db.upsert_document(&sample_document("def")).unwrap();
+    db.replace_document_categories("abc", &["Physics".into(), "Science".into()])
+        .unwrap();
+    db.replace_document_categories("def", &["physics".into()])
+        .unwrap();
+    let hue = |name: &str| {
+        db.category_colors()
+            .unwrap()
+            .into_iter()
+            .find(|(category, _)| category.eq_ignore_ascii_case(name))
+            .map(|(_, hue)| hue)
+            .unwrap()
+    };
+    let physics_hue = hue("Physics");
+
+    // A new name moves every document that had the old one, keeping its color.
+    db.rename_category("Physics", "Astronomy").unwrap();
+    assert_eq!(
+        db.document_categories("abc").unwrap(),
+        vec!["Astronomy".to_string(), "Science".to_string()]
+    );
+    assert_eq!(
+        db.document_categories("def").unwrap(),
+        vec!["Astronomy".to_string()]
+    );
+    assert_eq!(hue("Astronomy"), physics_hue);
+
+    // Renaming onto an existing category merges them without duplicates,
+    // keeping the existing category's color.
+    let science_hue = hue("Science");
+    db.rename_category("Astronomy", "Science").unwrap();
+    assert_eq!(
+        db.document_categories("abc").unwrap(),
+        vec!["Science".to_string()]
+    );
+    assert_eq!(
+        db.document_categories("def").unwrap(),
+        vec!["Science".to_string()]
+    );
+    assert_eq!(hue("Science"), science_hue);
+
+    // Changing only the spelling keeps the documents and the color.
+    db.rename_category("Science", "science").unwrap();
+    assert_eq!(
+        db.document_categories("abc").unwrap(),
+        vec!["science".to_string()]
+    );
+    assert_eq!(hue("science"), science_hue);
+}
+
+#[test]
+fn categories_attach_to_documents_and_cascade() {
+    let db = Db::open_in_memory().unwrap();
+    let mut first = sample_document("abc");
+    first.title = "A".to_string();
+    let mut second = sample_document("def");
+    second.title = "B".to_string();
+    db.upsert_document(&first).unwrap();
+    db.upsert_document(&second).unwrap();
+
+    assert!(db.list_categories().unwrap().is_empty());
+    db.replace_document_categories("abc", &["Physics".into(), "Research".into()])
+        .unwrap();
+    // Another spelling of the same name is the same category.
+    db.replace_document_categories("def", &["physics".into()])
+        .unwrap();
+    assert_eq!(
+        db.list_categories().unwrap(),
+        vec!["Physics".to_string(), "Research".to_string()]
+    );
+    assert_eq!(
+        db.document_categories("abc").unwrap(),
+        vec!["Physics".to_string(), "Research".to_string()]
+    );
+
+    // The library list carries each document's categories.
+    let entries = db.list_library(None).unwrap();
+    let entry = |id: &str| {
+        entries
+            .iter()
+            .find(|entry| entry.document.id == id)
+            .unwrap()
+    };
+    let names = |id: &str| -> Vec<String> { entry(id).categories.clone() };
+    assert_eq!(
+        names("abc"),
+        vec!["Physics".to_string(), "Research".to_string()]
+    );
+    assert_eq!(names("def"), vec!["physics".to_string()]);
+
+    // Replacing drops the old set.
+    db.replace_document_categories("abc", &["Books".into()])
+        .unwrap();
+    assert_eq!(
+        db.document_categories("abc").unwrap(),
+        vec!["Books".to_string()]
+    );
+
+    // Deleting a category removes it from every document.
+    db.delete_category("PHYSICS").unwrap();
+    assert!(db.document_categories("def").unwrap().is_empty());
+    assert_eq!(db.list_categories().unwrap(), vec!["Books".to_string()]);
+
+    // Removing a document removes its categories.
+    db.remove_document_and_mark_deleted("abc").unwrap();
+    assert!(db.list_categories().unwrap().is_empty());
+}
+
 fn passage(text: &str) -> impl Fn(usize, usize) -> String + '_ {
     move |_, _| text.to_string()
 }

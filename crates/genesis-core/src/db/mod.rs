@@ -9,6 +9,7 @@ use std::{
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 
+pub use categories::default_category_hue;
 pub use genesis_types::{
     Bookmark, Document, Highlight, HighlightColor, LibraryEntry, ReadingState, ranges_cover,
 };
@@ -116,6 +117,7 @@ impl Db {
 }
 
 mod bookmarks;
+mod categories;
 mod documents;
 mod highlights;
 mod schema;

@@ -406,3 +406,99 @@ fn list_models_reads_the_server_catalog() {
         "unexpected request line: {request}"
     );
 }
+
+#[test]
+fn chat_template_kwargs_carry_the_thinking_setting() {
+    let request = |thinking: bool| ChatRequest {
+        model: "some-model",
+        messages: Vec::new(),
+        stream: true,
+        chat_template_kwargs: Some(ChatTemplateKwargs {
+            enable_thinking: thinking,
+        }),
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        presence_penalty: None,
+        repetition_penalty: None,
+        reasoning_effort: None,
+    };
+
+    // Sent on and off: some engines think by default and only this flag
+    // turns that off. A server that does not know it is retried without it.
+    let plain = serde_json::to_value(request(false)).unwrap();
+    assert_eq!(plain["chat_template_kwargs"]["enable_thinking"], false);
+
+    let thinking = serde_json::to_value(request(true)).unwrap();
+    assert_eq!(thinking["chat_template_kwargs"]["enable_thinking"], true);
+}
+
+#[test]
+fn an_unknown_parameter_is_read_from_the_error_body() {
+    assert_eq!(
+        unknown_param(
+            r#"{"error":{"code":null,"message":"unknown parameter `chat_template_kwargs`","param":"chat_template_kwargs","type":"invalid_request_error"}}"#
+        ),
+        Some("chat_template_kwargs".to_string())
+    );
+    // Named only in the message.
+    assert_eq!(
+        unknown_param(r#"{"error":{"message":"Unrecognized request argument supplied: top_k"}}"#),
+        Some("top_k".to_string())
+    );
+    // A value problem is not a reason to retry without the parameter.
+    assert_eq!(
+        unknown_param(
+            r#"{"error":{"type":"invalid_request_error","code":"unsupported_value","param":"temperature"}}"#
+        ),
+        None
+    );
+    assert_eq!(unknown_param("not json"), None);
+}
+
+#[test]
+fn a_rejected_parameter_is_dropped_and_the_request_retried() {
+    let (endpoint, server) = mock_server_sequence(vec![
+        (
+            "400 Bad Request",
+            "application/json",
+            r#"{"error":{"code":null,"message":"unknown parameter `repetition_penalty`","param":"repetition_penalty","type":"invalid_request_error"}}"#,
+        ),
+        (
+            "200 OK",
+            "application/json",
+            r#"{"choices":[{"message":{"role":"assistant","content":"Fine."}}]}"#,
+        ),
+    ]);
+    let config = LlmConfig {
+        endpoint,
+        model: "muse-ember-1.1".into(),
+        ..Default::default()
+    };
+    let answer = explain(
+        &config,
+        ExplainRequest {
+            document_title: "A Book",
+            passage: "Hello there",
+            passage_offset: 0,
+            page_text: "Hello there",
+        },
+    )
+    .unwrap();
+    assert_eq!(answer, "Fine.");
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0].contains("repetition_penalty"),
+        "the default extension parameter is attempted first"
+    );
+    assert!(
+        !requests[1].contains("repetition_penalty"),
+        "the rejected parameter is gone from the retry"
+    );
+    assert!(
+        requests[1].contains("top_k"),
+        "other parameters are still attempted"
+    );
+}

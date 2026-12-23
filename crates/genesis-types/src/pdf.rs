@@ -1,4 +1,4 @@
-//! PDF-facing data: outlines, placed glyphs, and search hits.
+//! PDF-facing data: outlines, placed glyphs, links, and search hits.
 
 /// One entry of the PDF's outline, flattened in document order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +105,24 @@ impl TextGlyph {
     pub fn center(&self) -> (f32, f32) {
         self.rect.center()
     }
+}
+
+/// What clicking a link on a page should do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkTarget {
+    /// An external URL, opened outside the app.
+    Uri(String),
+    /// A zero-based page in the same document.
+    Page(u32),
+}
+
+/// One clickable link region on a page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageLink {
+    /// Where the link sits on the page, in normalized page coordinates.
+    pub rect: PageRect,
+    /// What clicking it should do.
+    pub target: LinkTarget,
 }
 
 /// One occurrence of a search query in a document.

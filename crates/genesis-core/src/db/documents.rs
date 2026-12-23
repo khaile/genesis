@@ -37,9 +37,15 @@ impl Db {
                     zoom: row.get(12)?,
                     updated_at: row.get(13)?,
                 },
+                categories: Vec::new(),
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut entries = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut categories = super::categories::categories_by_document(&conn)?;
+        for entry in &mut entries {
+            entry.categories = categories.remove(&entry.document.id).unwrap_or_default();
+        }
+        Ok(entries)
     }
 
     /// Fetch one document by id.

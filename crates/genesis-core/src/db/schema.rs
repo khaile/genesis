@@ -160,5 +160,38 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    if version < 8 {
+        let tx = conn.transaction()?;
+        // Local labels grouping documents. A category is just a name on the
+        // documents that carry it (NOCASE, so spellings differ only in case
+        // are one category); it disappears when its last document loses it.
+        // Kept in the database only: categories are not synced to the bucket.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS document_categories (
+                document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                category TEXT NOT NULL COLLATE NOCASE,
+                PRIMARY KEY (document_id, category)
+            );
+            CREATE INDEX IF NOT EXISTS document_categories_category
+                ON document_categories (category);
+            PRAGMA user_version = 8;",
+        )?;
+        tx.commit()?;
+    }
+    if version < 9 {
+        let tx = conn.transaction()?;
+        // A category's color, kept apart from its name so renaming a category
+        // does not recolor it. Names compare case-insensitively, like the
+        // categories themselves. Rows are created with the category and
+        // carried over on rename.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS category_colors (
+                category TEXT PRIMARY KEY COLLATE NOCASE,
+                hue INTEGER NOT NULL
+            );
+            PRAGMA user_version = 9;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
