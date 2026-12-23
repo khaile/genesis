@@ -247,6 +247,18 @@ pub fn highlight_swatch(color: HighlightColor) -> Rgba {
     highlight_rgb(color)
 }
 
+/// An underline for an underlined annotation: the palette color at a
+/// lightness that reads on the page in either theme.
+#[must_use]
+pub fn underline(color: HighlightColor) -> Hsla {
+    let base: Hsla = highlight_rgb(color).into();
+    let lightness = match mode() {
+        Mode::Light => 0.42,
+        Mode::Dark => 0.7,
+    };
+    hsla(base.h, base.s, lightness, 1.0)
+}
+
 /// Hairline borders.
 #[must_use]
 pub fn border() -> Hsla {

@@ -11,7 +11,8 @@ use rusqlite::Connection;
 
 pub use categories::default_category_hue;
 pub use genesis_types::{
-    Bookmark, Document, Highlight, HighlightColor, LibraryEntry, ReadingState, ranges_cover,
+    AnnotationStyle, Bookmark, Document, Highlight, HighlightColor, LibraryEntry, ReadingState,
+    ranges_cover,
 };
 pub use highlights::HighlightChange;
 

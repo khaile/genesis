@@ -4,7 +4,7 @@ use super::{
     About, BackToLibrary, CheckForUpdates, CopySelection, ExplainSelection, Find, FirstPage,
     GenesisApp, LastPage, NextPage, OpenFile, OpenSettings, PrevPage, Quit, ScrollDown, ScrollUp,
     SettingsTab, SidebarTab, SyncNow, ToggleBookmark, ToggleBookmarksPanel, ToggleContentsPanel,
-    ToggleFullscreen, ZoomIn, ZoomOut, ZoomReset,
+    ToggleFullscreen, Undo, ZoomIn, ZoomOut, ZoomReset,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -30,6 +30,10 @@ impl GenesisApp {
         cx: &mut Context<Self>,
     ) {
         self.explain_selection(cx);
+    }
+
+    pub(super) fn handle_undo(&mut self, _: &Undo, _window: &mut Window, cx: &mut Context<Self>) {
+        self.undo(cx);
     }
 
     pub(super) fn handle_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {

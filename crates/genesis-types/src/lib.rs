@@ -9,5 +9,5 @@ mod highlight;
 mod pdf;
 
 pub use document::{Bookmark, Document, LibraryEntry, ReadingState};
-pub use highlight::{Highlight, HighlightColor, ranges_cover};
+pub use highlight::{AnnotationStyle, Highlight, HighlightColor, ranges_cover};
 pub use pdf::{LinkTarget, PageLink, PageRect, SearchMatch, TextGlyph, TocEntry};

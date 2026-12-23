@@ -193,5 +193,15 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    if version < 10 {
+        let tx = conn.transaction()?;
+        // An annotation is drawn as a filled highlight or as an underline;
+        // older rows are all filled highlights.
+        tx.execute_batch(
+            "ALTER TABLE highlights ADD COLUMN style TEXT NOT NULL DEFAULT 'highlight';
+            PRAGMA user_version = 10;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
