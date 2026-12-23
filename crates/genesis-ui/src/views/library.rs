@@ -26,6 +26,9 @@ impl GenesisApp {
         if self.library_view.has_entries() || !self.library_view.query().is_empty() {
             page = page.child(self.library_search_bar());
         }
+        if !self.library_view.categories().is_empty() {
+            page = page.child(self.library_category_filters());
+        }
 
         if self.library_view.rows().is_empty() {
             page = page.child(self.empty_library());
@@ -185,6 +188,7 @@ impl GenesisApp {
         let open_id = document.id.clone();
         let rename_id = document.id.clone();
         let reveal_id = document.id.clone();
+        let categorize_id = document.id.clone();
         // A document shared with another bucket is shown here but belongs to
         // its home bucket; renaming or removing it happens from that view.
         let belongs_here = !self.bucket_config.has_target()
@@ -217,6 +221,8 @@ impl GenesisApp {
         } else {
             meta
         };
+        let categories = entry.categories.clone();
+        let meta = categories_suffix(meta, &categories);
         let cover = match self.library_view.cover(&document.id) {
             Some(image) => el().w_full().h_full().pixels_fit(image, SurfaceFit::Fit),
             None => pdf_file_icon(),
@@ -253,11 +259,23 @@ impl GenesisApp {
                             .truncate(),
                     )
                     .child(
-                        row().center_y().gap(theme::rem(scale, 12.0)).child(
-                            text(meta)
-                                .font(theme::body(scale, 12.0, theme::WEIGHT_REGULAR))
-                                .color(theme::muted()),
-                        ),
+                        row()
+                            .center_y()
+                            .gap(theme::rem(scale, 12.0))
+                            .child(
+                                text(meta)
+                                    .font(theme::body(scale, 12.0, theme::WEIGHT_REGULAR))
+                                    .color(theme::muted()),
+                            )
+                            .children(categories.iter().map(|name| {
+                                components::chip(
+                                    format!("badge-{document_id}-{name}"),
+                                    name.clone(),
+                                    Some(theme::category_color(self.library_view.hue(name))),
+                                    true,
+                                    scale,
+                                )
+                            })),
                     ),
             )
             .child(
@@ -309,6 +327,20 @@ impl GenesisApp {
                                 ),
                             )
                     }))
+                    .child(
+                        components::icon_button(
+                            format!("categorize-{categorize_id}"),
+                            "🏷",
+                            t("library.categorize"),
+                            ButtonKind::Ghost,
+                            scale,
+                        )
+                        .on_press(
+                            move |app: &mut GenesisApp, _: &mut rune::Tx| {
+                                app.confirm_categorize_document(&categorize_id)
+                            },
+                        ),
+                    )
                     .child(
                         components::icon_button(
                             format!("reveal-{reveal_id}"),
@@ -456,9 +488,81 @@ impl GenesisApp {
             )
     }
 
+    /// One chip per category, plus "All", filtering the library.
+    fn library_category_filters(&self) -> El {
+        let scale = self.text_scale();
+        let selected = self.library_view.category().map(str::to_string);
+        let mut filters = row()
+            .flex_wrap()
+            .items_center()
+            .gap(theme::rem(scale, 6.0))
+            .px(theme::rem(scale, 48.0))
+            .pb(theme::rem(scale, 14.0))
+            .child(
+                components::chip(
+                    "category-all",
+                    t("library.all_categories"),
+                    None,
+                    selected.is_none(),
+                    scale,
+                )
+                .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| {
+                    app.filter_library_category(None, tx);
+                }),
+            );
+        for category in self.library_view.categories() {
+            let is_selected = selected
+                .as_deref()
+                .is_some_and(|selected| selected.eq_ignore_ascii_case(&category));
+            let filter = category.clone();
+            let rename = category.clone();
+            filters = filters.child(
+                components::chip(
+                    format!("category-filter-{category}"),
+                    category.clone(),
+                    Some(theme::category_color(self.library_view.hue(&category))),
+                    is_selected,
+                    scale,
+                )
+                .on_press(move |app: &mut GenesisApp, tx: &mut rune::Tx| {
+                    app.filter_library_category(Some(filter.clone()), tx);
+                })
+                .child(
+                    el().key(format!("category-rename-{category}"))
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |app: &mut GenesisApp, _: &mut rune::Tx| {
+                            app.confirm_rename_category(&rename);
+                        })
+                        .child(
+                            text("✎")
+                                .font(theme::body(scale, 9.5, theme::WEIGHT_REGULAR))
+                                .color(theme::faint()),
+                        ),
+                ),
+            );
+        }
+        filters
+    }
+
     fn empty_library(&self) -> El {
         let scale = self.text_scale();
-        if !self.library_view.query().trim().is_empty() {
+        let query = self.library_view.query().trim().to_string();
+        let category = self.library_view.category().map(str::to_string);
+        if !query.is_empty() || category.is_some() {
+            let (title, hint) = if query.is_empty() {
+                (
+                    tr(
+                        "library.no_category_match_title",
+                        &[("category".to_string(), category.unwrap_or_default())],
+                    ),
+                    t("library.no_category_match_hint"),
+                )
+            } else {
+                (
+                    tr("library.no_match_title", &[("query".to_string(), query)]),
+                    t("library.no_match_hint"),
+                )
+            };
             return col()
                 .grow(1.0)
                 .items_center()
@@ -466,15 +570,12 @@ impl GenesisApp {
                 .gap(theme::rem(scale, 12.0))
                 .px(theme::rem(scale, 48.0))
                 .child(
-                    text(format!(
-                        "No titles match “{}”.",
-                        self.library_view.query().trim()
-                    ))
-                    .font(theme::serif(scale, 30.0, theme::WEIGHT_REGULAR))
-                    .color(theme::ink()),
+                    text(title)
+                        .font(theme::serif(scale, 30.0, theme::WEIGHT_REGULAR))
+                        .color(theme::ink()),
                 )
                 .child(
-                    text("Try a shorter search or clear the field.")
+                    text(hint)
                         .font(theme::body(scale, 13.5, theme::WEIGHT_REGULAR))
                         .color(theme::muted()),
                 );
@@ -518,6 +619,18 @@ impl GenesisApp {
                         .on_press(|app: &mut GenesisApp, tx: &mut rune::Tx| app.open_settings(tx)),
                     ),
             )
+    }
+}
+
+/// A card's meta line with its categories after it, kept to one line:
+/// `"Page 3 of 120 · Physics +2"`.
+fn categories_suffix(meta: String, categories: &[String]) -> String {
+    let Some(first) = categories.first() else {
+        return meta;
+    };
+    match categories.len() {
+        1 => format!("{meta} · {first}"),
+        count => format!("{meta} · {first} +{}", count - 1),
     }
 }
 

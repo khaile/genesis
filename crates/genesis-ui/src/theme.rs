@@ -258,7 +258,7 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
     let channel = |n: f32| {
         let k = (n + h * 12.0) % 12.0;
         let a = s * l.min(1.0 - l);
-        let value = l - a * (k - 3.0).min(9.0 - k).min(1.0).max(-1.0);
+        let value = l - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0);
         (value.clamp(0.0, 1.0) * 255.0).round() as u8
     };
     (channel(0.0), channel(8.0), channel(4.0))

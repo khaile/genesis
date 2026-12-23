@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::Range,
     path::PathBuf,
     rc::Rc,
@@ -373,10 +373,131 @@ pub(crate) enum Dialog {
         document: Document,
         input: Box<TextEdit>,
     },
+    Categorize {
+        document: Document,
+        picker: Box<CategorizePicker>,
+    },
+    RenameCategory {
+        category: String,
+        input: Box<TextEdit>,
+    },
     Remove {
         document: Document,
     },
     About,
+}
+
+/// The category editor inside the Categorize dialog.
+pub(crate) struct CategorizePicker {
+    /// Every category in the library, plus any created while the dialog is
+    /// open, sorted.
+    pub categories: Vec<String>,
+    /// Categories toggled on.
+    pub selected: Vec<String>,
+    /// Stored colors by name, including names no document uses any more, so a
+    /// re-created category shows the color it will keep after saving.
+    pub colors: HashMap<String, u32>,
+    /// Comma-separated names not picked from a suggestion, applied on save.
+    pub input: TextEdit,
+}
+
+impl CategorizePicker {
+    /// Start the picker from the library's categories, a document's own, and
+    /// the stored category colors.
+    fn new(categories: Vec<String>, selected: Vec<String>, colors: HashMap<String, u32>) -> Self {
+        Self {
+            categories,
+            selected,
+            colors,
+            input: TextEdit::default(),
+        }
+    }
+
+    /// The trimmed text of the field.
+    pub(crate) fn query(&self) -> String {
+        self.input.text.trim().to_string()
+    }
+
+    /// The categories to show for the field's text: selected ones plus the
+    /// unselected matches.
+    pub(crate) fn visible(&self) -> Vec<(String, bool)> {
+        visible_categories(&self.categories, &self.selected, &self.query())
+    }
+
+    /// Whether the typed text would create a category.
+    pub(crate) fn creates(&self) -> bool {
+        creates_category(&self.categories, &self.query())
+    }
+
+    /// A category's color hue: its stored one, or the hue of its name when it
+    /// has none yet.
+    pub(crate) fn hue(&self, name: &str) -> u32 {
+        self.colors
+            .iter()
+            .find(|(category, _)| category.eq_ignore_ascii_case(name))
+            .map_or_else(
+                || genesis_core::db::default_category_hue(name),
+                |(_, hue)| *hue,
+            )
+    }
+
+    /// Toggle a category, creating it when the name is new. Picking a chip
+    /// clears the text field so the full list is shown again.
+    fn toggle(&mut self, category: &str) {
+        match self
+            .selected
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(category))
+        {
+            Some(index) => {
+                self.selected.remove(index);
+            }
+            None => {
+                if !self
+                    .categories
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(category))
+                {
+                    self.categories.push(category.to_string());
+                    self.categories.sort_by_key(|known| known.to_lowercase());
+                }
+                self.selected.push(category.to_string());
+                self.input.replace_text("");
+            }
+        }
+    }
+
+    /// Enter in the field: add the best match for the typed text, or the text
+    /// itself as a new category. Returns false when the dialog should save
+    /// instead (an empty field).
+    fn accept_typed(&mut self) -> bool {
+        let query = self.query();
+        if query.is_empty() {
+            return false;
+        }
+        let selected_already = self
+            .selected
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&query));
+        if selected_already {
+            // Already applied: just clear the field and stay open, instead of
+            // closing the dialog as if Enter meant save.
+            self.input.replace_text("");
+            return true;
+        }
+        let best = visible_categories(&self.categories, &self.selected, &query)
+            .into_iter()
+            .find(|(_, is_selected)| !is_selected)
+            .map(|(category, _)| category)
+            .unwrap_or(query);
+        self.toggle(&best);
+        true
+    }
+
+    /// The categories to save: the toggled ones plus the typed names.
+    fn categories_to_save(&self) -> Vec<String> {
+        merge_categories(&self.selected, &self.input.text)
+    }
 }
 
 /// The Rune application state: one value behind every Genesis screen.
@@ -715,6 +836,68 @@ impl GenesisApp {
 
     pub(crate) fn reload_library(&mut self) {
         self.library_view.reload();
+    }
+
+    /// Apply a category filter to the library (or clear it with `None`).
+    pub(crate) fn filter_library_category(&mut self, category: Option<String>, tx: &mut Tx) {
+        self.library_view.set_category_filter(category);
+        self.reload_library();
+        tx.request_poll();
+    }
+
+    /// Replace a document's categories with the picker's choice.
+    pub(crate) fn categorize_document_now(
+        &mut self,
+        document: &Document,
+        categories: &[String],
+        tx: &mut Tx,
+    ) {
+        match self.library.set_categories(&document.id, categories) {
+            Ok(saved) => {
+                self.reload_library();
+                if saved.is_empty() {
+                    self.set_status("Categories cleared.", StatusKind::Success, tx);
+                } else {
+                    self.set_status(
+                        format!("Categories: {}", saved.join(", ")),
+                        StatusKind::Success,
+                        tx,
+                    );
+                }
+            }
+            Err(error) => self.set_status(
+                format!("Could not update categories: {error}"),
+                StatusKind::Error,
+                tx,
+            ),
+        }
+    }
+
+    /// Rename a category in every document, keeping a filter on it in sync.
+    pub(crate) fn rename_category_now(&mut self, old: &str, input: &str, tx: &mut Tx) {
+        match self.library.rename_category(old, input) {
+            Ok(renamed) => {
+                if self
+                    .library_view
+                    .category()
+                    .is_some_and(|category| category.eq_ignore_ascii_case(old))
+                {
+                    self.library_view
+                        .set_category_filter(Some(renamed.clone()));
+                }
+                self.reload_library();
+                self.set_status(
+                    format!("Category renamed to “{renamed}”."),
+                    StatusKind::Success,
+                    tx,
+                );
+            }
+            Err(error) => self.set_status(
+                format!("Could not rename the category: {error}"),
+                StatusKind::Error,
+                tx,
+            ),
+        }
     }
 
     pub(crate) fn change_library_page(&mut self, delta: isize) {
@@ -1259,6 +1442,9 @@ impl GenesisApp {
                 .as_deref()
                 .is_none_or(|bucket| bucket == self.bucket_config.scope_id());
         let mut menu = rune::PopupMenu::new();
+        // Categories are local metadata, so any document can be categorized
+        // from here, also one shared from another bucket.
+        menu = menu.item(rune::PopupItem::new("categorize", "Categorize…"));
         if belongs_here {
             menu = menu.item(rune::PopupItem::new("rename", "Rename File"));
         }
@@ -1272,6 +1458,7 @@ impl GenesisApp {
             anchor,
             move |app: &mut GenesisApp, picked: Option<&str>, tx: &mut Tx| {
                 match picked {
+                    Some("categorize") => app.confirm_categorize_document(&document.id),
                     Some("rename") => app.confirm_rename_document(&document.id),
                     Some("reveal") => app.show_document_on_disk(&document.id),
                     Some("remove") => app.confirm_remove_document(&document.id),
@@ -2451,6 +2638,78 @@ impl GenesisApp {
         });
     }
 
+    /// Ask for a document's categories and save them when confirmed.
+    pub(crate) fn confirm_categorize_document(&mut self, document_id: &str) {
+        let Some(entry) = self
+            .library_view
+            .rows()
+            .iter()
+            .find(|entry| entry.document.id == document_id)
+        else {
+            return;
+        };
+        let document = entry.document.clone();
+        let categories = self.library_view.categories();
+        let colors = self.library.category_colors().unwrap_or_default();
+        let selected = entry.categories.clone();
+        self.dialog = Some(Dialog::Categorize {
+            document,
+            picker: Box::new(CategorizePicker::new(categories, selected, colors)),
+        });
+    }
+
+    /// Ask for a category's new name and apply it to every document.
+    pub(crate) fn confirm_rename_category(&mut self, category: &str) {
+        self.dialog = Some(Dialog::RenameCategory {
+            category: category.to_string(),
+            input: Box::new(TextEdit::new(category)),
+        });
+    }
+
+    /// Toggle a category chip in the Categorize dialog.
+    pub(crate) fn toggle_category(&mut self, category: &str) {
+        if let Some(Dialog::Categorize { picker, .. }) = self.dialog.as_mut() {
+            picker.toggle(category);
+        }
+    }
+
+    /// Enter in the Categorize field: take the best suggestion, or save when
+    /// the field is empty.
+    pub(crate) fn accept_category_typed(&mut self, tx: &mut Tx) {
+        let Some(Dialog::Categorize { document, picker }) = self.dialog.as_mut() else {
+            return;
+        };
+        if picker.accept_typed() {
+            return;
+        }
+        let document = document.clone();
+        let categories = picker.categories_to_save();
+        self.categorize_document_now(&document, &categories, tx);
+        self.close_dialog();
+    }
+
+    /// Save the Categorize card.
+    pub(crate) fn submit_categorize(&mut self, tx: &mut Tx) {
+        let Some(Dialog::Categorize { document, picker }) = self.dialog.as_ref() else {
+            return;
+        };
+        let document = document.clone();
+        let categories = picker.categories_to_save();
+        self.categorize_document_now(&document, &categories, tx);
+        self.close_dialog();
+    }
+
+    /// Save the rename-category card's field.
+    pub(crate) fn submit_rename_category(&mut self, tx: &mut Tx) {
+        let Some(Dialog::RenameCategory { category, input }) = self.dialog.as_ref() else {
+            return;
+        };
+        let category = category.clone();
+        let value = input.text.clone();
+        self.rename_category_now(&category, &value, tx);
+        self.close_dialog();
+    }
+
     // ------------------------------------------------------------------
     // Per-frame work
     // ------------------------------------------------------------------
@@ -2885,6 +3144,52 @@ fn open_url_in_browser(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The categories to show for `query`: every selected category, plus the
+/// unselected ones matching the query (all of them while it is empty), each
+/// with whether it is selected.
+fn visible_categories(
+    categories: &[String],
+    selected: &[String],
+    query: &str,
+) -> Vec<(String, bool)> {
+    let query = query.trim().to_lowercase();
+    categories
+        .iter()
+        .filter_map(|category| {
+            let is_selected = selected
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(category));
+            let matches = query.is_empty() || category.to_lowercase().contains(&query);
+            (is_selected || matches).then(|| (category.clone(), is_selected))
+        })
+        .collect()
+}
+
+/// Whether the typed text would create a category: something was typed and no
+/// existing name equals it (names compare case-insensitively).
+fn creates_category(categories: &[String], query: &str) -> bool {
+    let query = query.trim();
+    !query.is_empty()
+        && !categories
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(query))
+}
+
+/// Combine toggled categories with the comma-separated typed names, trimming
+/// and skipping empty pieces. Duplicates are left to the library, which
+/// normalizes case-insensitive repeats when it stores them.
+fn merge_categories(selected: &[String], typed: &str) -> Vec<String> {
+    let mut categories = selected.to_vec();
+    categories.extend(
+        typed
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string),
+    );
+    categories
+}
+
 #[cfg(test)]
 mod tests {
     use super::{READER_PADDING, SIDEBAR_MIN_WIDTH, clamp_sidebar_width, tile_range_for};
@@ -2983,5 +3288,74 @@ mod tests {
         assert!(lists_model(&models, "llama3.2:latest"));
         assert!(!lists_model(&models, "llama3.3"));
         assert!(!lists_model(&models, "llama3.2:7b"));
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn typed_names_join_the_toggled_categories() {
+        use super::merge_categories;
+        let selected = names(&["Physics"]);
+        assert_eq!(
+            merge_categories(&selected, " Research , , Books "),
+            names(&["Physics", "Research", "Books"])
+        );
+        assert_eq!(
+            merge_categories(&[], "   "),
+            Vec::<String>::new(),
+            "empty pieces are dropped"
+        );
+    }
+
+    #[test]
+    fn typing_filters_to_matches_but_keeps_selected_chips() {
+        use super::visible_categories;
+        let categories = names(&["Physics", "Research", "Statistics"]);
+        assert_eq!(
+            visible_categories(&categories, &[], ""),
+            vec![
+                ("Physics".to_string(), false),
+                ("Research".to_string(), false),
+                ("Statistics".to_string(), false)
+            ]
+        );
+
+        let selected = names(&["Statistics"]);
+        assert_eq!(
+            visible_categories(&categories, &selected, "res"),
+            vec![
+                ("Research".to_string(), false),
+                ("Statistics".to_string(), true)
+            ],
+            "the selected chip stays visible while its name does not match"
+        );
+    }
+
+    #[test]
+    fn a_new_name_offers_to_be_created() {
+        use super::creates_category;
+        let categories = names(&["Physics"]);
+        assert!(!creates_category(&categories, ""));
+        assert!(!creates_category(&categories, "  "));
+        assert!(
+            !creates_category(&categories, "physics"),
+            "matches ignore case"
+        );
+        assert!(creates_category(&categories, "Machine Learning"));
+    }
+
+    #[test]
+    fn only_web_and_mail_links_may_launch() {
+        use super::is_safe_uri;
+        assert!(is_safe_uri("https://example.com/a?b=1"));
+        assert!(is_safe_uri("HTTP://example.com"));
+        assert!(is_safe_uri("mailto:reader@example.com"));
+        assert!(!is_safe_uri("file:///etc/passwd"));
+        assert!(!is_safe_uri("javascript:alert(1)"));
+        assert!(!is_safe_uri("example.com/no-scheme"));
+        // Malformed URLs are rejected even with an allowed scheme.
+        assert!(!is_safe_uri("https://exa mple.com"));
     }
 }

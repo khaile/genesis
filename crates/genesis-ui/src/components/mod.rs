@@ -59,6 +59,59 @@ pub fn button(
         )
 }
 
+/// A small rounded chip: an optional colored dot before the label.
+///
+/// Selected chips take `color` (the accent when `None`) for their border,
+/// tint, and text; unselected ones stay neutral until hovered. Callers attach
+/// `.on_press(..)` when the chip filters or toggles.
+pub fn chip(
+    key: impl rune::IntoMemoKey,
+    label: impl Into<String>,
+    color: Option<Color>,
+    selected: bool,
+    scale: f32,
+) -> El {
+    let label = label.into();
+    let tint = color.unwrap_or_else(theme::accent);
+    row()
+        .key(key)
+        .role("button")
+        .center_y()
+        .h(theme::rem(scale, 22.0))
+        .px(theme::rem(scale, 8.0))
+        .gap(theme::rem(scale, 5.0))
+        .radius(theme::rem(scale, 4.0))
+        .border(
+            1.0,
+            if selected {
+                tint.alpha(0.55)
+            } else {
+                theme::border()
+            },
+        )
+        .fill(if selected {
+            tint.alpha(0.12)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(if selected {
+            Color::TRANSPARENT
+        } else {
+            theme::surface()
+        })
+        .cursor(Cursor::Pointer)
+        .children(color.map(|color| {
+            el().size(theme::rem(scale, 5.0), theme::rem(scale, 5.0))
+                .radius(theme::rem(scale, 2.5))
+                .fill(color)
+        }))
+        .child(
+            text(label)
+                .font(theme::body(scale, 11.0, theme::WEIGHT_REGULAR))
+                .color(if selected { tint } else { theme::muted() }),
+        )
+}
+
 /// A square button holding one glyph. `label` is its accessible name and tooltip.
 pub fn icon_button(
     key: impl rune::IntoMemoKey,
