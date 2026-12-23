@@ -258,7 +258,7 @@ impl GenesisApp {
             (count, true) if count > 0 => {
                 t!("library.meta_page", page = reading.page + 1, count = count).into_owned()
             }
-            (count, _) if count > 0 => t!("library.meta_pages", count = count).into_owned(),
+            (count, _) if count > 0 => crate::i18n::plural("library.meta_pages", count),
             _ => t!("library.meta_not_opened").into_owned(),
         };
         let meta = categories_suffix(meta, &categories);
@@ -440,7 +440,7 @@ impl GenesisApp {
             (count, true) if count > 0 => {
                 t!("library.meta_page", page = reading.page + 1, count = count).into_owned()
             }
-            (count, _) if count > 0 => t!("library.meta_pages", count = count).into_owned(),
+            (count, _) if count > 0 => crate::i18n::plural("library.meta_pages", count),
             _ => t!("library.meta_not_opened").into_owned(),
         };
         let meta = if document.remote_key.is_some() {

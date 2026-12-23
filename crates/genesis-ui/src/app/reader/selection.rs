@@ -7,6 +7,7 @@ use rust_i18n::t;
 
 use super::push_undo;
 use crate::app::{GenesisApp, Selection, StatusKind, UndoStep};
+use crate::i18n::plural;
 
 impl GenesisApp {
     pub(crate) fn begin_selection(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -90,7 +91,7 @@ impl GenesisApp {
         }
         cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
         self.set_status(
-            t!("status.copied", count = copied.chars().count()),
+            plural("status.copied", copied.chars().count()),
             StatusKind::Success,
             cx,
         );

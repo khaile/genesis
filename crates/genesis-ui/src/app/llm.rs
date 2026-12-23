@@ -15,6 +15,7 @@ use rust_i18n::t;
 use tokio::sync::mpsc as async_mpsc;
 
 use super::{ExplainStatus, GenesisApp, StatusKind};
+use crate::i18n::plural;
 
 /// A request to explain a passage with the local model.
 pub(crate) struct ExplainJob {
@@ -243,7 +244,7 @@ impl GenesisApp {
                             );
                         } else {
                             self.set_status(
-                                t!("status.llm_connected", count = models.len()),
+                                plural("status.llm_connected", models.len()),
                                 StatusKind::Success,
                                 cx,
                             );

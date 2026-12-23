@@ -11,6 +11,8 @@ anyhow.workspace = true
 genesis-core = { path = "../genesis-core" }
 genesis-pdf = { path = "../genesis-pdf" }
 gpui-kit.workspace = true
+icu_locale_core.workspace = true
+icu_plurals.workspace = true
 rfd.workspace = true
 rust-i18n.workspace = true
 semver.workspace = true
