@@ -1,7 +1,9 @@
 //! Sync journal queries: bucket renames, deletions, and object metadata.
 
 use super::documents::release_remote_key;
-use super::{Db, RemovedDocument, SyncRecord, document_from_row, now_unix};
+use super::{
+    Db, Document, ObjectDeletionMarker, RemovedDocument, SyncRecord, document_from_row, now_unix,
+};
 use anyhow::Result;
 use rusqlite::OptionalExtension as _;
 use rusqlite::params;
@@ -102,11 +104,25 @@ impl Db {
         let now = now_unix();
         let scope = document.bucket.clone().unwrap_or_default();
         for key in &keys {
+            // Remember the etag this document last recorded for the object, so
+            // the worker never deletes bytes someone else put under the key.
+            let expected_etag: Option<String> = tx
+                .query_row(
+                    "SELECT etag FROM sync_state WHERE bucket = ?1 AND object_key = ?2",
+                    params![scope, key],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .filter(|etag: &String| !etag.is_empty());
             tx.execute(
-                "INSERT INTO deleted_objects (bucket, object_key, deleted_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(bucket, object_key) DO UPDATE SET deleted_at = excluded.deleted_at",
-                params![scope, key, now],
+                "INSERT INTO deleted_objects
+                    (bucket, object_key, deleted_at, document_id, expected_etag)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(bucket, object_key) DO UPDATE SET
+                    deleted_at = excluded.deleted_at,
+                    document_id = excluded.document_id,
+                    expected_etag = excluded.expected_etag",
+                params![scope, key, now, document.id, expected_etag],
             )?;
         }
         tx.execute("DELETE FROM documents WHERE id = ?1", [id])?;
@@ -234,6 +250,99 @@ impl Db {
             "DELETE FROM sync_state WHERE bucket = ?1 AND object_key = ?2",
             params![scope, object_key],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What the deletion journal remembers about a queued deletion of
+    /// `object_key` in one bucket, if that deletion is still queued.
+    pub(crate) fn object_deletion_marker(
+        &self,
+        scope: &str,
+        object_key: &str,
+    ) -> Result<Option<ObjectDeletionMarker>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT document_id, expected_etag FROM deleted_objects
+             WHERE bucket = ?1 AND object_key = ?2",
+        )?;
+        Ok(stmt
+            .query_row(params![scope, object_key], |row| {
+                Ok(ObjectDeletionMarker {
+                    document_id: row.get(0)?,
+                    expected_etag: row.get(1)?,
+                })
+            })
+            .optional()?)
+    }
+
+    /// The live document bound to `key` in one bucket, ignoring `except_id`
+    /// (the document whose deletion is being processed, when still present).
+    pub(crate) fn remote_key_owner(
+        &self,
+        key: &str,
+        scope: &str,
+        except_id: Option<&str>,
+    ) -> Result<Option<Document>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, file_name, local_path, size_bytes, page_count, remote_key,
+                    created_at, updated_at, last_opened_at, bucket
+             FROM documents
+             WHERE remote_key = ?1 AND bucket = ?2 AND (?3 IS NULL OR id != ?3)
+             LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(params![key, scope, except_id], document_from_row)
+            .optional()?)
+    }
+
+    /// Settle a queued deletion without deleting its object.
+    ///
+    /// The retry marker is dropped so the next sync reconciles the key
+    /// normally. When `owner` is given, a sync record that still points at a
+    /// file no live document owns (the removed document's copy) is repointed
+    /// at the live owner, keeping the record for the object that remains.
+    pub(crate) fn retain_object(
+        &self,
+        scope: &str,
+        object_key: &str,
+        owner: Option<&Document>,
+    ) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM deleted_objects WHERE bucket = ?1 AND object_key = ?2",
+            params![scope, object_key],
+        )?;
+        if let Some(owner) = owner {
+            let recorded_path: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT local_path FROM sync_state WHERE bucket = ?1 AND object_key = ?2",
+                    params![scope, object_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(recorded_path) = recorded_path {
+                let recorded_is_live = match recorded_path.as_deref() {
+                    Some(path) => {
+                        tx.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM documents WHERE local_path = ?1)",
+                            [path],
+                            |row| row.get::<_, i64>(0),
+                        )? != 0
+                    }
+                    None => false,
+                };
+                if !recorded_is_live {
+                    tx.execute(
+                        "UPDATE sync_state SET local_path = ?3
+                         WHERE bucket = ?1 AND object_key = ?2",
+                        params![scope, object_key, owner.local_path],
+                    )?;
+                }
+            }
+        }
         tx.commit()?;
         Ok(())
     }

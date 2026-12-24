@@ -390,6 +390,13 @@ pub(super) async fn test_connection(core: &Core, events: &EventSink) -> Result<(
 
 /// Delete one object from the bucket, then forget its retry marker and sync
 /// record together.
+///
+/// Defense in depth for a key that outlives its owner: the queued deletion
+/// belongs to the document that was removed. If another live document still
+/// owns the key, or the object's etag no longer matches the etag recorded when
+/// the removed document last synced it, the object is kept and the marker is
+/// settled so the next sync reconciles against the bytes that are actually
+/// there.
 pub(super) async fn delete_object(
     bucket: &Bucket,
     db: &Db,
@@ -400,8 +407,58 @@ pub(super) async fn delete_object(
         events,
         LibraryEvent::Status(Message::local("sync.deleting", [("key", key.to_string())])),
     );
+    let scope = bucket.config().scope_id();
+    let marker = db.object_deletion_marker(&scope, key)?;
+    let removed_id = marker
+        .as_ref()
+        .and_then(|marker| marker.document_id.as_deref());
+    let expected_etag = marker
+        .as_ref()
+        .and_then(|marker| marker.expected_etag.as_deref())
+        // A listing that omits the etag leaves nothing to compare against.
+        .filter(|etag| !etag.is_empty());
+
+    // Re-check ownership right before touching the bucket. The removed row is
+    // already gone; any live owner left is another document that still points
+    // at this key, so its object and sync record must survive.
+    if let Some(owner) = db.remote_key_owner(key, &scope, removed_id)? {
+        tracing::warn!(
+            key,
+            removed_document_id = removed_id.unwrap_or("unknown"),
+            live_document_id = %owner.id,
+            "keeping bucket object: another live document owns the key"
+        );
+        db.retain_object(&scope, key, Some(&owner))?;
+        emit(events, LibraryEvent::Changed);
+        return Ok(());
+    }
+
+    // Delete only the bytes this deletion was queued for. A replaced object
+    // belongs to whoever wrote it, not to the removed document's stale owner.
+    // Storage backends differ in whether DeleteObject honors `If-Match`, so
+    // compare the object's etag first rather than sending a conditional header.
+    let Some(meta) = bucket.head(key).await? else {
+        db.complete_object_deletion(&scope, key)?;
+        emit(events, LibraryEvent::Changed);
+        return Ok(());
+    };
+    if let Some(expected_etag) = expected_etag
+        && meta.etag != expected_etag
+    {
+        tracing::warn!(
+            key,
+            removed_document_id = removed_id.unwrap_or("unknown"),
+            expected_etag,
+            actual_etag = %meta.etag,
+            "keeping bucket object: it was replaced after the removed document recorded it"
+        );
+        db.retain_object(&scope, key, None)?;
+        emit(events, LibraryEvent::Changed);
+        return Ok(());
+    }
+
     bucket.delete(key).await?;
-    db.complete_object_deletion(&bucket.config().scope_id(), key)?;
+    db.complete_object_deletion(&scope, key)?;
     emit(events, LibraryEvent::Changed);
     emit(
         events,

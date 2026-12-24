@@ -751,6 +751,20 @@ mod tests {
         fixture.store.insert(key, bytes);
     }
 
+    /// Import `bytes` as `a.pdf` and upload it with a sync, so the document's
+    /// sync record carries the etag the bucket reported for the upload.
+    fn upload_a_pdf(fixture: &Fixture, bytes: &[u8]) -> Document {
+        let incoming = fixture._dir.path().join("incoming");
+        std::fs::create_dir_all(&incoming).unwrap();
+        let input = incoming.join("a.pdf");
+        std::fs::write(&input, bytes).unwrap();
+        let imported = fixture.library.import_file(&input).unwrap();
+        fixture.library.sync_now().unwrap();
+        let uploaded = document_by_id(&fixture.library, &imported.id).unwrap();
+        assert_eq!(uploaded.remote_key.as_deref(), Some("pdfs/a.pdf"));
+        uploaded
+    }
+
     fn entry_count(library: &Library) -> usize {
         library.entries().unwrap().len()
     }
@@ -954,6 +968,228 @@ mod tests {
         fixture.library.sync_now().unwrap();
         assert!(fixture.store.keys().is_empty());
         assert_eq!(entry_count(&fixture.library), 0);
+    }
+
+    /// Removing one owner while another live document still holds the same
+    /// `remote_key` must keep both the object and the survivor's binding.
+    #[test]
+    fn removing_a_document_keeps_an_object_a_live_document_still_shares() {
+        let fixture = fixture();
+        let scope = "s3:test/books";
+        let original_bytes = sample_pdf("a");
+        let removed = upload_a_pdf(&fixture, &original_bytes);
+
+        // Build the legacy double binding the guard protects against: the
+        // unique index that normally prevents it is dropped for this test.
+        let mut survivor = removed.clone();
+        survivor.id = "still-owner".to_string();
+        survivor.title = "Survivor".to_string();
+        survivor.remote_key = None;
+        let survivor_path = fixture._dir.path().join("survivor.pdf");
+        std::fs::write(&survivor_path, &original_bytes).unwrap();
+        survivor.local_path = survivor_path.display().to_string();
+        fixture.library.core.db.upsert_document(&survivor).unwrap();
+        fixture
+            .library
+            .core
+            .db
+            .execute_batch_for_test(&format!(
+                "DROP INDEX documents_bucket_remote_key;
+                 UPDATE documents SET remote_key = 'pdfs/a.pdf', bucket = '{scope}'
+                 WHERE id = 'still-owner';"
+            ))
+            .unwrap();
+
+        fixture.library.remove(&removed.id).unwrap();
+        fixture.library.sync_now().unwrap();
+
+        assert_eq!(
+            fixture.store.keys(),
+            vec!["pdfs/a.pdf".to_string()],
+            "the shared object must stay in the bucket"
+        );
+        let survivor = fixture
+            .library
+            .core
+            .db
+            .get_document("still-owner")
+            .unwrap()
+            .expect("the survivor is still in the library");
+        assert_eq!(survivor.remote_key.as_deref(), Some("pdfs/a.pdf"));
+        assert_eq!(survivor.bucket.as_deref(), Some(scope));
+        assert!(Path::new(&survivor.local_path).is_file());
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .deleted_objects(scope)
+                .unwrap()
+                .is_empty(),
+            "the deletion marker must be settled without deleting the object"
+        );
+        let record = fixture
+            .library
+            .core
+            .db
+            .sync_record(scope, "pdfs/a.pdf")
+            .unwrap()
+            .expect("the sync record survives for the live owner");
+        assert_eq!(
+            record.local_path.as_deref(),
+            Some(survivor.local_path.as_str()),
+            "the sync record is repaired to point at the live owner"
+        );
+        assert_eq!(entry_count(&fixture.library), 1);
+    }
+
+    /// A deletion marker queued before another document claimed the key must
+    /// not delete the object that document now owns.
+    #[test]
+    fn deferred_deletion_keeps_an_object_a_newer_document_claimed() {
+        let fixture = fixture();
+        let scope = "s3:test/books";
+        let original_bytes = sample_pdf("a");
+        let removed = upload_a_pdf(&fixture, &original_bytes);
+
+        fixture.library.remove(&removed.id).unwrap();
+        // The worker has not run yet: the removal marker is still queued.
+        assert_eq!(
+            fixture.library.core.db.deleted_objects(scope).unwrap(),
+            vec!["pdfs/a.pdf".to_string()]
+        );
+
+        // A later registration claims the key before the deletion is retried.
+        let mut claimed = removed.clone();
+        claimed.id = "later-owner".to_string();
+        claimed.remote_key = Some("pdfs/a.pdf".to_string());
+        let claimed_path = fixture._dir.path().join("claimed.pdf");
+        std::fs::write(&claimed_path, &original_bytes).unwrap();
+        claimed.local_path = claimed_path.display().to_string();
+        fixture.library.core.db.upsert_document(&claimed).unwrap();
+
+        fixture.library.sync_now().unwrap();
+
+        assert_eq!(
+            fixture.store.keys(),
+            vec!["pdfs/a.pdf".to_string()],
+            "the queued deletion must not delete the new owner's object"
+        );
+        let claimed = fixture
+            .library
+            .core
+            .db
+            .get_document(&claimed.id)
+            .unwrap()
+            .expect("the new owner is still in the library");
+        assert_eq!(claimed.remote_key.as_deref(), Some("pdfs/a.pdf"));
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .deleted_objects(scope)
+                .unwrap()
+                .is_empty()
+        );
+        let record = fixture
+            .library
+            .core
+            .db
+            .sync_record(scope, "pdfs/a.pdf")
+            .unwrap()
+            .expect("the sync record follows the new owner");
+        assert_eq!(
+            record.local_path.as_deref(),
+            Some(claimed.local_path.as_str())
+        );
+        assert_eq!(entry_count(&fixture.library), 1);
+    }
+
+    /// The ordinary case: a single owner's removal still removes the object,
+    /// its retry marker, and its sync record.
+    #[test]
+    fn removing_a_single_owner_deletes_the_object_and_its_sync_record() {
+        let fixture = fixture();
+        let scope = "s3:test/books";
+        let document = upload_a_pdf(&fixture, &sample_pdf("a"));
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .sync_record(scope, "pdfs/a.pdf")
+                .unwrap()
+                .is_some()
+        );
+
+        fixture.library.remove(&document.id).unwrap();
+        fixture.library.sync_now().unwrap();
+
+        assert!(
+            fixture.store.keys().is_empty(),
+            "the deleted owner's object must be gone"
+        );
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .deleted_objects(scope)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .sync_record(scope, "pdfs/a.pdf")
+                .unwrap()
+                .is_none(),
+            "the sync record must go with the object"
+        );
+        assert!(fixture.library.entries().unwrap().is_empty());
+    }
+
+    /// A queued deletion must not delete bytes an external writer replaced
+    /// after the removed owner recorded them; the next sync keeps them as a
+    /// new document instead.
+    #[test]
+    fn replacing_an_object_after_removal_keeps_it_for_the_next_sync() {
+        let fixture = fixture();
+        let scope = "s3:test/books";
+        let removed = upload_a_pdf(&fixture, &sample_pdf("a"));
+
+        fixture.library.remove(&removed.id).unwrap();
+        let replacement = sample_pdf("replacement-bytes");
+        assert_ne!(replacement.len(), removed.size_bytes as usize);
+        fixture.store.insert("pdfs/a.pdf", replacement.clone());
+
+        fixture.library.sync_now().unwrap();
+
+        assert_eq!(
+            fixture.store.keys(),
+            vec!["pdfs/a.pdf".to_string()],
+            "the replaced object must not be deleted for its stale owner"
+        );
+        let documents: Vec<_> = fixture
+            .library
+            .core
+            .db
+            .list_library(Some(scope))
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.document)
+            .collect();
+        assert_eq!(
+            documents.len(),
+            1,
+            "the replacement downloads as its own document"
+        );
+        assert_eq!(documents[0].remote_key.as_deref(), Some("pdfs/a.pdf"));
+        assert_eq!(documents[0].size_bytes, replacement.len() as u64);
+        assert_ne!(documents[0].id, removed.id);
     }
 
     #[test]

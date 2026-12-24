@@ -224,5 +224,34 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    if version < 12 {
+        let tx = conn.transaction()?;
+        // A queued deletion remembers the document that queued it and the
+        // etag that document recorded for the object, so the worker can keep
+        // an object another live document owns or one that was replaced.
+        // SQLite has no `ADD COLUMN IF NOT EXISTS`, so inspect first: tests
+        // and half-migrated databases can reach here with the columns present.
+        let mut has_document_id = false;
+        let mut has_expected_etag = false;
+        {
+            let mut stmt = tx.prepare("PRAGMA table_info(deleted_objects)")?;
+            let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for column in columns {
+                match column?.as_str() {
+                    "document_id" => has_document_id = true,
+                    "expected_etag" => has_expected_etag = true,
+                    _ => {}
+                }
+            }
+        }
+        if !has_document_id {
+            tx.execute_batch("ALTER TABLE deleted_objects ADD COLUMN document_id TEXT;")?;
+        }
+        if !has_expected_etag {
+            tx.execute_batch("ALTER TABLE deleted_objects ADD COLUMN expected_etag TEXT;")?;
+        }
+        tx.execute_batch("PRAGMA user_version = 12;")?;
+        tx.commit()?;
+    }
     Ok(())
 }

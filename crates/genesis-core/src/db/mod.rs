@@ -39,6 +39,15 @@ pub(crate) struct RemovedDocument {
     pub keys: Vec<String>,
 }
 
+/// What the deletion journal remembers about one queued bucket deletion: the
+/// document that queued it and the etag that document had recorded for the
+/// object, when a sync record existed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObjectDeletionMarker {
+    pub document_id: Option<String>,
+    pub expected_etag: Option<String>,
+}
+
 /// SQLite-backed application state.
 ///
 /// The connection is guarded by a mutex so background workers (imports, bucket
@@ -114,6 +123,15 @@ impl Db {
         self.conn
             .lock()
             .expect("database lock poisoned by a panicked operation")
+    }
+
+    /// Run raw SQL. Test-only escape hatch for building database states the
+    /// public API refuses to create, such as a legacy duplicate bucket-key
+    /// binding that predates the unique index.
+    #[cfg(test)]
+    pub(crate) fn execute_batch_for_test(&self, sql: &str) -> Result<()> {
+        self.lock().execute_batch(sql)?;
+        Ok(())
     }
 }
 
