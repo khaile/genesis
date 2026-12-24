@@ -65,6 +65,16 @@ impl LibraryLayout {
     }
 }
 
+/// Percent of a document read through `page` (inclusive), rounded to the
+/// nearest whole percent; `None` until the page count is known.
+pub(crate) fn reading_percent(page: u32, page_count: u32) -> Option<u32> {
+    if page_count == 0 {
+        return None;
+    }
+    let read = page.saturating_add(1).min(page_count) as f32;
+    Some((read / page_count as f32 * 100.0).round() as u32)
+}
+
 /// Where the view reads documents and asks for covers.
 trait CoverSource {
     fn entries(&self) -> Vec<LibraryEntry>;
@@ -587,4 +597,14 @@ mod tests {
         assert_eq!(view.page_bounds(), (0, 10));
         assert_eq!(view.rows()[0].document.title, "Book 22");
     }
+    #[test]
+    fn reading_percent_rounds_the_current_page() {
+        assert_eq!(reading_percent(0, 10), Some(10));
+        assert_eq!(reading_percent(4, 10), Some(50));
+        assert_eq!(reading_percent(9, 10), Some(100));
+        // Page counts beyond the document clamp to 100%.
+        assert_eq!(reading_percent(12, 10), Some(100));
+        assert_eq!(reading_percent(0, 0), None);
+    }
+
 }

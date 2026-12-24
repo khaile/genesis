@@ -13,6 +13,7 @@ use rust_i18n::t;
 use crate::{
     app::{GenesisApp, SidebarTab},
     components::{ButtonCursorExt, button, eyebrow, icon_button, serif_heading, v_divider},
+    library_view::reading_percent,
     theme,
 };
 
@@ -156,14 +157,29 @@ impl GenesisApp {
                     )
                     .child(
                         div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
                             .min_w(px(72.))
                             .text_center()
-                            .text_size(theme::rem(12.))
-                            .text_color(theme::muted())
-                            .child(if page_count > 0 {
-                                format!("{} / {page_count}", page + 1)
-                            } else {
-                                format!("{}", page + 1)
+                            .child(
+                                div()
+                                    .text_size(theme::rem(12.))
+                                    .text_color(theme::muted())
+                                    .child(if page_count > 0 {
+                                        format!("{} / {page_count}", page + 1)
+                                    } else {
+                                        format!("{}", page + 1)
+                                    }),
+                            )
+                            .when_some(reading_percent(page, page_count), |this, percent| {
+                                this.child(
+                                    div()
+                                        .text_size(theme::rem(10.5))
+                                        .line_height(theme::rem(13.))
+                                        .text_color(theme::faint())
+                                        .child(format!("{percent}%")),
+                                )
                             }),
                     )
                     .child(
