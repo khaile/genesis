@@ -33,8 +33,6 @@ fn app_executable(bundle: &Path) -> PathBuf {
 #[derive(Clone, Debug)]
 pub(super) struct Relaunch {
     pub(super) executable: PathBuf,
-    /// The `.app` bundle on macOS.
-    pub(super) app_bundle: Option<PathBuf>,
     /// Version now installed on disk, when it is known. It may be newer than
     /// the release this process downloaded if another instance installed a
     /// newer bundle first.
@@ -43,16 +41,12 @@ pub(super) struct Relaunch {
 
 impl Relaunch {
     pub(super) fn launch(&self) -> Result<()> {
-        let executable = match &self.app_bundle {
-            Some(bundle) => app_executable(bundle),
-            None => self.executable.clone(),
-        };
         // Launch the executable inside the bundle directly instead of going
         // through `open -n`: a bundle that sets `LSMultipleInstancesProhibited`
         // refuses a second LaunchServices instance while this process is still
         // alive. The new process waits for the single-instance lock this one
         // releases when it quits.
-        Command::new(&executable)
+        Command::new(&self.executable)
             .arg(genesis_core::lock::WAIT_FOR_INSTANCE_ARG)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -347,7 +341,6 @@ fn install_payload(extracted: &Path, target: &Version) -> Result<Relaunch> {
 
     Ok(Relaunch {
         executable: app_executable(&bundle),
-        app_bundle: Some(bundle),
         installed_version: Some(installed),
     })
 }
@@ -498,7 +491,6 @@ fn install_payload(extracted: &Path, target: &Version) -> Result<Relaunch> {
         );
         return Ok(Relaunch {
             executable: exe,
-            app_bundle: None,
             installed_version: Some(installed),
         });
     }
@@ -528,7 +520,6 @@ fn install_payload(extracted: &Path, target: &Version) -> Result<Relaunch> {
     update_desktop_files(&exe, &binary);
     Ok(Relaunch {
         executable: exe,
-        app_bundle: None,
         installed_version: Some(target.clone()),
     })
 }

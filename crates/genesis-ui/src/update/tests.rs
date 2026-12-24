@@ -306,7 +306,6 @@ impl UpdateSource for FakeSource {
         let _ = progress.send((100, Some(100)));
         Ok(Relaunch {
             executable: PathBuf::from("/nonexistent/genesis"),
-            app_bundle: None,
             installed_version: None,
         })
     }
@@ -650,7 +649,6 @@ fn relaunch_asks_the_new_process_to_wait_for_the_instance_lock() {
 
     let relaunch = Relaunch {
         executable: script,
-        app_bundle: None,
         installed_version: None,
     };
     relaunch.launch().unwrap();
