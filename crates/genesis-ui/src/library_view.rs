@@ -606,5 +606,4 @@ mod tests {
         assert_eq!(reading_percent(12, 10), Some(100));
         assert_eq!(reading_percent(0, 0), None);
     }
-
 }
