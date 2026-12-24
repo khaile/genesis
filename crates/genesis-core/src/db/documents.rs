@@ -156,6 +156,7 @@ impl Db {
         let registered = if let Some(mut existing) = existing {
             let updated_at = now_unix();
             if existing.remote_key.is_none() {
+                release_remote_key(&tx, Some(object_key), Some(scope), &document.id)?;
                 tx.execute(
                     "UPDATE documents SET remote_key = ?2, bucket = ?3, updated_at = ?4
                      WHERE id = ?1",
@@ -175,6 +176,12 @@ impl Db {
             }
             existing
         } else {
+            release_remote_key(
+                &tx,
+                document.remote_key.as_deref(),
+                document.bucket.as_deref(),
+                &document.id,
+            )?;
             tx.execute(
                 "INSERT INTO documents
                     (id, title, file_name, local_path, size_bytes, page_count, remote_key,
