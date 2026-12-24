@@ -323,12 +323,20 @@ struct ChatReply {
 struct ChatStreamChunk {
     #[serde(default)]
     choices: Vec<StreamChoice>,
+    /// Some OpenAI-compatible servers put request failures in an SSE data
+    /// event instead of closing the connection with an HTTP error.
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
 struct StreamChoice {
     #[serde(default)]
     delta: StreamDelta,
+    /// A `length` finish reason means the server stopped before completing
+    /// the requested answer, even when it follows with the `[DONE]` marker.
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -657,6 +665,7 @@ fn read_event_stream(
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<String> {
     let mut answer = String::new();
+    let mut completed = false;
     // The `data:` fields of the event being assembled. The SSE format allows
     // an event to span several lines, joined with newlines.
     let mut data = String::new();
@@ -673,16 +682,29 @@ fn read_event_stream(
             if !data.is_empty() {
                 let event = std::mem::take(&mut data);
                 if event.trim() == "[DONE]" {
+                    completed = true;
                     break;
                 }
                 let chunk: ChatStreamChunk = serde_json::from_str(&event)
                     .map_err(|error| anyhow!("could not read the model's reply: {error}"))?;
+                if let Some(error) = chunk.error {
+                    let message = error
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| error.as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| error.to_string());
+                    bail!("the model server returned a streaming error: {message}");
+                }
                 for choice in chunk.choices {
                     if let Some(content) =
                         choice.delta.content.filter(|content| !content.is_empty())
                     {
                         answer.push_str(&content);
                         on_delta(&content);
+                    }
+                    if choice.finish_reason.as_deref() == Some("length") {
+                        bail!("the model's reply was cut off because it reached the token limit");
                     }
                 }
             }
@@ -699,6 +721,9 @@ fn read_event_stream(
         }
         // Other fields (`event:`, `id:`, `retry:`) and `:` comments carry
         // nothing a chat chunk needs.
+    }
+    if !completed {
+        bail!("the model's reply was cut off before the stream finished ([DONE] was missing)");
     }
     Ok(answer)
 }
