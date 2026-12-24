@@ -2475,6 +2475,7 @@ dependencies = [
  "hayro",
  "hyper",
  "hyper-util",
+ "libc",
  "memmap2",
  "rusqlite",
  "rust-s3",
