@@ -372,9 +372,13 @@ impl UpdateController {
                         .into_owned()
                         .into(),
                     kind: StatusKind::Error,
-                    action: None,
+                    // The build is already on disk. Keep Restart available so
+                    // the user can retry without a second download.
+                    action: Some(UpdateAction::Restart),
                 });
-                self.status = UpdateStatus::Error;
+                // Stay in `Ready`. The running process is still the old
+                // version, so dropping the relaunch handle would make the next
+                // check treat this release as available and install it again.
                 cx.notify();
             }
         }
