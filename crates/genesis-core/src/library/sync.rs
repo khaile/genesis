@@ -161,6 +161,10 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
             continue;
         }
 
+        // Skip only when the sync record proves the recorded file already
+        // holds this listing's bytes. Size alone is not content identity: a
+        // same-length replacement changes the etag, so it must be downloaded
+        // instead of having the listing metadata adopted for the old file.
         if let Some(record) = core.db.sync_record(&scope, &object.key)?
             && record.etag == object.etag
             && record.size_bytes == object.size
@@ -169,20 +173,6 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
                 .as_deref()
                 .is_some_and(|path| Path::new(path).exists())
         {
-            summary.skipped += 1;
-            continue;
-        }
-        if let Some(document) = core.db.find_document_by_remote_key(&object.key, &scope)?
-            && document.size_bytes == object.size
-            && Path::new(&document.local_path).exists()
-        {
-            core.db.record_sync(
-                &scope,
-                &object.key,
-                &object.etag,
-                object.size,
-                Path::new(&document.local_path),
-            )?;
             summary.skipped += 1;
             continue;
         }
@@ -202,11 +192,22 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
         let library_dir = core.paths.library_dir.clone();
         let key = object.key.clone();
         let etag = object.etag.clone();
+        let expected_size = object.size;
         let scope = scope.clone();
         transfers.spawn(async move {
             let _permit = permit;
             let started = Instant::now();
-            match download_object(&bucket, &key, &db, &library_dir, &etag, &scope).await {
+            match download_object(
+                &bucket,
+                &key,
+                &db,
+                &library_dir,
+                &etag,
+                expected_size,
+                &scope,
+            )
+            .await
+            {
                 Ok(document) => TransferOutcome::Done {
                     label: format!("Downloaded {label}"),
                     bytes: document.size_bytes,
@@ -498,6 +499,7 @@ async fn download_object(
     db: &Db,
     library_dir: &Path,
     etag: &str,
+    expected_size: u64,
     scope: &str,
 ) -> Result<Document> {
     let file_name = file_name_of(key);
@@ -510,6 +512,12 @@ async fn download_object(
         // A mounted object already lives on this machine: register it in
         // place instead of copying it into the library.
         let path = Path::new(bucket.config().mount_path.trim()).join(key);
+        let size = std::fs::metadata(&path)
+            .with_context(|| format!("inspecting {}", path.display()))?
+            .len();
+        if size != expected_size {
+            bail!("{key}: listed {expected_size} bytes but the file has {size}");
+        }
         tracing::debug!(key, path = %path.display(), "reading mounted object");
         tokio::task::spawn_blocking(move || {
             import_pdf_reference(
@@ -525,7 +533,7 @@ async fn download_object(
     } else {
         tracing::debug!(key, "downloading object to a staging file");
         let staged = staging_pdf_path(library_dir);
-        if let Err(error) = bucket.download_to_file(key, &staged).await {
+        if let Err(error) = bucket.download_to_file(key, &staged, expected_size).await {
             let _ = tokio::fs::remove_file(&staged).await;
             return Err(error);
         }

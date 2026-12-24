@@ -66,15 +66,27 @@ impl ObjectStore {
 
     /// Stream an object to `destination` without loading it into memory,
     /// returning the number of bytes written.
-    pub async fn download_to_file(&self, key: &str, destination: &Path) -> Result<u64> {
+    ///
+    /// The transfer must write exactly `expected_size` bytes; a short or
+    /// oversized stream is an error and leaves no file behind.
+    pub async fn download_to_file(
+        &self,
+        key: &str,
+        destination: &Path,
+        expected_size: u64,
+    ) -> Result<u64> {
         match self {
-            Self::S3(store) => store.download_to_file(key, destination).await,
+            Self::S3(store) => {
+                store
+                    .download_to_file(key, destination, expected_size)
+                    .await
+            }
             Self::Local(store) => {
                 let store = store.clone();
                 let key = key.to_string();
                 let destination = destination.to_path_buf();
                 blocking("downloading a mounted object", move || {
-                    store.download_to_file(&key, &destination)
+                    store.download_to_file(&key, &destination, expected_size)
                 })
                 .await
             }
@@ -253,7 +265,12 @@ impl S3Store {
 
     /// Stream an object from the bucket straight to `destination`, so a large
     /// PDF is never held in memory whole.
-    async fn download_to_file(&self, key: &str, destination: &Path) -> Result<u64> {
+    async fn download_to_file(
+        &self,
+        key: &str,
+        destination: &Path,
+        expected_size: u64,
+    ) -> Result<u64> {
         let bucket = self.bucket()?;
         let mut response = bucket
             .get_object_stream(key)
@@ -264,7 +281,7 @@ impl S3Store {
             bail!("download returned HTTP {}", response.status_code);
         }
 
-        let result = stream_to_file(&mut response, destination).await;
+        let result = stream_to_file(&mut response, destination, expected_size).await;
         if result.is_err() {
             let _ = tokio::fs::remove_file(destination).await;
         }
@@ -468,10 +485,18 @@ impl LocalStore {
         fs::read(&path).with_context(|| format!("reading {}", path.display()))
     }
 
-    fn download_to_file(&self, key: &str, destination: &Path) -> Result<u64> {
+    fn download_to_file(&self, key: &str, destination: &Path, expected_size: u64) -> Result<u64> {
         let path = self.path(key);
-        copy_file(&path, destination)
-            .with_context(|| format!("copying {} to {}", path.display(), destination.display()))
+        let written = copy_file(&path, destination)
+            .with_context(|| format!("copying {} to {}", path.display(), destination.display()))?;
+        if written != expected_size {
+            let _ = fs::remove_file(destination);
+            bail!(
+                "copying {}: wrote {written} bytes, expected {expected_size}",
+                path.display()
+            );
+        }
+        Ok(written)
     }
 
     /// Write through a hidden staging file and rename, so a crash never leaves
@@ -605,9 +630,14 @@ const KIB: usize = 1024;
 const COPY_BUFFER_BYTES: usize = 256 * KIB;
 
 /// Copy an async byte stream to `destination` in bounded chunks.
+///
+/// The stream must deliver exactly `expected_size` bytes. Ending short or
+/// running past that size is an error, so a truncated download is never
+/// imported as a complete PDF.
 async fn stream_to_file(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     destination: &Path,
+    expected_size: u64,
 ) -> Result<u64> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -624,10 +654,16 @@ async fn stream_to_file(
         if read == 0 {
             break;
         }
+        written += read as u64;
+        if written > expected_size {
+            bail!("download exceeded the expected {expected_size} bytes");
+        }
         file.write_all(&buffer[..read])
             .await
             .with_context(|| format!("writing {}", destination.display()))?;
-        written += read as u64;
+    }
+    if written != expected_size {
+        bail!("download ended after {written} of {expected_size} bytes");
     }
     file.flush()
         .await
@@ -761,8 +797,15 @@ impl Bucket {
         self.store.head(key).await
     }
 
-    pub async fn download_to_file(&self, key: &str, destination: &Path) -> Result<u64> {
-        self.store.download_to_file(key, destination).await
+    pub async fn download_to_file(
+        &self,
+        key: &str,
+        destination: &Path,
+        expected_size: u64,
+    ) -> Result<u64> {
+        self.store
+            .download_to_file(key, destination, expected_size)
+            .await
     }
 
     pub async fn put_file(&self, key: &str, path: &Path) -> Result<ObjectMeta> {
@@ -813,6 +856,47 @@ mod tests {
         store.delete("pdfs/a.pdf").unwrap();
         assert_eq!(store.list("").unwrap().len(), 1);
         assert!(store.head("pdfs/a.pdf").is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_to_file_rejects_truncated_or_oversized_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("download.pdf");
+
+        let mut short = &b"abc"[..];
+        assert!(stream_to_file(&mut short, &destination, 4).await.is_err());
+
+        let mut exact = &b"abcd"[..];
+        assert_eq!(
+            stream_to_file(&mut exact, &destination, 4).await.unwrap(),
+            4
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), b"abcd");
+
+        let mut long = &b"abcde"[..];
+        assert!(stream_to_file(&mut long, &destination, 4).await.is_err());
+    }
+
+    #[test]
+    fn local_download_rejects_a_size_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(dir.path());
+        store.put("books/a.pdf", b"abc").unwrap();
+        let destination = dir.path().join("out.pdf");
+
+        assert!(
+            store
+                .download_to_file("books/a.pdf", &destination, 4)
+                .is_err()
+        );
+        assert!(!destination.exists());
+        assert_eq!(
+            store
+                .download_to_file("books/a.pdf", &destination, 3)
+                .unwrap(),
+            3
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), b"abc");
     }
 
     #[test]
