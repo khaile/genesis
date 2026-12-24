@@ -170,6 +170,92 @@ fn app_bundle_is_located_from_the_executable() {
     assert!(bundle_from_exe(Path::new("/tmp/target/debug/genesis")).is_err());
 }
 
+#[cfg(target_os = "macos")]
+fn swap_fixture(tag: &str) -> std::io::Result<(PathBuf, PathBuf, PathBuf)> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(std::io::Error::other)?
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "genesis-bundle-swap-{tag}-{}-{nonce}",
+        std::process::id()
+    ));
+    let bundle = root.join("Genesis.app");
+    let stage = root.join(format!(".genesis-update-{tag}.app"));
+    fs::create_dir_all(bundle.join("Contents/MacOS"))?;
+    fs::create_dir_all(stage.join("Contents/MacOS"))?;
+    fs::write(bundle.join("Contents/MacOS/genesis"), b"old app")?;
+    fs::write(stage.join("Contents/MacOS/genesis"), b"new app")?;
+    Ok((root, bundle, stage))
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn swapping_a_staged_app_keeps_the_installed_path_populated() {
+    let (root, bundle, stage) = swap_fixture("swap").unwrap();
+
+    swap_app_bundle(&bundle, &stage).unwrap();
+
+    assert_eq!(
+        fs::read(bundle.join("Contents/MacOS/genesis"))
+            .unwrap()
+            .as_slice(),
+        b"new app".as_slice()
+    );
+    assert_eq!(
+        fs::read(stage.join("Contents/MacOS/genesis"))
+            .unwrap()
+            .as_slice(),
+        b"old app".as_slice()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn swapping_an_in_use_app_bundle_leaves_both_copies_usable() {
+    use std::io::Read as _;
+
+    let (root, bundle, stage) = swap_fixture("in-use").unwrap();
+    let mut launched = fs::File::open(bundle.join("Contents/MacOS/genesis")).unwrap();
+
+    swap_app_bundle(&bundle, &stage).unwrap();
+
+    // The running process keeps the old bundle it opened...
+    let mut running = Vec::new();
+    launched.read_to_end(&mut running).unwrap();
+    assert_eq!(running.as_slice(), b"old app".as_slice());
+    // ...while the installed path already offers the new bundle.
+    assert_eq!(
+        fs::read(bundle.join("Contents/MacOS/genesis"))
+            .unwrap()
+            .as_slice(),
+        b"new app".as_slice()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_failed_bundle_swap_leaves_the_installed_app_in_place() {
+    let (root, bundle, stage) = swap_fixture("missing-stage").unwrap();
+    fs::remove_dir_all(&stage).unwrap();
+
+    assert!(swap_app_bundle(&bundle, &stage).is_err());
+
+    // Nothing moved the installed bundle aside before the swap failed.
+    assert_eq!(
+        fs::read(bundle.join("Contents/MacOS/genesis"))
+            .unwrap()
+            .as_slice(),
+        b"old app".as_slice()
+    );
+    assert!(!stage.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn cargo_builds_are_not_overwritten_in_place() {
     assert!(is_cargo_build(Path::new("/repo/target/debug/genesis")));
