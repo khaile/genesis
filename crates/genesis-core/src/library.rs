@@ -783,6 +783,121 @@ mod tests {
     }
 
     #[test]
+    fn a_same_size_replacement_is_fetched_and_the_sync_record_matches_it() {
+        let fixture = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.pdf");
+        let original = sample_pdf("a");
+        std::fs::write(&path, &original).unwrap();
+        let imported = fixture.library.import_file(&path).unwrap();
+        let uploaded = fixture.library.sync_now().unwrap();
+        assert_eq!(uploaded.uploaded, 1);
+        assert_eq!(uploaded.failed, 0);
+
+        let document = document_by_id(&fixture.library, &imported.id).unwrap();
+        assert_eq!(document.remote_key.as_deref(), Some("pdfs/a.pdf"));
+        let original_path = document.local_path.clone();
+        assert_eq!(std::fs::read(&original_path).unwrap(), original);
+
+        // Another writer replaces the object with a different PDF of the same
+        // length. S3 changes the etag; the local copy is untouched.
+        let replacement = sample_pdf("b");
+        assert_eq!(original.len(), replacement.len());
+        assert_ne!(original, replacement);
+        fixture.store.insert("pdfs/a.pdf", replacement.clone());
+
+        let synced = fixture.library.sync_now().unwrap();
+        assert_eq!(synced.failed, 0);
+        assert_eq!(
+            synced.downloaded, 1,
+            "a same-length replacement must be downloaded, not adopted from size"
+        );
+
+        let record = fixture
+            .library
+            .core
+            .db
+            .sync_record("s3:test/books", "pdfs/a.pdf")
+            .unwrap()
+            .unwrap();
+        let recorded_path = record.local_path.expect("sync record names a local file");
+        assert_eq!(
+            std::fs::read(&recorded_path).unwrap(),
+            replacement,
+            "the sync record must name the bytes the bucket holds"
+        );
+        assert_eq!(
+            std::fs::read(&original_path).unwrap(),
+            original,
+            "the previous content-addressed file is not overwritten"
+        );
+
+        let again = fixture.library.sync_now().unwrap();
+        assert_eq!(again.failed, 0);
+        assert_eq!(again.downloaded, 0);
+        let record = fixture
+            .library
+            .core
+            .db
+            .sync_record("s3:test/books", "pdfs/a.pdf")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(record.local_path.unwrap()).unwrap(),
+            replacement,
+            "a later sync must keep the record on the replacement"
+        );
+    }
+
+    #[test]
+    fn a_missing_sync_record_is_downloaded_instead_of_adopted() {
+        let fixture = fixture();
+        seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));
+        fixture.library.sync_now().unwrap();
+        let document = fixture.library.entries().unwrap()[0].document.clone();
+
+        // Drop the sync record while the document and its file stay behind.
+        // Size equality alone must not attest the old bytes as the listing's.
+        fixture
+            .library
+            .core
+            .db
+            .complete_object_deletion("s3:test/books", "pdfs/a.pdf")
+            .unwrap();
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .sync_record("s3:test/books", "pdfs/a.pdf")
+                .unwrap()
+                .is_none()
+        );
+        let replacement = sample_pdf("b");
+        assert_eq!(document.size_bytes, replacement.len() as u64);
+        fixture.store.insert("pdfs/a.pdf", replacement.clone());
+
+        let synced = fixture.library.sync_now().unwrap();
+        assert_eq!(synced.failed, 0);
+        assert_eq!(
+            synced.downloaded, 1,
+            "a missing record cannot prove the local file matches the bucket"
+        );
+
+        let record = fixture
+            .library
+            .core
+            .db
+            .sync_record("s3:test/books", "pdfs/a.pdf")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(record.local_path.expect("sync record names a local file")).unwrap(),
+            replacement
+        );
+    }
+
+    #[test]
     fn duplicate_remote_bytes_create_one_document() {
         let fixture = fixture();
         let bytes = sample_pdf("same");
