@@ -46,10 +46,7 @@ pub(super) struct TestS3 {
 struct Inner {
     endpoint: String,
     _root: TempDir,
-    fail_delete: Arc<Mutex<HashSet<String>>>,
-    list_hold: Arc<Hold>,
-    get_hold: Arc<Hold>,
-    get_count: Arc<AtomicU64>,
+    access: FaultyAccess,
     shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
@@ -113,40 +110,27 @@ impl TestS3 {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
 
-        let fail_delete = Arc::new(Mutex::new(HashSet::new()));
-        let list_hold = Arc::new(Hold::new());
-        let get_hold = Arc::new(Hold::new());
-        let get_count = Arc::new(AtomicU64::new(0));
+        let access = FaultyAccess {
+            fail_delete: Arc::new(Mutex::new(HashSet::new())),
+            list_hold: Arc::new(Hold::new()),
+            get_hold: Arc::new(Hold::new()),
+            put_hold: Arc::new(Hold::new()),
+            get_count: Arc::new(AtomicU64::new(0)),
+        };
+        let server_access = access.clone();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
         let server_root = root.path().to_path_buf();
-        let server_fail_delete = fail_delete.clone();
-        let server_list_hold = list_hold.clone();
-        let server_get_hold = get_hold.clone();
-        let server_get_count = get_count.clone();
         std::thread::Builder::new()
             .name("genesis-test-s3".into())
-            .spawn(move || {
-                serve(
-                    listener,
-                    server_root,
-                    server_fail_delete,
-                    server_list_hold,
-                    server_get_hold,
-                    server_get_count,
-                    shutdown_rx,
-                )
-            })
+            .spawn(move || serve(listener, server_root, server_access, shutdown_rx))
             .unwrap();
 
         Self {
             inner: Arc::new(Inner {
                 endpoint,
                 _root: root,
-                fail_delete,
-                list_hold,
-                get_hold,
-                get_count,
+                access,
                 shutdown: Mutex::new(Some(shutdown_tx)),
             }),
         }
@@ -200,42 +184,58 @@ impl TestS3 {
 
     /// Hold the next bucket listing until [`Self::release_list`].
     pub fn hold_next_list(&self) {
-        self.inner.list_hold.arm();
+        self.inner.access.list_hold.arm();
     }
 
     /// Block until the held listing has started.
     pub fn wait_for_list(&self) {
-        self.inner.list_hold.wait_started();
+        self.inner.access.list_hold.wait_started();
     }
 
     /// Let the held listing finish.
     pub fn release_list(&self) {
-        self.inner.list_hold.release();
+        self.inner.access.list_hold.release();
     }
 
     /// Hold the next object download until [`Self::release_get`].
     pub fn hold_next_get(&self) {
-        self.inner.get_hold.arm();
+        self.inner.access.get_hold.arm();
     }
 
     /// Block until the held download has started.
     pub fn wait_for_get(&self) {
-        self.inner.get_hold.wait_started();
+        self.inner.access.get_hold.wait_started();
     }
 
     /// Let the held download finish.
     pub fn release_get(&self) {
-        self.inner.get_hold.release();
+        self.inner.access.get_hold.release();
+    }
+
+    /// Hold the next object upload until [`Self::release_put`].
+    pub fn hold_next_put(&self) {
+        self.inner.access.put_hold.arm();
+    }
+
+    /// Block until the held upload has started.
+    pub fn wait_for_put(&self) {
+        self.inner.access.put_hold.wait_started();
+    }
+
+    /// Let the held upload finish.
+    pub fn release_put(&self) {
+        self.inner.access.put_hold.release();
     }
 
     /// How many `GetObject` calls have run since the last take, then reset.
     pub fn take_get_count(&self) -> u64 {
-        self.inner.get_count.swap(0, Ordering::SeqCst)
+        self.inner.access.get_count.swap(0, Ordering::SeqCst)
     }
 
     /// Make the next delete of `key` fail.
     pub fn fail_next_delete(&self, key: &str) {
         self.inner
+            .access
             .fail_delete
             .lock()
             .unwrap()
@@ -244,13 +244,14 @@ impl TestS3 {
 }
 
 /// Reject the next delete of a marked key, so the sync retry paths are
-/// exercised against the real adapter. List and get holds let a test pause
-/// sync at those calls without changing product logic.
+/// exercised against the real adapter. List, get, and put holds let a test
+/// pause sync at those calls without changing product logic.
 #[derive(Clone)]
 struct FaultyAccess {
     fail_delete: Arc<Mutex<HashSet<String>>>,
     list_hold: Arc<Hold>,
     get_hold: Arc<Hold>,
+    put_hold: Arc<Hold>,
     get_count: Arc<AtomicU64>,
 }
 
@@ -265,6 +266,9 @@ impl S3Access for FaultyAccess {
             self.get_count.fetch_add(1, Ordering::SeqCst);
             self.get_hold.enter().await;
         }
+        if op == "PutObject" {
+            self.put_hold.enter().await;
+        }
         if op == "DeleteObject"
             && let Some((_, key)) = cx.s3_path().as_object()
             && self.fail_delete.lock().unwrap().remove(key)
@@ -278,10 +282,7 @@ impl S3Access for FaultyAccess {
 fn serve(
     listener: TcpListener,
     root: PathBuf,
-    fail_delete: Arc<Mutex<HashSet<String>>>,
-    list_hold: Arc<Hold>,
-    get_hold: Arc<Hold>,
-    get_count: Arc<AtomicU64>,
+    access: FaultyAccess,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -294,12 +295,7 @@ fn serve(
         let fs = FileSystem::new(&root).unwrap();
         let mut builder = S3ServiceBuilder::new(fs);
         builder.set_auth(SimpleAuth::from_single(ACCESS_KEY, SECRET_KEY));
-        builder.set_access(FaultyAccess {
-            fail_delete,
-            list_hold,
-            get_hold,
-            get_count,
-        });
+        builder.set_access(access);
         let service = builder.build();
 
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();

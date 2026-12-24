@@ -403,7 +403,9 @@ impl Library {
 
     /// Remove the row, local PDF, and cover. Bucket deletion markers are
     /// committed with the row removal, so a crash before the request or the
-    /// next sync cannot resurrect the document.
+    /// next sync cannot resurrect the document. The markers include the key
+    /// an in-flight upload is writing, even though the row does not name it
+    /// yet.
     pub fn remove(&self, document_id: &str) -> Result<RemovalSummary> {
         let Some(removed) = self.core.db.remove_document_and_mark_deleted(document_id)? else {
             bail!("the document is no longer in the library");
@@ -1322,6 +1324,115 @@ mod tests {
         );
         assert_eq!(entry_count(&fixture.library), 0);
         assert!(fixture.store.keys().is_empty());
+    }
+
+    /// The upload was already streaming when the user removed the document.
+    /// The object it writes must be tombstoned and deleted, not left for the
+    /// next sync to import the document again.
+    #[test]
+    fn removing_a_document_during_its_upload_does_not_resurrect_it() {
+        let fixture = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.pdf");
+        std::fs::write(&path, sample_pdf("big book")).unwrap();
+        let document = fixture.library.import_file(&path).unwrap();
+        assert!(document.remote_key.is_none());
+        let local_path = PathBuf::from(&document.local_path);
+
+        fixture.store.hold_next_put();
+        let syncing = fixture.library.clone();
+        let sync = std::thread::spawn(move || syncing.sync_now());
+        fixture.store.wait_for_put();
+
+        fixture.library.remove(&document.id).unwrap();
+        assert!(!local_path.exists());
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .get_document(&document.id)
+                .unwrap()
+                .is_none(),
+            "the removal must commit while the upload is held"
+        );
+        fixture.store.release_put();
+
+        let summary = sync.join().unwrap().unwrap();
+        assert_eq!(summary.failed, 0, "the moot upload is not a failure");
+        assert_eq!(summary.uploaded, 0);
+        assert_eq!(summary.skipped, 1);
+        assert!(
+            fixture.store.keys().is_empty(),
+            "the object of the removed document stayed in the bucket: {:?}",
+            fixture.store.keys()
+        );
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .deleted_objects(&fixture.store.config().scope_id())
+                .unwrap()
+                .is_empty()
+        );
+
+        let next = fixture.library.sync_now().unwrap();
+        assert_eq!(next.failed, 0);
+        assert_eq!(next.downloaded, 0);
+        assert!(document_by_id(&fixture.library, &document.id).is_none());
+        assert_eq!(entry_count(&fixture.library), 0);
+        assert!(fixture.store.keys().is_empty());
+    }
+
+    /// When the bucket refuses the cleanup delete, the deletion marker keeps
+    /// the aborted upload from resurrecting the document until a later sync
+    /// finishes the job.
+    #[test]
+    fn a_failed_cleanup_of_a_removed_upload_is_retried_by_the_next_sync() {
+        let fixture = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.pdf");
+        std::fs::write(&path, sample_pdf("big book")).unwrap();
+        let document = fixture.library.import_file(&path).unwrap();
+        let key = fixture.store.config().object_key(&document.file_name);
+
+        fixture.store.hold_next_put();
+        fixture.store.fail_next_delete(&key);
+        let syncing = fixture.library.clone();
+        let sync = std::thread::spawn(move || syncing.sync_now());
+        fixture.store.wait_for_put();
+
+        fixture.library.remove(&document.id).unwrap();
+        fixture.store.release_put();
+        let summary = sync.join().unwrap().unwrap();
+        assert_eq!(summary.failed, 0);
+        assert_eq!(
+            fixture
+                .library
+                .core
+                .db
+                .deleted_objects(&fixture.store.config().scope_id())
+                .unwrap(),
+            vec![key.clone()],
+            "a failed cleanup must leave a durable deletion marker"
+        );
+        assert_eq!(fixture.store.keys(), vec![key.clone()]);
+
+        let next = fixture.library.sync_now().unwrap();
+        assert_eq!(next.failed, 0);
+        assert!(document_by_id(&fixture.library, &document.id).is_none());
+        assert_eq!(entry_count(&fixture.library), 0);
+        assert!(fixture.store.keys().is_empty());
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .deleted_objects(&fixture.store.config().scope_id())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// A tombstone stops a bucket download from adopting the key. It must not
