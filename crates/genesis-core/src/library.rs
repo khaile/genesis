@@ -4,9 +4,10 @@
 //! sync worker are implementation details behind it.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock, mpsc},
-    time::Duration,
+    sync::{Arc, Mutex, RwLock, mpsc},
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -18,7 +19,7 @@ use crate::{
         AnnotationStyle, Bookmark, Db, Document, Highlight, HighlightChange, HighlightColor,
         LibraryEntry, ReadingState,
     },
-    import::{import_pdf_file, normalize_document_name},
+    import::{file_matches_content, import_pdf_file, normalize_document_name},
     message::Message,
 };
 
@@ -168,6 +169,18 @@ pub(super) struct Core {
     db: Db,
     paths: LibraryPaths,
     bucket: RwLock<Bucket>,
+    validated_files: Mutex<HashMap<String, CachedFileValidation>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileFingerprint {
+    path: PathBuf,
+    size_bytes: u64,
+    modified_at: SystemTime,
+}
+
+struct CachedFileValidation {
+    fingerprint: FileFingerprint,
 }
 
 impl Core {
@@ -185,6 +198,50 @@ impl Core {
             .bucket
             .write()
             .expect("bucket lock poisoned by a panicked operation") = bucket;
+    }
+
+    /// Validate a local file once per metadata fingerprint. This avoids
+    /// rereading every PDF on each library reload while still rechecking files
+    /// that changed after the last validation.
+    fn file_matches_document(&self, document: &Document) -> bool {
+        let path = Path::new(&document.local_path);
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return false;
+        };
+        if metadata.len() != document.size_bytes {
+            return false;
+        }
+        let Ok(modified_at) = metadata.modified() else {
+            return false;
+        };
+        let fingerprint = FileFingerprint {
+            path: path.to_path_buf(),
+            size_bytes: metadata.len(),
+            modified_at,
+        };
+        if self
+            .validated_files
+            .lock()
+            .expect("file validation cache poisoned by a panicked operation")
+            .get(&document.id)
+            .is_some_and(|cached| cached.fingerprint == fingerprint)
+        {
+            return true;
+        }
+
+        let matches_content = file_matches_content(path, &document.id, document.size_bytes);
+        let unchanged = std::fs::metadata(path).is_ok_and(|current| {
+            current.len() == fingerprint.size_bytes
+                && current.modified().ok() == Some(fingerprint.modified_at)
+        });
+        if !matches_content || !unchanged {
+            return false;
+        }
+        self.validated_files
+            .lock()
+            .expect("file validation cache poisoned by a panicked operation")
+            .insert(document.id.clone(), CachedFileValidation { fingerprint });
+        true
     }
 
     /// One-time assignment of documents and journal entries to the bucket they
@@ -271,6 +328,7 @@ impl Library {
             db,
             paths,
             bucket: RwLock::new(Bucket::from_config(config.clone())),
+            validated_files: Mutex::new(HashMap::new()),
         });
         core.assign_bucket_scopes(&config);
         let (commands, events) = start_worker(core.clone());
@@ -285,14 +343,14 @@ impl Library {
 
     /// Documents of the active bucket (every document when none is configured).
     ///
-    /// Entries whose PDF is gone from both the library and the mount are left
-    /// out: there is nothing to open or show a cover for. The rows stay in the
-    /// database so a later sync can restore the files.
+    /// Entries whose PDF is missing or no longer matches its content address
+    /// are left out: there is nothing safe to open or show a cover for. The
+    /// rows stay in the database so a later import or sync can restore them.
     pub fn entries(&self) -> Result<Vec<LibraryEntry>> {
         let config = self.core.bucket().config().clone();
         let scope = config.has_target().then(|| config.scope_id());
         let mut entries = self.core.db.list_library(scope.as_deref())?;
-        entries.retain(|entry| Path::new(&entry.document.local_path).exists());
+        entries.retain(|entry| self.core.file_matches_document(&entry.document));
         Ok(entries)
     }
 
@@ -514,6 +572,7 @@ impl Library {
             db,
             paths,
             bucket: RwLock::new(Bucket::s3_at(config, store.endpoint())),
+            validated_files: Mutex::new(HashMap::new()),
         });
         // No worker: tests drive `sync_now` directly and inspect the journal.
         let (commands, _events) = mpsc::channel();
@@ -526,6 +585,7 @@ impl Library {
             db,
             paths,
             bucket: RwLock::new(Bucket::from_config(config)),
+            validated_files: Mutex::new(HashMap::new()),
         });
         let (commands, _events) = mpsc::channel();
         Self { core, commands }
@@ -780,6 +840,70 @@ mod tests {
         assert_eq!(second.downloaded, 0);
         assert_eq!(second.skipped, 1);
         assert_eq!(entry_count(&fixture.library), 1);
+    }
+
+    #[test]
+    fn sync_redownloads_a_torn_local_copy_even_when_bucket_metadata_matches() {
+        let fixture = fixture();
+        let original = sample_pdf("remote");
+        seed(&fixture, "pdfs/a.pdf", original.clone());
+        assert_eq!(fixture.library.sync_now().unwrap().downloaded, 1);
+
+        let document = fixture.library.entries().unwrap()[0].document.clone();
+        let local_path = PathBuf::from(&document.local_path);
+        let mut torn = std::fs::read(&local_path).unwrap();
+        let torn_index = torn.len() / 2;
+        torn[torn_index] ^= 0xff;
+        std::fs::write(&local_path, torn).unwrap();
+
+        let repaired = fixture.library.sync_now().unwrap();
+
+        assert_eq!(
+            repaired.downloaded, 1,
+            "a matching etag and size must not validate a torn local file"
+        );
+        assert_eq!(std::fs::read(&local_path).unwrap(), original);
+    }
+
+    #[test]
+    fn sync_does_not_upload_a_torn_local_import() {
+        let fixture = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.pdf");
+        let original = sample_pdf("local");
+        std::fs::write(&path, &original).unwrap();
+        let document = fixture.library.import_file(&path).unwrap();
+        let local_path = PathBuf::from(&document.local_path);
+        let mut torn = std::fs::read(&local_path).unwrap();
+        let torn_index = torn.len() / 2;
+        torn[torn_index] ^= 0xff;
+        std::fs::write(&local_path, torn).unwrap();
+
+        let summary = fixture.library.sync_now().unwrap();
+
+        assert_eq!(summary.uploaded, 0);
+        assert_eq!(summary.failed, 1);
+        assert!(fixture.store.keys().is_empty());
+    }
+
+    #[test]
+    fn entries_hide_a_torn_local_document() {
+        let fixture = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.pdf");
+        std::fs::write(&path, sample_pdf("local")).unwrap();
+        let document = fixture.library.import_file(&path).unwrap();
+        let local_path = PathBuf::from(&document.local_path);
+        assert_eq!(fixture.library.entries().unwrap().len(), 1);
+        let mut torn = std::fs::read(&local_path).unwrap();
+        let torn_index = torn.len() / 2;
+        torn[torn_index] ^= 0xff;
+        std::fs::write(&local_path, torn).unwrap();
+
+        assert!(fixture.library.entries().unwrap().is_empty());
+        assert_eq!(fixture.library.core.db.list_library(None).unwrap().len(), 1);
+        fixture.library.import_file(&path).unwrap();
+        assert_eq!(fixture.library.entries().unwrap().len(), 1);
     }
 
     #[test]

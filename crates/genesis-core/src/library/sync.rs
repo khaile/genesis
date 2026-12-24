@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashSet,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,7 +15,9 @@ use tokio::{
 
 use crate::{
     db::{Db, Document},
-    import::{import_pdf_reference, import_staged_pdf_file, staging_pdf_path},
+    import::{
+        file_matches_content, import_pdf_reference, import_staged_pdf_file, staging_pdf_path,
+    },
     message::Message,
 };
 
@@ -161,6 +163,16 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
             continue;
         }
 
+        let document = core.db.find_document_by_remote_key(&object.key, &scope)?;
+        let document = if let Some(document) = document {
+            if document.size_bytes == object.size && file_matches_document(&document).await? {
+                Some(document)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if let Some(record) = core.db.sync_record(&scope, &object.key)?
             && record.etag == object.etag
             && record.size_bytes == object.size
@@ -168,14 +180,12 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
                 .local_path
                 .as_deref()
                 .is_some_and(|path| Path::new(path).exists())
+            && document.is_some()
         {
             summary.skipped += 1;
             continue;
         }
-        if let Some(document) = core.db.find_document_by_remote_key(&object.key, &scope)?
-            && document.size_bytes == object.size
-            && Path::new(&document.local_path).exists()
-        {
+        if let Some(document) = document {
             core.db.record_sync(
                 &scope,
                 &object.key,
@@ -566,6 +576,12 @@ async fn download_object(
 }
 
 async fn upload_document(bucket: &Bucket, key: &str, document: &Document, db: &Db) -> Result<()> {
+    if !file_matches_document(document).await? {
+        bail!(
+            "local file for {} no longer matches its content hash",
+            document.file_name
+        );
+    }
     tracing::debug!(
         key,
         bytes = document.size_bytes,
@@ -583,6 +599,15 @@ async fn upload_document(bucket: &Bucket, key: &str, document: &Document, db: &D
         meta.size,
     )?;
     Ok(())
+}
+
+async fn file_matches_document(document: &Document) -> Result<bool> {
+    let path = PathBuf::from(&document.local_path);
+    let id = document.id.clone();
+    let expected_size = document.size_bytes;
+    tokio::task::spawn_blocking(move || file_matches_content(&path, &id, expected_size))
+        .await
+        .context("the local PDF validation task failed")
 }
 
 fn file_name_of(key: &str) -> String {

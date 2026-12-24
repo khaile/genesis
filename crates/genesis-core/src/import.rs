@@ -1,7 +1,7 @@
 //! Bringing PDFs into the local library.
 
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -43,7 +43,7 @@ pub fn import_pdf_file(
     };
 
     let target = library_dir.join(format!("{id}.pdf"));
-    commit_staging(&staged, &target)?;
+    commit_staging(&staged, &target, &id, size_bytes)?;
     register_document(id, &target, size_bytes, &file_name, db, None, bucket)
 }
 
@@ -72,14 +72,12 @@ pub fn import_pdf_bytes(
     let id = sha256_hex(&bytes);
     let size_bytes = bytes.len() as u64;
     let target: PathBuf = library_dir.join(format!("{id}.pdf"));
-    if !target.exists() {
-        let staged = staging_pdf_path(library_dir);
-        if let Err(error) = std::fs::write(&staged, &bytes) {
-            let _ = std::fs::remove_file(&staged);
-            return Err(error).with_context(|| format!("writing {}", staged.display()));
-        }
-        commit_staging(&staged, &target)?;
+    let staged = staging_pdf_path(library_dir);
+    if let Err(error) = std::fs::write(&staged, &bytes) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(error).with_context(|| format!("writing {}", staged.display()));
     }
+    commit_staging(&staged, &target, &id, size_bytes)?;
     register_document(id, &target, size_bytes, file_name, db, remote_key, bucket)
 }
 
@@ -102,7 +100,7 @@ pub(crate) fn import_staged_pdf_file(
         }
     };
     let target = library_dir.join(format!("{id}.pdf"));
-    commit_staging(staged, &target)?;
+    commit_staging(staged, &target, &id, size_bytes)?;
     register_document(id, &target, size_bytes, file_name, db, remote_key, bucket)
 }
 
@@ -169,19 +167,104 @@ fn register_document(
     Ok(document)
 }
 
-/// Move a finished staging file onto its content-addressed target. If the
-/// target already exists, the staging copy is duplicate content and is
-/// dropped.
-fn commit_staging(staged: &Path, target: &Path) -> Result<()> {
-    if target.exists() {
+/// Durably move a finished staging file onto its content-addressed target.
+///
+/// The bytes must reach stable storage before publishing the target name, and
+/// the directory entry must be synced after the rename. A target left by an
+/// older non-durable import is only reusable when its bytes still match the
+/// expected content hash; otherwise the staged copy repairs it.
+fn commit_staging(
+    staged: &Path,
+    target: &Path,
+    expected_id: &str,
+    expected_size: u64,
+) -> Result<()> {
+    let result = (|| {
+        sync_file(staged)?;
+
+        if file_matches_content(target, expected_id, expected_size) {
+            // The existing entry may have been published by an older version
+            // without syncing file data or the containing directory.
+            sync_file(target)?;
+            if let Err(error) = std::fs::remove_file(staged)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error).with_context(|| format!("removing {}", staged.display()));
+            }
+            sync_parent_directory(target)?;
+            return Ok(());
+        }
+
+        replace_staging_file(staged, target)
+            .with_context(|| format!("moving into {}", target.display()))?;
+        sync_parent_directory(target)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
         let _ = std::fs::remove_file(staged);
-        return Ok(());
     }
-    if let Err(error) = std::fs::rename(staged, target) {
-        let _ = std::fs::remove_file(staged);
-        return Err(error).with_context(|| format!("moving into {}", target.display()));
+    result
+}
+
+/// Whether a local PDF still matches its content-addressed id and stored size.
+pub(crate) fn file_matches_content(path: &Path, expected_id: &str, expected_size: u64) -> bool {
+    matches!(
+        sha256_file(path),
+        Ok((id, size)) if id == expected_id && size == expected_size
+    )
+}
+
+fn sync_file(path: &Path) -> Result<()> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("opening {} for durable import", path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("syncing {} to durable storage", path.display()))?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: `file` owns a live descriptor, and F_FULLFSYNC takes no
+        // variadic argument. Unlike fsync alone, it also flushes device caches.
+        let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
+        if result == -1 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("fully syncing {} to storage", path.display()));
+        }
     }
     Ok(())
+}
+
+fn sync_parent_directory(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no parent directory", path.display()))?;
+    #[cfg(unix)]
+    {
+        File::open(parent)
+            .with_context(|| format!("opening {} for durable import", parent.display()))?
+            .sync_all()
+            .with_context(|| format!("syncing {} after import", parent.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        Ok(())
+    }
+}
+
+fn replace_staging_file(staged: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if target.exists() {
+        // Windows rename does not replace an existing file. Removing a bad
+        // target first can briefly leave the DB row without a local file, but
+        // never leaves the corrupt content-addressed file in place.
+        std::fs::remove_file(target)?;
+    }
+    std::fs::rename(staged, target)
 }
 
 /// Copy `source` to `destination` in bounded chunks while computing its
@@ -399,6 +482,38 @@ mod tests {
         assert_eq!(document.remote_key.as_deref(), Some("book.pdf"));
         assert_eq!(document.bucket.as_deref(), Some("mount:/mnt"));
         assert_eq!(db.list_library(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reimport_replaces_a_torn_file_at_the_content_addressed_name() {
+        let db = Db::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = tiny_pdf();
+        let path = dir.path().join("sample.pdf");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let first = import_pdf_file(&path, dir.path(), &db, None).unwrap();
+        let stored = PathBuf::from(&first.local_path);
+        // Power loss after the rename can leave corrupted bytes even when the
+        // file's length survives. A later import must verify the content hash.
+        let mut torn = bytes.clone();
+        torn[bytes.len() / 2] ^= 0xff;
+        std::fs::write(&stored, &torn).unwrap();
+
+        let second = import_pdf_file(&path, dir.path(), &db, None).unwrap();
+
+        assert_eq!(second.id, first.id);
+        assert_eq!(std::fs::read(&stored).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(&stored).unwrap().len(), second.size_bytes);
+        let staging: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".import."))
+            .collect();
+        assert!(
+            staging.is_empty(),
+            "a good staging copy was left behind: {staging:?}"
+        );
     }
 
     #[test]
