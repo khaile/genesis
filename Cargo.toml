@@ -16,6 +16,8 @@ gpui-kit = { version = "1.1.0", default-features = false, features = [
     "assets",
 ] }
 hayro = "0.10.0"
+icu_locale_core = "2.4.0"
+icu_plurals = "2.4.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 memmap2 = "0.9.12"
 rfd = "0.18.0"

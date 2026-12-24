@@ -1,6 +1,7 @@
 //! Hugging Face bucket connection settings.
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
+use std::result::Result as StdResult;
 
 use crate::{message::Message, preferences::Preferences};
 
@@ -102,6 +103,9 @@ impl BucketConfig {
 
     /// Persist this configuration, normalizing the prefix.
     pub fn save(&self, prefs: &Preferences) -> Result<()> {
+        self.validate_for_save()
+            .map_err(|err| anyhow!(err.to_string()))?;
+
         prefs.set(KEY_NAMESPACE, self.namespace.trim())?;
         prefs.set(KEY_BUCKET, self.bucket.trim())?;
         prefs.set(KEY_PREFIX, &normalize_prefix(&self.prefix))?;
@@ -111,6 +115,13 @@ impl BucketConfig {
         prefs.set(KEY_SECRET_KEY, self.secret_key.trim())?;
         prefs.set(KEY_AUTO_SYNC, bool_pref(self.auto_sync))?;
         Ok(())
+    }
+
+    /// Check the configuration constraints that must hold before settings are
+    /// saved. An incomplete S3 setup may be saved and completed later, but a
+    /// selected mount must already point to a real folder.
+    pub fn validate_for_save(&self) -> StdResult<(), Message> {
+        if self.mount { self.validate() } else { Ok(()) }
     }
 
     /// The namespace-scoped S3 endpoint used by every request.
@@ -202,7 +213,7 @@ impl BucketConfig {
     ///
     /// A mounted folder replaces the S3 endpoint and credentials entirely.
     /// Failures are locale-keyed [`Message`]s for the UI to render.
-    pub fn validate(&self) -> std::result::Result<(), Message> {
+    pub fn validate(&self) -> StdResult<(), Message> {
         if self.mount {
             if self.mount_path.trim().is_empty() {
                 return Err(Message::local("settings.validation.mount_missing", []));
@@ -341,17 +352,43 @@ mod tests {
     #[test]
     fn config_round_trips_through_preferences() {
         let prefs = Preferences::open_in_memory().unwrap();
+        let mount = tempfile::tempdir().unwrap();
         let config = BucketConfig {
             namespace: "khai".into(),
             bucket: "books".into(),
             prefix: "library".into(),
             mount: true,
-            mount_path: String::new(),
+            mount_path: mount.path().display().to_string(),
             access_key: "HFAK".into(),
             secret_key: "secret".into(),
             auto_sync: true,
         };
         config.save(&prefs).unwrap();
         assert_eq!(BucketConfig::from_preferences(&prefs).unwrap(), config);
+    }
+
+    #[test]
+    fn saving_mount_mode_without_a_folder_is_rejected_without_overwriting_settings() {
+        let prefs = Preferences::open_in_memory().unwrap();
+
+        let previous = BucketConfig {
+            namespace: "khai".into(),
+            bucket: "books".into(),
+            access_key: "HFAK".into(),
+            secret_key: "secret".into(),
+            ..Default::default()
+        };
+
+        previous.save(&prefs).unwrap();
+
+        let missing_mount = BucketConfig {
+            namespace: "khai".into(),
+            bucket: "books".into(),
+            mount: true,
+            ..Default::default()
+        };
+
+        assert!(missing_mount.save(&prefs).is_err());
+        assert_eq!(BucketConfig::from_preferences(&prefs).unwrap(), previous);
     }
 }

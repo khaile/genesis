@@ -441,21 +441,28 @@ pub(super) async fn rename_object(
             new_key = with_suffix(&new_key, &document_id[..8.min(document_id.len())]);
             new_meta = bucket.head(&new_key).await?;
         }
-        let already_copied = match new_meta.as_ref() {
-            Some(meta) => bucket.same_object(meta, &old_meta).await?,
-            None => false,
-        };
-        if !already_copied {
-            emit(
-                events,
-                LibraryEvent::Status(Message::local(
-                    "sync.renaming",
-                    [("old", old_key.to_string()), ("new", new_key.clone())],
-                )),
-            );
-            bucket.copy(old_key, &new_key).await?;
+        // A collision retry can resolve to the disambiguated source itself.
+        // Keep that object in place instead of copying or deleting it.
+        if old_key != new_key {
+            let already_copied = match new_meta.as_ref() {
+                Some(meta) => bucket.same_object(meta, &old_meta).await?,
+                None => false,
+            };
+
+            if !already_copied {
+                emit(
+                    events,
+                    LibraryEvent::Status(Message::local(
+                        "sync.renaming",
+                        [("old", old_key.to_string()), ("new", new_key.clone())],
+                    )),
+                );
+
+                bucket.copy(old_key, &new_key).await?;
+            }
+
+            bucket.delete(old_key).await?;
         }
-        bucket.delete(old_key).await?;
     } else if new_meta.is_none() {
         // Nothing to rename: the object is gone and no copy exists.
         db.clear_pending_rename(document_id)?;

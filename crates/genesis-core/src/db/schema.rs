@@ -193,5 +193,36 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    if version < 10 {
+        let tx = conn.transaction()?;
+        // An annotation is drawn as a filled highlight or as an underline;
+        // older rows are all filled highlights.
+        tx.execute_batch(
+            "ALTER TABLE highlights ADD COLUMN style TEXT NOT NULL DEFAULT 'highlight';
+            PRAGMA user_version = 10;",
+        )?;
+        tx.commit()?;
+    }
+    if version < 11 {
+        let tx = conn.transaction()?;
+        // A bucket key names one live document. Drop the binding from every
+        // extra row before enforcing it. Keep the latest registration because
+        // it is the one that observed the current bytes at the object key.
+        tx.execute_batch(
+            "UPDATE documents
+             SET remote_key = NULL
+             WHERE remote_key IS NOT NULL
+               AND rowid NOT IN (
+                   SELECT MAX(rowid) FROM documents
+                   WHERE remote_key IS NOT NULL
+                   GROUP BY IFNULL(bucket, ''), remote_key
+               );
+            CREATE UNIQUE INDEX IF NOT EXISTS documents_bucket_remote_key
+                ON documents (bucket, remote_key)
+                WHERE remote_key IS NOT NULL;
+            PRAGMA user_version = 11;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }

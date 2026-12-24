@@ -1,10 +1,11 @@
 //! Reader sidebar and bookmarks.
 
+use genesis_core::db::Bookmark;
 use gpui_kit::{Context, Window};
 use rust_i18n::t;
 
-use super::clamp_sidebar_width;
-use crate::app::{GenesisApp, SidebarTab, StatusKind};
+use super::{clamp_sidebar_width, push_undo};
+use crate::app::{GenesisApp, SidebarTab, StatusKind, UndoStep};
 
 impl GenesisApp {
     pub(crate) fn toggle_sidebar(
@@ -68,17 +69,25 @@ impl GenesisApp {
         };
         let document_id = reader.document.id.clone();
         let page = reader.page;
+        let before = self.bookmark_snapshot(&document_id);
         match self.library.toggle_bookmark(&document_id, page) {
-            Ok(true) => self.set_status(
-                t!("status.bookmarked", page = page + 1),
-                StatusKind::Success,
-                cx,
-            ),
-            Ok(false) => self.set_status(
-                t!("status.bookmark_removed", page = page + 1),
-                StatusKind::Info,
-                cx,
-            ),
+            Ok(bookmarked) => {
+                if let Some(reader) = self.reader.as_mut() {
+                    push_undo(&mut reader.undo, UndoStep::Bookmarks(before));
+                }
+                let (message, kind) = if bookmarked {
+                    (
+                        t!("status.bookmarked", page = page + 1),
+                        StatusKind::Success,
+                    )
+                } else {
+                    (
+                        t!("status.bookmark_removed", page = page + 1),
+                        StatusKind::Info,
+                    )
+                };
+                self.set_status(message, kind, cx);
+            }
             Err(error) => self.set_status(
                 t!("status.bookmark_update_failed", error = error.to_string()),
                 StatusKind::Error,
@@ -93,6 +102,7 @@ impl GenesisApp {
             return;
         };
         let document_id = reader.document.id.clone();
+        let before = self.bookmark_snapshot(&document_id);
         if let Err(error) = self.library.remove_bookmark(&document_id, page) {
             self.set_status(
                 t!("status.bookmark_remove_failed", error = error.to_string()),
@@ -101,16 +111,31 @@ impl GenesisApp {
             );
             return;
         }
+        if let Some(reader) = self.reader.as_mut() {
+            push_undo(&mut reader.undo, UndoStep::Bookmarks(before));
+        }
         self.reload_bookmarks();
     }
 
-    fn reload_bookmarks(&mut self) {
+    /// A document's bookmarks from the database, falling back to the cache
+    /// when the read fails.
+    fn bookmark_snapshot(&self, document_id: &str) -> Vec<Bookmark> {
+        self.library.bookmarks(document_id).unwrap_or_else(|_| {
+            self.reader
+                .as_ref()
+                .map(|reader| reader.bookmarks.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    /// Re-read the open document's bookmarks after a change. On a failed read
+    /// the previous list stays, so it is never silently emptied.
+    pub(super) fn reload_bookmarks(&mut self) {
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
-        reader.bookmarks = self
-            .library
-            .bookmarks(&reader.document.id)
-            .unwrap_or_default();
+        if let Ok(bookmarks) = self.library.bookmarks(&reader.document.id) {
+            reader.bookmarks = bookmarks;
+        }
     }
 }

@@ -40,7 +40,7 @@ use crate::{
 };
 use genesis_core::{
     config::BucketConfig,
-    db::{Bookmark, Document, Highlight},
+    db::{Bookmark, Document, Highlight, HighlightColor},
     library::{Library, LibraryEvents},
     llm::ReasoningEffort,
     preferences::Preferences,
@@ -99,6 +99,8 @@ actions!(
         ToggleContentsPanel,
         /// Copy the current text selection.
         CopySelection,
+        /// Undo the last annotation or bookmark change.
+        Undo,
         /// Explain the current text selection with the local model.
         ExplainSelection,
         /// Open the find bar.
@@ -149,6 +151,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("c", ToggleContentsPanel, Some(READER_CONTEXT)),
         KeyBinding::new("cmd-c", CopySelection, Some(READER_CONTEXT)),
         KeyBinding::new("ctrl-c", CopySelection, Some(READER_CONTEXT)),
+        KeyBinding::new("cmd-z", Undo, Some(READER_CONTEXT)),
+        KeyBinding::new("ctrl-z", Undo, Some(READER_CONTEXT)),
         KeyBinding::new("e", ExplainSelection, Some(READER_CONTEXT)),
         KeyBinding::new("cmd-f", Find, Some(READER_CONTEXT)),
         KeyBinding::new("ctrl-f", Find, Some(READER_CONTEXT)),
@@ -209,6 +213,18 @@ pub(crate) struct PageSize {
     pub height: f32,
 }
 
+/// One reader change that can be undone, with the state from before it.
+pub(crate) enum UndoStep {
+    /// Annotations before a highlight or underline change, and the color the
+    /// underline button was using.
+    Highlights {
+        highlights: Vec<Highlight>,
+        last_color: HighlightColor,
+    },
+    /// Bookmarks before a bookmark change.
+    Bookmarks(Vec<Bookmark>),
+}
+
 pub(crate) struct ReaderState {
     pub document: Document,
     pub page: u32,
@@ -252,6 +268,11 @@ pub(crate) struct ReaderState {
     pub links: Arc<Vec<PageLink>>,
     pub selection: Option<Selection>,
     pub selecting: bool,
+    /// Color of the last annotation applied; the underline button uses it.
+    pub last_color: HighlightColor,
+    /// Annotation and bookmark states from before each change, oldest first,
+    /// for undo.
+    pub undo: Vec<UndoStep>,
     /// The last "explain this passage" request, shown in the sidebar.
     pub explain: Option<ExplainState>,
     pub sidebar_tab: SidebarTab,
@@ -828,6 +849,7 @@ impl Render for GenesisApp {
             .on_action(cx.listener(Self::handle_toggle_bookmarks_panel))
             .on_action(cx.listener(Self::handle_toggle_contents_panel))
             .on_action(cx.listener(Self::handle_copy_selection))
+            .on_action(cx.listener(Self::handle_undo))
             .on_action(cx.listener(Self::handle_explain_selection))
             .on_action(cx.listener(Self::handle_find))
             .on_action(cx.listener(Self::handle_open_file))
@@ -932,9 +954,17 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{READER_CONTEXT, file_url_to_path};
+    use super::{READER_CONTEXT, Selection, file_url_to_path};
     use gpui_kit::{KeyBindingContextPredicate, KeyContext};
     use std::path::PathBuf;
+
+    #[test]
+    fn selection_range_is_independent_of_drag_direction() {
+        let forward = Selection { anchor: 3, head: 9 };
+        let backward = Selection { anchor: 9, head: 3 };
+        assert_eq!(forward.range(), (3, 9));
+        assert_eq!(backward.range(), (3, 9));
+    }
 
     #[test]
     fn reader_shortcuts_yield_to_a_focused_text_input() {

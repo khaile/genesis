@@ -15,8 +15,8 @@ use tokio::sync::mpsc as async_mpsc;
 use crate::{
     config::BucketConfig,
     db::{
-        Bookmark, Db, Document, Highlight, HighlightChange, HighlightColor, LibraryEntry,
-        ReadingState,
+        AnnotationStyle, Bookmark, Db, Document, Highlight, HighlightChange, HighlightColor,
+        LibraryEntry, ReadingState,
     },
     import::{import_pdf_file, normalize_document_name},
     message::Message,
@@ -400,9 +400,13 @@ impl Library {
         self.core.db.highlights(document_id)
     }
 
-    /// Add, recolor, or remove a highlight over a glyph range; returns what
+    /// Add, recolor, or remove an annotation over a glyph range; returns what
     /// happened so the caller can report it. `text_for` supplies the passage
-    /// of each range written, including a piece trimmed off an old highlight.
+    /// of each range written, including a piece trimmed off an old annotation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a toggle names its target, the glyph range, the look, and how to read the text"
+    )]
     pub fn toggle_highlight(
         &self,
         document_id: &str,
@@ -410,11 +414,23 @@ impl Library {
         start: usize,
         end: usize,
         color: HighlightColor,
+        style: AnnotationStyle,
         text_for: impl Fn(usize, usize) -> String,
     ) -> Result<HighlightChange> {
         self.core
             .db
-            .toggle_highlight(document_id, page, start, end, color, text_for)
+            .toggle_highlight(document_id, page, start, end, color, style, text_for)
+    }
+
+    /// Replace every annotation of a document with `highlights`, as one step.
+    /// Row ids are kept, so this restores exactly the annotations it undoes.
+    pub fn replace_highlights(&self, document_id: &str, highlights: &[Highlight]) -> Result<()> {
+        self.core.db.replace_highlights(document_id, highlights)
+    }
+
+    /// Replace every bookmark of a document with `bookmarks`, as one step.
+    pub fn replace_bookmarks(&self, document_id: &str, bookmarks: &[Bookmark]) -> Result<()> {
+        self.core.db.replace_bookmarks(document_id, bookmarks)
     }
 
     /// Every category in the library, sorted case-insensitively.
@@ -842,6 +858,42 @@ mod tests {
     }
 
     #[test]
+    fn rename_collision_retries_keep_the_disambiguated_copy() {
+        let fixture = fixture();
+        seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));
+        seed(&fixture, "pdfs/B.pdf", sample_pdf("other"));
+        fixture.library.sync_now().unwrap();
+        let document = fixture
+            .library
+            .entries()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.document.file_name == "a.pdf")
+            .unwrap()
+            .document;
+        let expected = format!("pdfs/B-{}.pdf", &document.id[..8]);
+
+        fixture.library.rename(&document.id, "B").unwrap();
+        fixture.library.sync_now().unwrap();
+        assert!(fixture.store.keys().contains(&expected));
+
+        fixture.library.sync_now().unwrap();
+        assert!(
+            fixture.store.keys().contains(&expected),
+            "a retry must not delete the copy when its key is also the source"
+        );
+
+        fixture.library.sync_now().unwrap();
+        let after = document_by_id(&fixture.library, &document.id).unwrap();
+        assert_eq!(
+            after.remote_key.as_deref(),
+            Some(expected.as_str()),
+            "a retry must not rebind the document to the colliding object's key"
+        );
+        assert!(fixture.store.keys().contains(&"pdfs/B.pdf".to_string()));
+    }
+
+    #[test]
     fn remove_marks_bucket_keys_before_deleting_the_row() {
         let fixture = fixture();
         seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));
@@ -1210,6 +1262,121 @@ mod tests {
             fixture.library.categories().unwrap(),
             vec!["Café".to_string()]
         );
+    }
+
+    /// Replacing the bytes under a key transfers its ownership to the new
+    /// content. Removing the previous document immediately after sync must not
+    /// delete the replacement object.
+    #[test]
+    fn removing_the_previous_document_preserves_a_replaced_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mount");
+        let library_dir = dir.path().join("library");
+        let covers_dir = dir.path().join("covers");
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::create_dir_all(&library_dir).unwrap();
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        let config = BucketConfig {
+            mount: true,
+            mount_path: mount.display().to_string(),
+            ..Default::default()
+        };
+        let scope = config.scope_id();
+        let library = Library::open_with_mounted_bucket(
+            Db::open_in_memory().unwrap(),
+            LibraryPaths::new(library_dir, covers_dir),
+            config,
+        );
+        let input = dir.path().join("a.pdf");
+        let original_bytes = sample_pdf("a");
+        std::fs::write(&input, &original_bytes).unwrap();
+        let imported = library.import_file(&input).unwrap();
+
+        library.sync_now().unwrap();
+        let uploaded = document_by_id(&library, &imported.id).unwrap();
+        assert_eq!(uploaded.remote_key.as_deref(), Some("a.pdf"));
+        assert!(mount.join("a.pdf").is_file());
+
+        let replacement_bytes = sample_pdf("replacement-content");
+        assert_ne!(replacement_bytes.len(), original_bytes.len());
+        std::fs::write(mount.join("a.pdf"), &replacement_bytes).unwrap();
+
+        library.sync_now().unwrap();
+
+        let documents: Vec<_> = library
+            .core
+            .db
+            .list_library(Some(&scope))
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.document)
+            .collect();
+        assert_eq!(
+            documents.len(),
+            2,
+            "the replacement is a second document, not a second binding of the first"
+        );
+        let owners: Vec<_> = documents
+            .iter()
+            .filter(|document| document.remote_key.as_deref() == Some("a.pdf"))
+            .collect();
+        assert_eq!(
+            owners.len(),
+            1,
+            "one bucket key must name one live document"
+        );
+        let owner = owners[0];
+        assert_ne!(owner.id, imported.id);
+        assert_eq!(owner.size_bytes, replacement_bytes.len() as u64);
+        assert_eq!(
+            library
+                .core
+                .db
+                .find_document_by_remote_key("a.pdf", &scope)
+                .unwrap()
+                .map(|document| document.id),
+            Some(owner.id.clone())
+        );
+        let original = documents
+            .iter()
+            .find(|document| document.id == imported.id)
+            .unwrap();
+        assert_ne!(original.remote_key.as_deref(), Some("a.pdf"));
+        assert!(
+            Path::new(&original.local_path).is_file(),
+            "the imported PDF stays in the library"
+        );
+        assert_eq!(
+            std::fs::read(mount.join("a.pdf")).unwrap(),
+            replacement_bytes
+        );
+
+        // Remove the original before another sync can re-upload it under a
+        // different key. Its stale binding must already have been cleared by
+        // the replacement registration above.
+        library.remove(&imported.id).unwrap();
+        library.sync_now().unwrap();
+
+        assert!(
+            mount.join("a.pdf").is_file(),
+            "removing the old owner must not delete the replacement object"
+        );
+        assert_eq!(
+            std::fs::read(mount.join("a.pdf")).unwrap(),
+            replacement_bytes
+        );
+        assert_eq!(
+            library
+                .core
+                .db
+                .find_document_by_remote_key("a.pdf", &scope)
+                .unwrap()
+                .expect("the replacement still owns a.pdf")
+                .id,
+            owner.id
+        );
+        assert_eq!(library.core.db.list_library(Some(&scope)).unwrap().len(), 1);
+        assert!(library.core.db.deleted_objects(&scope).unwrap().is_empty());
     }
 
     #[test]

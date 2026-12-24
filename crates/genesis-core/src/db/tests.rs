@@ -252,6 +252,7 @@ fn highlights_toggle_recolor_and_cascade() {
             30,
             10,
             HighlightColor::Yellow,
+            AnnotationStyle::Highlight,
             passage("a passage"),
         )
         .unwrap();
@@ -269,6 +270,7 @@ fn highlights_toggle_recolor_and_cascade() {
             12,
             14,
             HighlightColor::Yellow,
+            AnnotationStyle::Highlight,
             passage("a passage"),
         )
         .unwrap();
@@ -277,10 +279,26 @@ fn highlights_toggle_recolor_and_cascade() {
 
     // A different color recolors only the selection. The glyphs it does not
     // cover stay in the old color.
-    db.toggle_highlight("abc", 2, 10, 20, HighlightColor::Yellow, passage("first"))
-        .unwrap();
+    db.toggle_highlight(
+        "abc",
+        2,
+        10,
+        20,
+        HighlightColor::Yellow,
+        AnnotationStyle::Highlight,
+        passage("first"),
+    )
+    .unwrap();
     let change = db
-        .toggle_highlight("abc", 2, 15, 25, HighlightColor::Blue, labeled)
+        .toggle_highlight(
+            "abc",
+            2,
+            15,
+            25,
+            HighlightColor::Blue,
+            AnnotationStyle::Highlight,
+            labeled,
+        )
         .unwrap();
     let HighlightChange::Added(blue) = change else {
         panic!("expected a recolor to add a highlight");
@@ -302,6 +320,7 @@ fn highlights_toggle_recolor_and_cascade() {
         15,
         25,
         HighlightColor::Green,
+        AnnotationStyle::Highlight,
         passage("other page"),
     )
     .unwrap();
@@ -316,8 +335,16 @@ fn highlights_toggle_recolor_and_cascade() {
 fn a_highlight_with_an_unknown_color_still_reads() {
     let db = Db::open_in_memory().unwrap();
     db.upsert_document(&sample_document("abc")).unwrap();
-    db.toggle_highlight("abc", 0, 1, 2, HighlightColor::Purple, passage("x"))
-        .unwrap();
+    db.toggle_highlight(
+        "abc",
+        0,
+        1,
+        2,
+        HighlightColor::Purple,
+        AnnotationStyle::Highlight,
+        passage("x"),
+    )
+    .unwrap();
     db.lock()
         .execute("UPDATE highlights SET color = 'chartreuse'", [])
         .unwrap();
@@ -328,30 +355,339 @@ fn a_highlight_with_an_unknown_color_still_reads() {
 }
 
 #[test]
+fn a_v9_database_gains_the_style_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+
+    // Build a database at v9: the highlights table without `style`, holding
+    // one annotation written by the older schema.
+    {
+        let db = Db::open(&path).unwrap();
+        db.upsert_document(&sample_document("abc")).unwrap();
+        db.lock()
+            .execute_batch(
+                "ALTER TABLE highlights DROP COLUMN style;
+                 INSERT INTO highlights
+                     (document_id, page, start_glyph, end_glyph, color, text, created_at)
+                 VALUES ('abc', 0, 1, 2, 'yellow', 'x', 0);
+                 PRAGMA user_version = 9;",
+            )
+            .unwrap();
+    }
+
+    // Reopening migrates it to v10; the old row reads as a filled highlight.
+    let db = Db::open(&path).unwrap();
+    let stored = db.highlights("abc").unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].style, AnnotationStyle::Highlight);
+}
+
+#[test]
+fn underline_and_highlight_are_separate_annotations() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_document(&sample_document("abc")).unwrap();
+
+    db.toggle_highlight(
+        "abc",
+        0,
+        10,
+        20,
+        HighlightColor::Yellow,
+        AnnotationStyle::Highlight,
+        labeled,
+    )
+    .unwrap();
+    let change = db
+        .toggle_highlight(
+            "abc",
+            0,
+            10,
+            20,
+            HighlightColor::Yellow,
+            AnnotationStyle::Underline,
+            labeled,
+        )
+        .unwrap();
+    let HighlightChange::Added(added) = change else {
+        panic!("expected the underline to be added");
+    };
+    assert_eq!(added.style, AnnotationStyle::Underline);
+
+    let stored = db.highlights("abc").unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(
+        stored
+            .iter()
+            .any(|annotation| annotation.style == AnnotationStyle::Highlight)
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|annotation| annotation.style == AnnotationStyle::Underline)
+    );
+
+    // Removing the underline leaves the highlight in place.
+    let change = db
+        .toggle_highlight(
+            "abc",
+            0,
+            10,
+            20,
+            HighlightColor::Yellow,
+            AnnotationStyle::Underline,
+            labeled,
+        )
+        .unwrap();
+    assert_eq!(change, HighlightChange::Removed(1));
+    let stored = db.highlights("abc").unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].style, AnnotationStyle::Highlight);
+}
+
+#[test]
+fn an_annotation_with_an_unknown_style_still_reads() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_document(&sample_document("abc")).unwrap();
+    db.toggle_highlight(
+        "abc",
+        0,
+        1,
+        2,
+        HighlightColor::Purple,
+        AnnotationStyle::Underline,
+        passage("x"),
+    )
+    .unwrap();
+    db.lock()
+        .execute("UPDATE highlights SET style = 'strike'", [])
+        .unwrap();
+
+    let stored = db.highlights("abc").unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].style, AnnotationStyle::Highlight);
+}
+
+#[test]
+fn underlining_a_highlight_leaves_it_intact() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_document(&sample_document("abc")).unwrap();
+    db.toggle_highlight(
+        "abc",
+        0,
+        10,
+        40,
+        HighlightColor::Yellow,
+        AnnotationStyle::Highlight,
+        labeled,
+    )
+    .unwrap();
+
+    // A different style is not consumed: the highlight stays whole.
+    db.toggle_highlight(
+        "abc",
+        0,
+        15,
+        25,
+        HighlightColor::Yellow,
+        AnnotationStyle::Underline,
+        labeled,
+    )
+    .unwrap();
+    let stored = db.highlights("abc").unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().any(|annotation| {
+        annotation.style == AnnotationStyle::Highlight
+            && (annotation.start, annotation.end) == (10, 40)
+    }));
+    assert!(stored.iter().any(|annotation| {
+        annotation.style == AnnotationStyle::Underline
+            && (annotation.start, annotation.end) == (15, 25)
+    }));
+
+    // Removing the underline leaves the highlight untouched.
+    db.toggle_highlight(
+        "abc",
+        0,
+        15,
+        25,
+        HighlightColor::Yellow,
+        AnnotationStyle::Underline,
+        labeled,
+    )
+    .unwrap();
+    let stored = db.highlights("abc").unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!((stored[0].start, stored[0].end), (10, 40));
+}
+
+#[test]
+fn replacing_highlights_restores_a_snapshot() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_document(&sample_document("abc")).unwrap();
+    db.toggle_highlight(
+        "abc",
+        0,
+        10,
+        20,
+        HighlightColor::Yellow,
+        AnnotationStyle::Highlight,
+        labeled,
+    )
+    .unwrap();
+    let snapshot = db.highlights("abc").unwrap();
+
+    db.toggle_highlight(
+        "abc",
+        0,
+        30,
+        40,
+        HighlightColor::Blue,
+        AnnotationStyle::Underline,
+        labeled,
+    )
+    .unwrap();
+    assert_eq!(db.highlights("abc").unwrap().len(), 2);
+
+    // Restoring brings back exactly the snapshot, ids included.
+    db.replace_highlights("abc", &snapshot).unwrap();
+    assert_eq!(db.highlights("abc").unwrap(), snapshot);
+
+    // A snapshot from another document is refused, leaving the rows alone.
+    let mut foreign = snapshot.clone();
+    foreign[0].document_id = "other".to_string();
+    assert!(db.replace_highlights("abc", &foreign).is_err());
+    assert_eq!(db.highlights("abc").unwrap(), snapshot);
+
+    // An empty snapshot clears the document's annotations.
+    db.replace_highlights("abc", &[]).unwrap();
+    assert!(db.highlights("abc").unwrap().is_empty());
+}
+
+#[test]
+fn a_failed_replace_leaves_the_annotations_alone() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_document(&sample_document("abc")).unwrap();
+    db.toggle_highlight(
+        "abc",
+        0,
+        10,
+        20,
+        HighlightColor::Yellow,
+        AnnotationStyle::Highlight,
+        labeled,
+    )
+    .unwrap();
+    let snapshot = db.highlights("abc").unwrap();
+
+    // The duplicate id breaks the primary key, so the transaction rolls
+    // back instead of leaving the document half-restored.
+    let mut broken = snapshot.clone();
+    broken.push(snapshot[0].clone());
+    assert!(db.replace_highlights("abc", &broken).is_err());
+    assert_eq!(db.highlights("abc").unwrap(), snapshot);
+}
+
+#[test]
+fn a_failed_bookmark_replace_leaves_the_bookmarks_alone() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_document(&sample_document("abc")).unwrap();
+    db.toggle_bookmark("abc", 3).unwrap();
+    let snapshot = db.bookmarks("abc").unwrap();
+
+    // The duplicate page breaks the primary key and rolls the restore back.
+    let mut broken = snapshot.clone();
+    broken.push(snapshot[0].clone());
+    assert!(db.replace_bookmarks("abc", &broken).is_err());
+    assert_eq!(db.bookmarks("abc").unwrap(), snapshot);
+}
+
+#[test]
+fn replacing_bookmarks_restores_a_snapshot() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_document(&sample_document("abc")).unwrap();
+    db.toggle_bookmark("abc", 3).unwrap();
+    let snapshot = db.bookmarks("abc").unwrap();
+
+    db.toggle_bookmark("abc", 7).unwrap();
+    assert_eq!(db.bookmarks("abc").unwrap().len(), 2);
+
+    db.replace_bookmarks("abc", &snapshot).unwrap();
+    assert_eq!(db.bookmarks("abc").unwrap(), snapshot);
+
+    // A snapshot from another document is refused.
+    let mut foreign = snapshot.clone();
+    foreign[0].document_id = "other".to_string();
+    assert!(db.replace_bookmarks("abc", &foreign).is_err());
+
+    db.replace_bookmarks("abc", &[]).unwrap();
+    assert!(db.bookmarks("abc").unwrap().is_empty());
+}
+
+#[test]
 fn a_wider_selection_extends_an_existing_highlight() {
     let db = Db::open_in_memory().unwrap();
     db.upsert_document(&sample_document("abc")).unwrap();
-    db.toggle_highlight("abc", 0, 10, 20, HighlightColor::Yellow, passage("core"))
-        .unwrap();
+    db.toggle_highlight(
+        "abc",
+        0,
+        10,
+        20,
+        HighlightColor::Yellow,
+        AnnotationStyle::Highlight,
+        passage("core"),
+    )
+    .unwrap();
 
     // Selecting only part of the highlight and picking its color removes it.
-    db.toggle_highlight("abc", 0, 12, 18, HighlightColor::Yellow, passage("part"))
-        .unwrap();
+    db.toggle_highlight(
+        "abc",
+        0,
+        12,
+        18,
+        HighlightColor::Yellow,
+        AnnotationStyle::Highlight,
+        passage("part"),
+    )
+    .unwrap();
     assert!(db.highlights("abc").unwrap().is_empty());
 
     // Selecting a wider range and picking the same color extends it.
-    db.toggle_highlight("abc", 0, 10, 20, HighlightColor::Yellow, passage("core"))
-        .unwrap();
-    db.toggle_highlight("abc", 0, 5, 25, HighlightColor::Yellow, passage("wider"))
-        .unwrap();
+    db.toggle_highlight(
+        "abc",
+        0,
+        10,
+        20,
+        HighlightColor::Yellow,
+        AnnotationStyle::Highlight,
+        passage("core"),
+    )
+    .unwrap();
+    db.toggle_highlight(
+        "abc",
+        0,
+        5,
+        25,
+        HighlightColor::Yellow,
+        AnnotationStyle::Highlight,
+        passage("wider"),
+    )
+    .unwrap();
     let stored = db.highlights("abc").unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!((stored[0].start, stored[0].end), (5, 25));
     assert_eq!(stored[0].text, "wider");
 
     // Overlapping one end and picking the same color keeps the other end.
-    db.toggle_highlight("abc", 0, 20, 40, HighlightColor::Yellow, labeled)
-        .unwrap();
+    db.toggle_highlight(
+        "abc",
+        0,
+        20,
+        40,
+        HighlightColor::Yellow,
+        AnnotationStyle::Highlight,
+        labeled,
+    )
+    .unwrap();
     let stored = db.highlights("abc").unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!((stored[0].start, stored[0].end), (5, 40));
@@ -362,11 +698,27 @@ fn a_wider_selection_extends_an_existing_highlight() {
 fn recoloring_the_middle_keeps_both_sides() {
     let db = Db::open_in_memory().unwrap();
     db.upsert_document(&sample_document("abc")).unwrap();
-    db.toggle_highlight("abc", 0, 10, 40, HighlightColor::Yellow, labeled)
-        .unwrap();
+    db.toggle_highlight(
+        "abc",
+        0,
+        10,
+        40,
+        HighlightColor::Yellow,
+        AnnotationStyle::Highlight,
+        labeled,
+    )
+    .unwrap();
 
-    db.toggle_highlight("abc", 0, 15, 25, HighlightColor::Blue, labeled)
-        .unwrap();
+    db.toggle_highlight(
+        "abc",
+        0,
+        15,
+        25,
+        HighlightColor::Blue,
+        AnnotationStyle::Highlight,
+        labeled,
+    )
+    .unwrap();
     let stored = db.highlights("abc").unwrap();
     assert_eq!(stored.len(), 3);
     assert_eq!(
@@ -514,6 +866,157 @@ fn categories_attach_to_documents_and_cascade() {
     // Removing a document removes its categories.
     db.remove_document_and_mark_deleted("abc").unwrap();
     assert!(db.list_categories().unwrap().is_empty());
+}
+
+#[test]
+fn finishing_a_rename_transfers_remote_key_ownership() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "mount:/books";
+    let mut current_owner = sample_document("current-owner");
+    current_owner.remote_key = Some("target.pdf".to_string());
+    current_owner.bucket = Some(scope.to_string());
+    db.upsert_document(&current_owner).unwrap();
+
+    let mut renamed = sample_document("renamed");
+    renamed.remote_key = Some("source.pdf".to_string());
+    renamed.bucket = Some(scope.to_string());
+    db.upsert_document(&renamed).unwrap();
+
+    db.finish_rename(
+        &renamed.id,
+        scope,
+        "source.pdf",
+        "target.pdf",
+        "renamed-etag",
+        renamed.size_bytes,
+    )
+    .unwrap();
+
+    assert_eq!(
+        db.get_document(&current_owner.id)
+            .unwrap()
+            .unwrap()
+            .remote_key,
+        None
+    );
+    assert_eq!(
+        db.get_document(&renamed.id)
+            .unwrap()
+            .unwrap()
+            .remote_key
+            .as_deref(),
+        Some("target.pdf")
+    );
+}
+
+#[test]
+fn recording_an_upload_transfers_remote_key_ownership() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "mount:/books";
+    let mut owner = sample_document("owner");
+    owner.remote_key = Some("a.pdf".to_string());
+    owner.bucket = Some(scope.to_string());
+    db.upsert_document(&owner).unwrap();
+
+    let mut replacement = sample_document("replacement");
+    replacement.bucket = Some(scope.to_string());
+    db.upsert_document(&replacement).unwrap();
+
+    db.record_upload(
+        &replacement.id,
+        scope,
+        "a.pdf",
+        "replacement-etag",
+        replacement.size_bytes,
+    )
+    .unwrap();
+
+    assert_eq!(
+        db.get_document(&owner.id).unwrap().unwrap().remote_key,
+        None
+    );
+    assert_eq!(
+        db.get_document(&replacement.id)
+            .unwrap()
+            .unwrap()
+            .remote_key
+            .as_deref(),
+        Some("a.pdf")
+    );
+}
+
+#[test]
+fn migration_keeps_the_latest_document_bound_to_a_duplicated_bucket_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let db = Db::open(&path).unwrap();
+    let scope = "mount:/books";
+    let mut original = sample_document("original");
+    original.remote_key = Some("a.pdf".to_string());
+    original.bucket = Some(scope.to_string());
+    db.upsert_document(&original).unwrap();
+
+    // Simulate a version-10 database written before the unique-key migration,
+    // with a later registration for replacement bytes bound to the same key.
+    {
+        let conn = db.lock();
+        conn.execute_batch(
+            "DROP INDEX documents_bucket_remote_key;
+             PRAGMA user_version = 10;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO documents
+                (id, title, file_name, local_path, size_bytes, page_count, remote_key,
+                 created_at, updated_at, last_opened_at, bucket)
+             SELECT 'replacement', title, file_name, '/tmp/replacement.pdf', size_bytes,
+                    page_count, remote_key, created_at, updated_at, last_opened_at, bucket
+             FROM documents WHERE id = 'original'",
+            [],
+        )
+        .unwrap();
+    }
+    db.record_sync(
+        scope,
+        "a.pdf",
+        "replacement-etag",
+        original.size_bytes,
+        Path::new("/tmp/replacement.pdf"),
+    )
+    .unwrap();
+    drop(db);
+
+    let migrated = Db::open(&path).unwrap();
+
+    assert_eq!(
+        migrated
+            .get_document("original")
+            .unwrap()
+            .unwrap()
+            .remote_key,
+        None,
+        "the older document must not retain the replacement's key"
+    );
+    assert_eq!(
+        migrated
+            .get_document("replacement")
+            .unwrap()
+            .unwrap()
+            .remote_key
+            .as_deref(),
+        Some("a.pdf"),
+        "the document registered from the current bucket bytes must keep the key"
+    );
+    assert!(
+        migrated
+            .lock()
+            .execute(
+                "UPDATE documents SET remote_key = 'a.pdf' WHERE id = 'original'",
+                [],
+            )
+            .is_err(),
+        "the migration must enforce one live owner per bucket key"
+    );
 }
 
 fn passage(text: &str) -> impl Fn(usize, usize) -> String + '_ {

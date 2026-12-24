@@ -2146,6 +2146,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
+name = "fixed_decimal"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2214fb00f669ee96bee5bb29dfb1ddabe058b2bc426817efc79afa03c9bc55ae"
+dependencies = [
+ "displaydoc",
+ "smallvec",
+ "writeable",
+]
+
+[[package]]
 name = "fixedbitset"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2443,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "genesis"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "genesis-core",
  "genesis-ui",
@@ -2455,7 +2466,7 @@ dependencies = [
 
 [[package]]
 name = "genesis-core"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2496,16 +2507,18 @@ dependencies = [
 
 [[package]]
 name = "genesis-types"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "genesis-ui"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "genesis-core",
  "genesis-pdf",
  "gpui-kit",
+ "icu_locale_core",
+ "icu_plurals",
  "rfd",
  "rust-i18n",
  "semver",
@@ -4155,6 +4168,25 @@ name = "icu_normalizer_data"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc"
+
+[[package]]
+name = "icu_plurals"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ef046647b445acf95ce0f8083fa292467d3df649959fa9a20f3f8abfd957c5d"
+dependencies = [
+ "fixed_decimal",
+ "icu_locale_fallback",
+ "icu_plurals_data",
+ "icu_provider",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_plurals_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d43ff7df2c1a1d41588a6ddcba354d513d4a3e10eec22c06fe56d13c12a848ea"
 
 [[package]]
 name = "icu_properties"
