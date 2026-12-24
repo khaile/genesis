@@ -2454,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "genesis"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "genesis-core",
  "genesis-ui",
@@ -2466,7 +2466,7 @@ dependencies = [
 
 [[package]]
 name = "genesis-core"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2512,7 +2512,7 @@ version = "0.1.6"
 
 [[package]]
 name = "genesis-ui"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "anyhow",
  "genesis-core",
@@ -7055,9 +7055,9 @@ dependencies = [
 
 [[package]]
 name = "rust-s3"
-version = "0.39.0"
+version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56474f5368500452cf5781eecbe3e99585857f1cf6eae31ec00c79ac58b3d106"
+checksum = "beb41eb7fb201cf16006dc8c39980b5bebf4615a6e07a41ef908f371d0d77d10"
 dependencies = [
  "async-trait",
  "aws-creds",
