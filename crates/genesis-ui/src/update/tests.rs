@@ -389,16 +389,94 @@ fn automatic_update_checks_installs_and_restarts_end_to_end(cx: &mut TestAppCont
     }
 
     // There is no such executable, so restarting fails and is reported
-    // instead of quitting the test app.
+    // instead of quitting the test app. The installed update stays Ready
+    // so the user can retry, and the toast offers Restart again.
     controller.update(cx, |controller, cx| controller.restart(cx));
     cx.run_until_parked();
     controller.update(cx, |controller, _| {
-        assert!(matches!(controller.status, UpdateStatus::Error));
+        assert!(matches!(controller.status, UpdateStatus::Ready { .. }));
     });
     let toasts = toasts.lock().unwrap();
     let last = toasts.last().unwrap();
     assert_eq!(last.kind, StatusKind::Error);
-    assert_eq!(last.action, None);
+    assert_eq!(last.action, Some(UpdateAction::Restart));
+}
+
+/// A failed relaunch must not forget that the update is already installed.
+/// Dropping `Ready` makes the next check compare the release with the still
+/// running build and download it again.
+#[gpui_kit::test]
+fn failed_restart_keeps_ready_so_the_same_update_is_not_reinstalled(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let source = Arc::new(FakeSource::with_release("0.2.0"));
+    let controller = update_controller(cx, &source);
+    let toasts = record_toasts(&controller, cx);
+
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, true, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::Ready { .. }));
+    });
+
+    // Positive control: re-checking while Ready does not install again.
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, true, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(source.checks.load(Ordering::SeqCst), 1);
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+
+    // The fake relaunch executable does not exist, so launch fails.
+    controller.update(cx, |controller, cx| controller.restart(cx));
+    cx.run_until_parked();
+    controller.update(cx, |controller, _| {
+        assert!(
+            matches!(controller.status, UpdateStatus::Ready { .. }),
+            "failed restart must keep the relaunch handle"
+        );
+    });
+    {
+        let toasts = toasts.lock().unwrap();
+        let last = toasts.last().unwrap();
+        assert_eq!(last.kind, StatusKind::Error);
+        assert_eq!(last.action, Some(UpdateAction::Restart));
+    }
+
+    // The next auto-check still sees the installed release, not a new one.
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, true, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(source.checks.load(Ordering::SeqCst), 1);
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::Ready { .. }));
+    });
+
+    // A manual check offers Restart again, not another install.
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Toast, false, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::Ready { .. }));
+    });
+    assert_eq!(
+        toasts.lock().unwrap().last().unwrap().action,
+        Some(UpdateAction::Restart)
+    );
+
+    // Retrying the failed launch still does not drop Ready or reinstall.
+    controller.update(cx, |controller, cx| controller.restart(cx));
+    cx.run_until_parked();
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::Ready { .. }));
+    });
 }
 
 #[gpui_kit::test]

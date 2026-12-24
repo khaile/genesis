@@ -360,6 +360,110 @@ fn explain_reads_a_streamed_reply() {
     );
 }
 
+/// A connection that closes after some tokens, with no `[DONE]`, did not
+/// finish the explanation. The pieces already streamed stay visible to the
+/// caller, but the result is an error so the card can offer a retry.
+#[test]
+fn a_stream_that_ends_without_done_is_an_error() {
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"It means \"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+    );
+    let (endpoint, server) = mock_server_sequence(vec![("200 OK", "text/event-stream", body)]);
+    let config = LlmConfig {
+        endpoint,
+        model: "test-model".into(),
+        ..Default::default()
+    };
+    let mut streamed = String::new();
+    let error = explain_streaming(
+        &config,
+        ExplainRequest {
+            document_title: "",
+            passage: "Hello there",
+            passage_offset: 0,
+            page_text: "",
+        },
+        &mut |delta| streamed.push_str(delta),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("cut off"),
+        "a stream that never finished should not be a successful answer; error was: {error}"
+    );
+    assert_eq!(streamed, "It means hello");
+    server.join().unwrap();
+}
+
+#[test]
+fn a_stream_error_is_reported_instead_of_a_successful_answer() {
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Partial answer\"}}]}\n\n",
+        "data: {\"error\":{\"message\":\"model crashed\"}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (endpoint, server) = mock_server_sequence(vec![("200 OK", "text/event-stream", body)]);
+    let config = LlmConfig {
+        endpoint,
+        model: "test-model".into(),
+        ..Default::default()
+    };
+    let mut streamed = String::new();
+    let error = explain_streaming(
+        &config,
+        ExplainRequest {
+            document_title: "",
+            passage: "Hello there",
+            passage_offset: 0,
+            page_text: "",
+        },
+        &mut |delta| streamed.push_str(delta),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("model crashed"),
+        "the server's streaming error should be surfaced; error was: {error}"
+    );
+    assert_eq!(streamed, "Partial answer");
+    server.join().unwrap();
+}
+
+#[test]
+fn a_length_limited_stream_is_an_error_even_after_done() {
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Partial answer\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (endpoint, server) = mock_server_sequence(vec![("200 OK", "text/event-stream", body)]);
+    let config = LlmConfig {
+        endpoint,
+        model: "test-model".into(),
+        ..Default::default()
+    };
+    let mut streamed = String::new();
+    let error = explain_streaming(
+        &config,
+        ExplainRequest {
+            document_title: "",
+            passage: "Hello there",
+            passage_offset: 0,
+            page_text: "",
+        },
+        &mut |delta| streamed.push_str(delta),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("cut off"),
+        "a length-limited reply should not be treated as complete; error was: {error}"
+    );
+    assert_eq!(streamed, "Partial answer");
+    server.join().unwrap();
+}
+
 #[test]
 fn a_rejected_request_reports_the_server_message() {
     let (endpoint, server) = mock_server_with_status(
