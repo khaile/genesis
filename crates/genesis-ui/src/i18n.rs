@@ -6,12 +6,21 @@
 //! choice itself: the persisted preference, the system-locale default, and
 //! applying a change.
 //!
+//! Counted copy is pluralized with ICU rules: a key such as `library.meta_pages`
+//! has `one`/`other` (and `zero`/`two`/`few`/`many` where the language uses
+//! them) variants selected by [`icu_plurals`] from the `count` parameter.
+//!
 //! Adding a language means adding a `<code>.yml` catalog and a [`Locale`]
 //! variant; there is no other wiring.
+
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use anyhow::Result;
 use genesis_core::{message::Message, preferences::Preferences};
 use gpui_kit::component::{locale as current_locale, set_locale};
+use icu_locale_core::Locale as IcuLocale;
+use icu_plurals::{PluralCategory, PluralRules};
 use rust_i18n::t;
 
 use crate::app::GenesisApp;
@@ -114,10 +123,16 @@ pub fn init() {
 
 /// Runtime-key translation: the [`Message`] form core emits. Literal keys in
 /// views should use `rust_i18n::t!` directly; this exists for dynamic keys.
+///
+/// When `params` carries a numeric `count`, the plural variant matching the
+/// active locale is preferred (`key.one`, `key.other`, …), falling back to the
+/// plain key when the catalog has none.
 #[must_use]
 pub fn tr(key: &str, params: &[(String, String)]) -> String {
     let locale = current_locale();
-    let mut text = crate::_rust_i18n_translate(&locale, key).into_owned();
+    let mut text = plural_variant(&locale, key, params)
+        .unwrap_or_else(|| crate::_rust_i18n_translate(&locale, key))
+        .into_owned();
     for (name, value) in params {
         let placeholder = format!("%{{{name}}}");
         if text.contains(&placeholder) {
@@ -125,6 +140,60 @@ pub fn tr(key: &str, params: &[(String, String)]) -> String {
         }
     }
     text
+}
+
+/// Translate a pluralized key for `count`, e.g. `plural("library.meta_pages", 3)`.
+#[must_use]
+pub fn plural(key: &str, count: impl std::fmt::Display) -> String {
+    tr(key, &[("count".to_string(), count.to_string())])
+}
+
+/// The `key.<category>` catalog entry for a numeric `count` parameter, if the
+/// catalog has a plural variant for it.
+fn plural_variant(
+    locale: &str,
+    key: &str,
+    params: &[(String, String)],
+) -> Option<std::borrow::Cow<'static, str>> {
+    let count = params
+        .iter()
+        .find(|(name, _)| name == "count")
+        .and_then(|(_, value)| value.parse::<u64>().ok())?;
+    let category = plural_rules(locale)?.category_for(count);
+    let plural_key = format!("{key}.{}", category_name(category));
+    crate::_rust_i18n_try_translate(locale, &plural_key)
+}
+
+/// Cardinal plural rules for `locale`, built once per thread and cached:
+/// strings render every frame and the rules load compiled CLDR data.
+fn plural_rules(locale: &str) -> Option<Rc<PluralRules>> {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CACHE: RefCell<HashMap<String, Rc<PluralRules>>> = RefCell::new(HashMap::new());
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(rules) = cache.get(locale) {
+            return Some(Rc::clone(rules));
+        }
+        let parsed: IcuLocale = locale.parse().ok()?;
+        let rules = Rc::new(PluralRules::try_new((&parsed).into(), Default::default()).ok()?);
+        cache.insert(locale.to_owned(), Rc::clone(&rules));
+        Some(rules)
+    })
+}
+
+/// The catalog suffix for a plural category (`one`, `other`, …).
+fn category_name(category: PluralCategory) -> &'static str {
+    match category {
+        PluralCategory::Zero => "zero",
+        PluralCategory::One => "one",
+        PluralCategory::Two => "two",
+        PluralCategory::Few => "few",
+        PluralCategory::Many => "many",
+        PluralCategory::Other => "other",
+    }
 }
 
 /// Render a core [`Message`] in the active locale.
@@ -192,14 +261,38 @@ mod tests {
     fn every_core_key_is_translated_in_every_locale() {
         for locale in Locale::ALL {
             for key in genesis_core::message::KEYS {
-                let text = crate::_rust_i18n_try_translate(locale.code(), key);
-                assert!(
-                    text.is_some(),
-                    "missing translation for {key} in {}",
-                    locale.code()
-                );
+                if crate::_rust_i18n_try_translate(locale.code(), key).is_some() {
+                    continue;
+                }
+                // Plural keys live as `key.<category>`; check the categories
+                // this locale actually selects.
+                for count in [0_u64, 1, 2] {
+                    let category = plural_rules(locale.code())
+                        .map(|rules| category_name(rules.category_for(count)))
+                        .unwrap_or("other");
+                    assert!(
+                        crate::_rust_i18n_try_translate(locale.code(), format!("{key}.{category}"))
+                            .is_some(),
+                        "missing translation for {key}.{category} in {}",
+                        locale.code()
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn runtime_lookup_selects_plural_variants() {
+        apply(Locale::En);
+        assert_eq!(tr("library.meta_pages", &count_param(1)), "1 page");
+        assert_eq!(tr("library.meta_pages", &count_param(5)), "5 pages");
+        assert_eq!(plural("sync.found", 1), "Found 1 PDF in the bucket.");
+        assert_eq!(plural("sync.found", 2), "Found 2 PDFs in the bucket.");
+        assert_eq!(plural("status.copied", 1), "Copied 1 character");
+    }
+
+    fn count_param(count: u64) -> Vec<(String, String)> {
+        vec![("count".to_string(), count.to_string())]
     }
 
     #[test]
