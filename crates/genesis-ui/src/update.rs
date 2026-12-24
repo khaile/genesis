@@ -328,8 +328,16 @@ impl UpdateController {
                 this.progress = None;
                 this.status = match result {
                     Ok(relaunch) => {
+                        // Another instance may have installed a newer bundle
+                        // while this one was downloading; report what is
+                        // actually on disk so the toast is not misleading.
+                        let installed = relaunch
+                            .installed_version
+                            .as_ref()
+                            .unwrap_or(&version)
+                            .to_string();
                         cx.emit(UpdateEvent::Toast {
-                            message: t!("update.installed", version = version.to_string())
+                            message: t!("update.installed", version = installed)
                                 .into_owned()
                                 .into(),
                             kind: StatusKind::Success,

@@ -12,6 +12,7 @@ pub mod config;
 pub mod db;
 pub mod library;
 pub mod llm;
+pub mod lock;
 pub mod message;
 pub mod paths;
 pub mod preferences;

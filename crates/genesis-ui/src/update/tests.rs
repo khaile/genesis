@@ -307,6 +307,7 @@ impl UpdateSource for FakeSource {
         Ok(Relaunch {
             executable: PathBuf::from("/nonexistent/genesis"),
             app_bundle: None,
+            installed_version: None,
         })
     }
 }
@@ -555,4 +556,272 @@ fn failed_install_toasts_an_error(cx: &mut TestAppContext) {
 #[cfg(test)]
 fn sha256_hex(bytes: &[u8]) -> String {
     hex_digest(&Sha256::digest(bytes))
+}
+
+fn test_dir(name: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("genesis-update-test-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn a_newer_or_equal_installed_version_is_not_replaced_by_a_stale_download() {
+    let installed = Version::parse("0.1.17").unwrap();
+    assert_eq!(
+        already_at_least(Some(&installed), &Version::parse("0.1.16").unwrap()),
+        Some(installed.clone()),
+        "a newer installed release must win over a stale download"
+    );
+    assert_eq!(
+        already_at_least(Some(&installed), &Version::parse("0.1.17").unwrap()),
+        Some(installed.clone()),
+        "the same release is already installed"
+    );
+    assert_eq!(
+        already_at_least(Some(&installed), &Version::parse("0.1.18").unwrap()),
+        None,
+        "a genuinely newer download still installs"
+    );
+    assert_eq!(
+        already_at_least(None, &Version::parse("0.1.16").unwrap()),
+        None,
+        "an unknown installed version never blocks the install"
+    );
+}
+
+#[test]
+fn plist_string_reads_the_string_beside_a_key() {
+    let plist = r#"<plist version="1.0"><dict>
+        <key>CFBundleName</key>
+        <string>Genesis</string>
+        <key>CFBundleShortVersionString</key>
+        <string>0.1.17</string>
+    </dict></plist>"#;
+    assert_eq!(
+        plist_string(plist, "CFBundleShortVersionString").as_deref(),
+        Some("0.1.17")
+    );
+    assert_eq!(
+        plist_string(plist, "CFBundleName").as_deref(),
+        Some("Genesis")
+    );
+    assert_eq!(plist_string(plist, "Missing"), None);
+    // A key whose value is not a string yields nothing instead of stealing the
+    // next key's string.
+    let non_string =
+        "<plist><dict><key>A</key><true/><key>B</key><string>1</string></dict></plist>";
+    assert_eq!(plist_string(non_string, "A"), None);
+}
+
+#[test]
+fn appdata_version_reads_the_newest_release() {
+    let appdata = r#"<component><releases>
+        <release version="0.1.16" date="2026-12-20"/>
+        <release version="0.1.17" date="2026-12-22"/>
+    </releases></component>"#;
+    assert_eq!(
+        appdata_version(appdata),
+        Some(Version::parse("0.1.17").unwrap())
+    );
+    assert_eq!(appdata_version("<component/>"), None);
+    assert_eq!(
+        appdata_version("<release version=\"not-a-version\"/>"),
+        None
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn relaunch_asks_the_new_process_to_wait_for_the_instance_lock() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+
+    let dir = test_dir("relaunch");
+    let record = dir.join("args.txt");
+    let script = dir.join("genesis");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\nprintf '%s' \"$*\" > '{}'\n", record.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let relaunch = Relaunch {
+        executable: script,
+        app_bundle: None,
+        installed_version: None,
+    };
+    relaunch.launch().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !record.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        fs::read_to_string(&record).unwrap(),
+        genesis_core::lock::WAIT_FOR_INSTANCE_ARG
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "macos")]
+fn fake_app_bundle(parent: &Path, name: &str, version: &str) -> PathBuf {
+    let app = parent.join(name);
+    fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    fs::write(
+        app.join("Contents/Info.plist"),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <plist version=\"1.0\">\n<dict>\n\
+             \t<key>CFBundleShortVersionString</key>\n\
+             \t<string>{version}</string>\n\
+             \t<key>CFBundleVersion</key>\n\
+             \t<string>{version}</string>\n\
+             </dict>\n</plist>\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("Contents/MacOS/genesis"),
+        format!("genesis {version}\n"),
+    )
+    .unwrap();
+    app
+}
+
+#[cfg(target_os = "macos")]
+fn bundle_installed_version(bundle: &Path) -> Option<Version> {
+    installed_app_version(bundle)
+}
+
+#[cfg(target_os = "macos")]
+fn leftover_staging_dirs(parent: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(parent)
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with(".genesis-update") || name.starts_with(".genesis-backup"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn installed_app_version_is_read_from_the_bundle_info_plist() {
+    let dir = test_dir("plist-version");
+    let bundle = fake_app_bundle(&dir, "Genesis.app", "0.1.17");
+    assert_eq!(
+        bundle_installed_version(&bundle),
+        Some(Version::parse("0.1.17").unwrap())
+    );
+    assert_eq!(installed_app_version(&dir.join("missing.app")), None);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn stale_install_leaves_a_newer_bundle_untouched() {
+    let dir = test_dir("stale");
+    let bundle = fake_app_bundle(&dir, "Genesis.app", "0.1.17");
+    let extracted = dir.join("extracted");
+    let new_app = fake_app_bundle(&extracted, "Genesis.app", "0.1.16");
+    // A sentinel proves the installed bundle itself was not rewritten.
+    fs::write(bundle.join("Contents/sentinel"), b"keep me").unwrap();
+
+    let result = install_app_bundle(&bundle, &new_app, &Version::parse("0.1.16").unwrap());
+
+    assert_eq!(result.unwrap(), Version::parse("0.1.17").unwrap());
+    assert_eq!(
+        bundle_installed_version(&bundle),
+        Some(Version::parse("0.1.17").unwrap())
+    );
+    assert_eq!(
+        fs::read(bundle.join("Contents/sentinel")).unwrap(),
+        b"keep me"
+    );
+    assert_eq!(leftover_staging_dirs(&dir), Vec::<String>::new());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn newer_install_replaces_an_older_bundle_and_cleans_up() {
+    let dir = test_dir("newer");
+    let bundle = fake_app_bundle(&dir, "Genesis.app", "0.1.15");
+    let extracted = dir.join("extracted");
+    let new_app = fake_app_bundle(&extracted, "Genesis.app", "0.1.17");
+
+    let result = install_app_bundle(&bundle, &new_app, &Version::parse("0.1.17").unwrap());
+
+    assert_eq!(result.unwrap(), Version::parse("0.1.17").unwrap());
+    assert_eq!(
+        bundle_installed_version(&bundle),
+        Some(Version::parse("0.1.17").unwrap())
+    );
+    assert_eq!(
+        fs::read_to_string(bundle.join("Contents/MacOS/genesis")).unwrap(),
+        "genesis 0.1.17\n"
+    );
+    assert_eq!(leftover_staging_dirs(&dir), Vec::<String>::new());
+    assert!(dir.join(".genesis-install.lock").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Two installers racing for the same bundle (an older release downloaded by a
+/// stale instance and a newer one from a fresh check) must never leave the
+/// older release installed, whichever gets the lock first.
+#[cfg(target_os = "macos")]
+#[test]
+fn concurrent_installs_never_leave_the_older_bundle_installed() {
+    use std::sync::{Arc, Barrier};
+
+    for round in 0..5 {
+        let dir = test_dir(&format!("concurrent-{round}"));
+        let bundle = fake_app_bundle(&dir, "Genesis.app", "0.1.15");
+        let extracted_old = dir.join("extracted-old");
+        let new_old = fake_app_bundle(&extracted_old, "Genesis.app", "0.1.16");
+        let extracted_new = dir.join("extracted-new");
+        let new_new = fake_app_bundle(&extracted_new, "Genesis.app", "0.1.17");
+
+        let barrier = Arc::new(Barrier::new(3));
+        let mut handles = Vec::new();
+        for (app, version) in [(new_old.clone(), "0.1.16"), (new_new.clone(), "0.1.17")] {
+            let bundle = bundle.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let target = Version::parse(version).unwrap();
+                barrier.wait();
+                (
+                    target.clone(),
+                    install_app_bundle(&bundle, &app, &target).unwrap(),
+                )
+            }));
+        }
+        barrier.wait();
+        let mut results = Vec::new();
+        for handle in handles {
+            results.push(handle.join().unwrap());
+        }
+
+        for (target, installed) in &results {
+            assert!(
+                installed >= target,
+                "installing {target} reported {installed}, which is older"
+            );
+        }
+        assert_eq!(
+            bundle_installed_version(&bundle),
+            Some(Version::parse("0.1.17").unwrap()),
+            "round {round}: the newest bundle must survive the race"
+        );
+        assert_eq!(
+            fs::read_to_string(bundle.join("Contents/MacOS/genesis")).unwrap(),
+            "genesis 0.1.17\n"
+        );
+        assert_eq!(leftover_staging_dirs(&dir), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
