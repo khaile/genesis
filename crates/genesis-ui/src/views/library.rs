@@ -28,7 +28,7 @@ use crate::{
     components::{
         ButtonCursorExt, ClickableExt, button, chip, eyebrow, icon_button, serif_heading,
     },
-    library_view::{LibraryLayout, PAGE_SIZE},
+    library_view::{LibraryLayout, PAGE_SIZE, reading_percent},
     theme,
 };
 
@@ -249,15 +249,20 @@ impl GenesisApp {
         let categories = entry.categories.clone();
         let page_count = document.page_count.unwrap_or(0);
         let opened = reading.updated_at > 0;
+        let percent = reading_percent(reading.page, page_count).filter(|_| opened);
         let progress = if page_count > 0 && opened {
             ((reading.page as f32 + 1.0) / page_count as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let meta = match (page_count, opened) {
-            (count, true) if count > 0 => {
-                t!("library.meta_page", page = reading.page + 1, count = count).into_owned()
-            }
+            (count, true) if count > 0 => t!(
+                "library.meta_page",
+                page = reading.page + 1,
+                count = count,
+                percent = percent.unwrap_or(0)
+            )
+            .into_owned(),
             (count, _) if count > 0 => crate::i18n::plural("library.meta_pages", count),
             _ => t!("library.meta_not_opened").into_owned(),
         };
@@ -431,15 +436,20 @@ impl GenesisApp {
                 .as_deref()
                 .is_none_or(|bucket| bucket == self.bucket_config.scope_id());
         let opened = reading.updated_at > 0;
+        let percent = reading_percent(reading.page, page_count).filter(|_| opened);
         let progress = if page_count > 0 && opened {
             ((reading.page as f32 + 1.0) / page_count as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let meta = match (page_count, opened) {
-            (count, true) if count > 0 => {
-                t!("library.meta_page", page = reading.page + 1, count = count).into_owned()
-            }
+            (count, true) if count > 0 => t!(
+                "library.meta_page",
+                page = reading.page + 1,
+                count = count,
+                percent = percent.unwrap_or(0)
+            )
+            .into_owned(),
             (count, _) if count > 0 => crate::i18n::plural("library.meta_pages", count),
             _ => t!("library.meta_not_opened").into_owned(),
         };
@@ -538,6 +548,16 @@ impl GenesisApp {
                                     .bg(theme::accent()),
                             ),
                     )
+                    .when_some(percent, |this, percent| {
+                        this.child(
+                            div()
+                                .w(px(34.))
+                                .text_right()
+                                .text_size(theme::rem(11.))
+                                .text_color(theme::muted())
+                                .child(format!("{percent}%")),
+                        )
+                    })
                     .when(belongs_here, |this| {
                         this.child(
                             icon_button(

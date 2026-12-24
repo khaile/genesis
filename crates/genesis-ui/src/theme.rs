@@ -1,4 +1,4 @@
-//! Visual language for Genesis: paper, ink, and a single rust accent.
+//! Visual language for Genesis: cool paper, navy ink, and a single azure accent.
 //!
 //! The palette comes in a light and a dark variant. Which one is active is a
 //! process global set by [`set_mode`], so a view can ask for a color without
@@ -38,10 +38,10 @@ pub const WEIGHT_SEMIBOLD: FontWeight = FontWeight::SEMIBOLD;
 /// Whether the interface is drawn in its light or dark palette.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
-    /// Warm paper with dark ink.
+    /// Cool paper with deep navy ink.
     #[default]
     Light,
-    /// Warm charcoal with light ink.
+    /// Deep navy with pale blue ink.
     Dark,
 }
 
@@ -83,53 +83,53 @@ struct Palette {
 }
 
 impl Palette {
-    /// Neutral paper, dark ink, rust accent.
+    /// Cool paper, navy ink, azure accent drawn from the logo.
     fn light() -> Self {
         Self {
             paper: rgb(0xfafafa),
             surface: rgb(0xffffff),
-            canvas: rgb(0xf2f2f2),
-            ink: rgb(0x1a1a1a),
-            muted: hsla(0.0, 0.0, 0.32, 0.62),
-            faint: hsla(0.0, 0.0, 0.32, 0.38),
-            accent: rgb(0xb44a2b),
-            accent_hover: rgb(0x9e3f24),
-            accent_active: rgb(0x8a361e),
-            border: hsla(0.0, 0.0, 0.0, 0.12),
-            border_strong: hsla(14.0 / 360.0, 0.62, 0.44, 0.65),
-            success: rgb(0x3f6b52),
-            danger: rgb(0xa3342a),
-            danger_hover: rgb(0x8f2c24),
-            danger_active: rgb(0x7a251e),
-            warning: rgb(0xb07a2a),
-            info: rgb(0x4a6b7a),
-            card_shadow: hsla(0.0, 0.0, 0.0, 0.12),
+            canvas: rgb(0xeaf0fa),
+            ink: rgb(0x0b1a36),
+            muted: hsla(218.0 / 360.0, 0.18, 0.32, 0.68),
+            faint: hsla(218.0 / 360.0, 0.16, 0.34, 0.42),
+            accent: rgb(0x1868db),
+            accent_hover: rgb(0x1259c4),
+            accent_active: rgb(0x0e4fad),
+            border: hsla(218.0 / 360.0, 0.35, 0.2, 0.13),
+            border_strong: hsla(214.0 / 360.0, 0.75, 0.48, 0.65),
+            success: rgb(0x2b7d64),
+            danger: rgb(0xb83a35),
+            danger_hover: rgb(0xa12f2b),
+            danger_active: rgb(0x882621),
+            warning: rgb(0xa86f12),
+            info: rgb(0x1b7fa8),
+            card_shadow: hsla(218.0 / 360.0, 0.4, 0.12, 0.14),
             overlay: Hsla::black().opacity(0.35),
         }
     }
 
-    /// Warm charcoal, light ink, a slightly brighter rust accent.
+    /// Deep navy, pale blue ink, a brighter azure accent.
     fn dark() -> Self {
         Self {
-            paper: rgb(0x1c1a17),
-            surface: rgb(0x24211d),
-            canvas: rgb(0x131210),
-            ink: rgb(0xebe5d8),
-            muted: hsla(42.0 / 360.0, 0.1, 0.78, 0.62),
-            faint: hsla(42.0 / 360.0, 0.1, 0.72, 0.38),
-            accent: rgb(0xcf6b48),
-            accent_hover: rgb(0xdc7d5a),
-            accent_active: rgb(0xe68f6e),
-            border: hsla(42.0 / 360.0, 0.1, 0.8, 0.16),
-            border_strong: hsla(14.0 / 360.0, 0.6, 0.58, 0.7),
-            success: rgb(0x77b491),
-            danger: rgb(0xdf7565),
-            danger_hover: rgb(0xe98a7b),
-            danger_active: rgb(0xf09f92),
-            warning: rgb(0xd6a04e),
-            info: rgb(0x82a9b9),
-            card_shadow: hsla(0.0, 0.0, 0.0, 0.45),
-            overlay: Hsla::black().opacity(0.6),
+            paper: rgb(0x0a1630),
+            surface: rgb(0x10244a),
+            canvas: rgb(0x050e20),
+            ink: rgb(0xe8f0ff),
+            muted: hsla(214.0 / 360.0, 0.35, 0.78, 0.66),
+            faint: hsla(214.0 / 360.0, 0.3, 0.74, 0.42),
+            accent: rgb(0x5bb0ff),
+            accent_hover: rgb(0x75bcff),
+            accent_active: rgb(0x8fc9ff),
+            border: hsla(214.0 / 360.0, 0.4, 0.8, 0.16),
+            border_strong: hsla(207.0 / 360.0, 0.85, 0.65, 0.7),
+            success: rgb(0x5ec9a8),
+            danger: rgb(0xef7b72),
+            danger_hover: rgb(0xf5938b),
+            danger_active: rgb(0xfaa9a2),
+            warning: rgb(0xe3ad55),
+            info: rgb(0x58c2e8),
+            card_shadow: hsla(215.0 / 360.0, 0.5, 0.04, 0.5),
+            overlay: Hsla::black().opacity(0.65),
         }
     }
 }
