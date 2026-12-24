@@ -19,6 +19,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Install mold
+        run: |
+          set -euo pipefail
+          MOLD_VERSION=3.1.0
+          MOLD_TARBALL="mold-${MOLD_VERSION}-arm64-macos.tar.gz"
+          curl -fsSL -o "/tmp/${MOLD_TARBALL}" \
+            "https://github.com/rui314/mold/releases/download/v${MOLD_VERSION}/${MOLD_TARBALL}"
+          echo "32602187f7f472116b528c996ff0f2b6ec86c0f63f2fc0aeb166e5006ac4ba30  /tmp/${MOLD_TARBALL}" \
+            | shasum -a 256 -c -
+          mkdir -p "$HOME/.local"
+          tar -xzf "/tmp/${MOLD_TARBALL}" -C "$HOME/.local" --strip-components=1
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
       - name: Install Metal toolchain
         run: |
           if xcodebuild -showComponent MetalToolchain 2>/dev/null | grep -q 'Status: uninstalled'; then
