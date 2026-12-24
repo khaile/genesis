@@ -122,6 +122,91 @@ impl Db {
         Ok(())
     }
 
+    /// Register an object downloaded from a bucket unless the user removed
+    /// that key while its download was in flight. The marker check and row
+    /// insert/update share a transaction with removal's marker and row delete.
+    pub(crate) fn register_remote_document(
+        &self,
+        document: &Document,
+        scope: &str,
+        object_key: &str,
+    ) -> Result<Option<Document>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let deleted: bool = tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM deleted_objects WHERE bucket = ?1 AND object_key = ?2
+             )",
+            params![scope, object_key],
+            |row| row.get(0),
+        )?;
+        if deleted {
+            return Ok(None);
+        }
+
+        let existing = tx
+            .query_row(
+                "SELECT id, title, file_name, local_path, size_bytes, page_count, remote_key,
+                        created_at, updated_at, last_opened_at, bucket
+                 FROM documents WHERE id = ?1",
+                [&document.id],
+                document_from_row,
+            )
+            .optional()?;
+        let registered = if let Some(mut existing) = existing {
+            let updated_at = now_unix();
+            if existing.remote_key.is_none() {
+                release_remote_key(&tx, Some(object_key), Some(scope), &document.id)?;
+                tx.execute(
+                    "UPDATE documents SET remote_key = ?2, bucket = ?3, updated_at = ?4
+                     WHERE id = ?1",
+                    params![document.id, object_key, scope, updated_at],
+                )?;
+                existing.remote_key = Some(object_key.to_string());
+                existing.bucket = Some(scope.to_string());
+                existing.updated_at = updated_at;
+            }
+            if !Path::new(&existing.local_path).exists() {
+                tx.execute(
+                    "UPDATE documents SET local_path = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![document.id, document.local_path, updated_at],
+                )?;
+                existing.local_path = document.local_path.clone();
+                existing.updated_at = updated_at;
+            }
+            existing
+        } else {
+            release_remote_key(
+                &tx,
+                document.remote_key.as_deref(),
+                document.bucket.as_deref(),
+                &document.id,
+            )?;
+            tx.execute(
+                "INSERT INTO documents
+                    (id, title, file_name, local_path, size_bytes, page_count, remote_key,
+                     created_at, updated_at, last_opened_at, bucket)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    document.id,
+                    document.title,
+                    document.file_name,
+                    document.local_path,
+                    document.size_bytes as i64,
+                    document.page_count.map(|page| page as i64),
+                    document.remote_key,
+                    document.created_at,
+                    document.updated_at,
+                    document.last_opened_at,
+                    document.bucket,
+                ],
+            )?;
+            document.clone()
+        };
+        tx.commit()?;
+        Ok(Some(registered))
+    }
+
     /// Record a document's page count.
     pub fn set_page_count(&self, id: &str, page_count: u32) -> Result<()> {
         self.lock().execute(

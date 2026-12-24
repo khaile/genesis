@@ -1046,6 +1046,195 @@ mod tests {
         assert_eq!(entry_count(&fixture.library), 0);
     }
 
+    /// The deletion-retry pass has already finished, then the user removes a
+    /// document while the bucket listing is still open. The download of that
+    /// object must not put the row back.
+    #[test]
+    fn removal_during_listing_is_not_undone_by_the_download() {
+        let fixture = fixture();
+        seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));
+        fixture.library.sync_now().unwrap();
+        let removed = fixture.library.entries().unwrap()[0].document.clone();
+        let removed_path = PathBuf::from(&removed.local_path);
+        seed(&fixture, "pdfs/b.pdf", sample_pdf("b"));
+
+        fixture.store.hold_next_list();
+        fixture.store.take_get_count();
+        let syncing = fixture.library.clone();
+        let sync = std::thread::spawn(move || syncing.sync_now());
+        fixture.store.wait_for_list();
+
+        fixture.library.remove(&removed.id).unwrap();
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .get_document(&removed.id)
+                .unwrap()
+                .is_none(),
+            "the removal must commit before the listing is released"
+        );
+        assert!(!removed_path.exists());
+        fixture.store.release_list();
+
+        let summary = sync.join().unwrap().unwrap();
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .get_document(&removed.id)
+                .unwrap()
+                .is_none(),
+            "a download started after the removal must not put the document back"
+        );
+        assert!(!removed_path.exists());
+        assert!(document_by_id(&fixture.library, &removed.id).is_none());
+        assert_eq!(summary.failed, 0);
+        assert_eq!(
+            summary.downloaded, 1,
+            "only the untouched object is downloaded"
+        );
+        assert_eq!(
+            fixture.store.take_get_count(),
+            1,
+            "the removed object is still marked deleted, so it must not be downloaded"
+        );
+        let kept = fixture.library.entries().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].document.file_name, "b.pdf");
+
+        // The queued bucket delete runs on the next sync. Clearing the marker
+        // must not be what finally drops the row — the row never came back.
+        fixture.library.sync_now().unwrap();
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .get_document(&removed.id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(entry_count(&fixture.library), 1);
+        assert_eq!(fixture.store.keys(), vec!["pdfs/b.pdf".to_string()]);
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .deleted_objects(&fixture.store.config().scope_id())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// The download was already in flight when the user removed the document.
+    /// Registration has to notice the tombstone; skipping at list time cannot.
+    #[test]
+    fn in_flight_download_does_not_reregister_a_removed_document() {
+        let fixture = fixture();
+        seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));
+        fixture.library.sync_now().unwrap();
+        let document = fixture.library.entries().unwrap()[0].document.clone();
+        let local_path = PathBuf::from(&document.local_path);
+        // The file is gone, so the next sync has to download it again. The row
+        // is still there until the removal below, which lands mid-download.
+        std::fs::remove_file(&local_path).unwrap();
+
+        fixture.store.hold_next_get();
+        let syncing = fixture.library.clone();
+        let sync = std::thread::spawn(move || syncing.sync_now());
+        fixture.store.wait_for_get();
+
+        fixture.library.remove(&document.id).unwrap();
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .get_document(&document.id)
+                .unwrap()
+                .is_none()
+        );
+        fixture.store.release_get();
+
+        let summary = sync.join().unwrap().unwrap();
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.skipped, 1);
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .get_document(&document.id)
+                .unwrap()
+                .is_none(),
+            "the download that was already in flight must not recreate the removed document"
+        );
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .sync_record(&fixture.store.config().scope_id(), "pdfs/a.pdf")
+                .unwrap()
+                .is_none(),
+            "a rejected download must not record a successful sync"
+        );
+        assert!(!local_path.exists());
+        assert!(document_by_id(&fixture.library, &document.id).is_none());
+
+        fixture.library.sync_now().unwrap();
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .get_document(&document.id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(entry_count(&fixture.library), 0);
+        assert!(fixture.store.keys().is_empty());
+    }
+
+    /// A tombstone stops a bucket download from adopting the key. It must not
+    /// stop the user from importing that PDF again themselves.
+    #[test]
+    fn a_removed_document_can_be_imported_again_locally() {
+        let fixture = fixture();
+        let bytes = sample_pdf("a");
+        seed(&fixture, "pdfs/a.pdf", bytes.clone());
+        fixture.library.sync_now().unwrap();
+        let document = fixture.library.entries().unwrap()[0].document.clone();
+        fixture.library.remove(&document.id).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.pdf");
+        std::fs::write(&path, bytes).unwrap();
+        let imported = fixture.library.import_file(&path).unwrap();
+
+        assert_eq!(imported.id, document.id);
+        assert_eq!(imported.remote_key, None);
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .get_document(&document.id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(document_by_id(&fixture.library, &document.id).is_some());
+
+        fixture.library.sync_now().unwrap();
+        let after = document_by_id(&fixture.library, &document.id).unwrap();
+        assert_eq!(after.remote_key.as_deref(), Some("pdfs/a.pdf"));
+        assert_eq!(fixture.store.keys(), vec!["pdfs/a.pdf".to_string()]);
+    }
+
     #[test]
     fn removing_a_document_with_a_pending_rename_marks_both_keys() {
         let fixture = fixture();

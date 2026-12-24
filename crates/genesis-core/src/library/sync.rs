@@ -15,7 +15,9 @@ use tokio::{
 
 use crate::{
     db::{Db, Document},
-    import::{import_pdf_reference, import_staged_pdf_file, staging_pdf_path},
+    import::{
+        import_pdf_reference_from_bucket, import_staged_pdf_file_from_bucket, staging_pdf_path,
+    },
     message::Message,
 };
 
@@ -91,7 +93,6 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
     // A local removal is remembered in the database, so it survives a failed
     // bucket request. Retry it here and never re-download those objects while
     // the deletion is still outstanding.
-    let mut undeleted: HashSet<String> = HashSet::new();
     for key in core.db.deleted_objects(&scope)? {
         match delete_object(&bucket, &core.db, &key, events).await {
             Ok(()) => {}
@@ -103,7 +104,6 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
                         [("key", key.clone()), ("error", format!("{error:#}"))],
                     )),
                 );
-                undeleted.insert(key);
             }
         }
     }
@@ -119,6 +119,10 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
         format!("{prefix}/")
     };
     let all_objects = bucket.list(&list_prefix).await?;
+    // Pick up removals committed while the listing request was in flight. A
+    // final transactional check at registration handles removals after this
+    // snapshot as well.
+    let pending_deletions: HashSet<String> = core.db.deleted_objects(&scope)?.into_iter().collect();
     let mut remote_keys: HashSet<String> = HashSet::new();
     let mut objects = Vec::new();
     for object in all_objects {
@@ -156,7 +160,7 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
 
     for object in &objects {
         done += 1;
-        if undeleted.contains(&object.key) {
+        if pending_deletions.contains(&object.key) {
             summary.skipped += 1;
             continue;
         }
@@ -208,11 +212,12 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
             )
             .await
             {
-                Ok(document) => TransferOutcome::Done {
+                Ok(Some(document)) => TransferOutcome::Done {
                     label: format!("Downloaded {label}"),
                     bytes: document.size_bytes,
                     elapsed: started.elapsed(),
                 },
+                Ok(None) => TransferOutcome::Skipped,
                 Err(error) => TransferOutcome::Failed(Message::local(
                     "sync.transfer_failed",
                     [("name", label.clone()), ("error", format!("{error:#}"))],
@@ -286,6 +291,7 @@ async fn transfer_permit(permits: &Arc<Semaphore>, size: u64) -> tokio::sync::Ow
 
 /// A finished transfer: success, or the locale-keyed problem to show the user.
 enum TransferOutcome {
+    Skipped,
     Done {
         label: String,
         bytes: u64,
@@ -330,6 +336,7 @@ fn collect_one(
     kind: TransferKind,
 ) {
     match joined {
+        Ok(TransferOutcome::Skipped) => summary.skipped += 1,
         Ok(TransferOutcome::Done {
             label,
             bytes,
@@ -501,7 +508,7 @@ async fn download_object(
     etag: &str,
     expected_size: u64,
     scope: &str,
-) -> Result<Document> {
+) -> Result<Option<Document>> {
     let file_name = file_name_of(key);
     // Hashing and PDF parsing are CPU work; run them on the blocking pool so
     // other downloads keep flowing.
@@ -520,12 +527,12 @@ async fn download_object(
         }
         tracing::debug!(key, path = %path.display(), "reading mounted object");
         tokio::task::spawn_blocking(move || {
-            import_pdf_reference(
+            import_pdf_reference_from_bucket(
                 &path,
                 &file_name,
                 &import_db,
-                Some(remote_key),
-                Some(&import_scope),
+                &remote_key,
+                &import_scope,
             )
         })
         .await
@@ -541,13 +548,13 @@ async fn download_object(
         let staged_for_task = staged.clone();
         let import_dir = library_dir.to_path_buf();
         let imported = tokio::task::spawn_blocking(move || {
-            import_staged_pdf_file(
+            import_staged_pdf_file_from_bucket(
                 &staged_for_task,
                 &file_name,
                 &import_dir,
                 &import_db,
-                Some(remote_key),
-                Some(&import_scope),
+                &remote_key,
+                &import_scope,
             )
         })
         .await;
@@ -563,6 +570,9 @@ async fn download_object(
             }
         }
     };
+    let Some(document) = document else {
+        return Ok(None);
+    };
     db.record_sync(
         scope,
         key,
@@ -570,7 +580,7 @@ async fn download_object(
         document.size_bytes,
         Path::new(&document.local_path),
     )?;
-    Ok(document)
+    Ok(Some(document))
 }
 
 async fn upload_document(bucket: &Bucket, key: &str, document: &Document, db: &Db) -> Result<()> {
