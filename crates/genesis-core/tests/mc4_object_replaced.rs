@@ -1,3 +1,20 @@
+//! Regression tests for MC-4: a replaced bucket object must not bind one
+//! bucket key to two live documents.
+//!
+//! The confirmed bug (Entry 4 of `.specular-output/confirmed-bugs.md`) is the
+//! model-checker counterexample `objectReplaced` twice followed by a `syncRun`
+//! that lists etag `c3` / size 3 and registers `c3` beside `c1` (state 9 of
+//! `spec/output/inv-runs/sync_record_integrity__RemoteKeyUnique.out`): two
+//! live documents end up with `remote_key = "a.pdf"`, and removing the first
+//! deletes the bucket object the second still points at.
+//!
+//! The repository has no runnable model-replay or property-test harness, so
+//! these tests reproduce the same step sequence through the public `Library`
+//! API against a mounted bucket: import `a.pdf`, sync (upload), overwrite
+//! `a.pdf` with a different PDF of a different size (the `objectReplaced`
+//! fault), sync again, then remove the original document and let the
+//! deletion worker run.
+
 use std::path::PathBuf;
 
 use genesis_core::{
@@ -8,8 +25,9 @@ use genesis_core::{
 use tempfile::TempDir;
 
 struct Fixture {
-    _root: TempDir,
+    root: TempDir,
     mount: PathBuf,
+    db: Db,
     library: Library,
     events: LibraryEvents,
     runtime: tokio::runtime::Runtime,
@@ -29,8 +47,9 @@ fn fixture() -> Fixture {
         mount_path: mount.display().to_string(),
         ..Default::default()
     };
+    let db = Db::open_in_memory().unwrap();
     let (library, events) = Library::open(
-        Db::open_in_memory().unwrap(),
+        db.clone(),
         LibraryPaths::new(library_dir, covers_dir),
         config,
     )
@@ -41,14 +60,18 @@ fn fixture() -> Fixture {
         .unwrap();
 
     Fixture {
-        _root: root,
+        root,
         mount,
+        db,
         library,
         events,
         runtime,
     }
 }
 
+/// Queue a sync and wait for the worker to finish it. Commands are handled in
+/// order, so any deletion queued before the sync has already run when this
+/// returns.
 fn sync(fixture: &mut Fixture) {
     fixture.library.sync();
     loop {
@@ -94,115 +117,140 @@ fn sample_pdf(label: &str) -> Vec<u8> {
     out
 }
 
+/// All document rows in the database, including rows whose local file is gone
+/// (`Library::entries` hides those, which would mask a dangling binding).
+fn all_documents(fixture: &Fixture) -> Vec<Document> {
+    fixture
+        .db
+        .list_library(None)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.document)
+        .collect()
+}
+
+/// Reproduce the MC-4 step sequence: import `a.pdf`, upload it, replace the
+/// bucket object with a different PDF of a different size, sync again.
+///
+/// Returns the fixture, the original document A, and document B registered for
+/// the replacement bytes.
 fn import_and_replace_bucket_object() -> (Fixture, Document, String) {
     let mut fixture = fixture();
-    let input = fixture._root.path().join("a.pdf");
+    let input = fixture.root.path().join("a.pdf");
     let original_bytes = sample_pdf("original-content");
     std::fs::write(&input, &original_bytes).unwrap();
     let original = fixture.library.import_file(&input).unwrap();
 
-    // First sync uploads document A under a.pdf.
+    // Step 1: the first sync uploads document A, which owns bucket key a.pdf.
     sync(&mut fixture);
     let uploaded = fixture
-        .library
-        .entries()
+        .db
+        .get_document(&original.id)
         .unwrap()
-        .into_iter()
-        .find(|entry| entry.document.id == original.id)
-        .unwrap()
-        .document;
+        .expect("document A should still exist after its upload");
     assert_eq!(uploaded.remote_key.as_deref(), Some("a.pdf"));
+    assert!(fixture.mount.join("a.pdf").is_file());
 
-    // Model-checker objectReplaced: same key, different PDF and byte size.
+    // Step 2: model-checker `objectReplaced`: an external writer replaces
+    // a.pdf in the bucket with a different PDF of a different byte size.
     let replacement_bytes = sample_pdf("replacement-content-with-a-different-size");
     assert_ne!(replacement_bytes.len(), original_bytes.len());
     std::fs::write(fixture.mount.join("a.pdf"), &replacement_bytes).unwrap();
+
+    // Step 3: the next sync sees the changed object and registers the
+    // replacement bytes as a new document B.
     sync(&mut fixture);
 
-    let entries = fixture.library.entries().unwrap();
+    let documents = all_documents(&fixture);
     assert_eq!(
-        entries.len(),
+        documents.len(),
         2,
-        "the replacement should be registered as document B"
+        "the replacement should be registered as document B while A stays live"
     );
-    let replacement = entries
+    let replacement = documents
         .iter()
-        .find(|entry| entry.document.id != original.id)
+        .find(|document| document.id != original.id)
         .expect("sync should register the replacement as a second document");
-    assert_eq!(
-        replacement.document.size_bytes,
-        replacement_bytes.len() as u64
-    );
-    assert_eq!(replacement.document.remote_key.as_deref(), Some("a.pdf"));
+    assert_eq!(replacement.size_bytes, replacement_bytes.len() as u64);
+    assert_eq!(replacement.remote_key.as_deref(), Some("a.pdf"));
 
-    (fixture, original, replacement.document.id.clone())
+    (fixture, original, replacement.id.clone())
 }
 
+/// (a) Invariant test: after the replacement sync, at most one live document
+/// may have `remote_key == "a.pdf"` (the `RemoteKeyUnique` invariant).
 #[test]
-fn replacing_a_bucket_object_does_not_double_bind_its_remote_key() {
+fn replacement_sync_leaves_at_most_one_live_owner_of_the_bucket_key() {
     let (fixture, _, _) = import_and_replace_bucket_object();
-    let owners: Vec<_> = fixture
-        .library
-        .entries()
-        .unwrap()
+    let owners: Vec<_> = all_documents(&fixture)
         .into_iter()
-        .filter(|entry| entry.document.remote_key.as_deref() == Some("a.pdf"))
-        .map(|entry| entry.document.id)
+        .filter(|document| document.remote_key.as_deref() == Some("a.pdf"))
+        .map(|document| document.id)
         .collect();
 
     assert!(
         owners.len() <= 1,
-        "replacement sync double-bound a.pdf to {} live documents: {:?}",
+        "replacement sync bound a.pdf to {} live documents (MC-4 double-bind): {:?}",
         owners.len(),
         owners
     );
 }
 
+/// (b) End-to-end test: after removing document A and running the deletion
+/// worker, every live document that has a `remote_key` must still have a
+/// backing object in the bucket.
 #[test]
-fn removing_the_previous_owner_does_not_leave_a_live_document_without_its_object() {
+fn removing_the_previous_owner_keeps_a_backing_object_for_every_live_binding() {
     let (mut fixture, original, replacement_id) = import_and_replace_bucket_object();
 
+    // Step 4: removing A tombstones a.pdf and queues the deletion worker.
     fixture.library.remove(&original.id).unwrap();
-    // Library::remove queues the deletion worker; a following sync command is
-    // ordered after it on the worker channel and gives this test a completion
-    // event after the deletion has run.
+    // The deletion command is queued before this sync command, so the worker
+    // runs it first and then emits the sync's Finished event.
     sync(&mut fixture);
 
-    let entries = fixture.library.entries().unwrap();
+    let documents = all_documents(&fixture);
     assert!(
-        entries.iter().all(|entry| entry.document.id != original.id),
-        "the previous document should have been removed"
+        documents.iter().all(|document| document.id != original.id),
+        "the original document should have been removed from the library"
     );
-    let replacement = entries
+    let survivor = documents
         .iter()
-        .find(|entry| entry.document.id == replacement_id)
-        .expect("the replacement document should remain live");
-    assert_eq!(replacement.document.remote_key.as_deref(), Some("a.pdf"));
+        .find(|document| document.id == replacement_id)
+        .expect("the replacement document should remain in the library");
+    assert_eq!(
+        survivor.remote_key.as_deref(),
+        Some("a.pdf"),
+        "the surviving document should keep its bucket key"
+    );
 
-    for entry in entries {
-        if let Some(remote_key) = entry.document.remote_key.as_deref() {
-            assert!(
-                fixture.mount.join(remote_key).is_file(),
-                "live document {} still references remote key {remote_key}, but its bucket object was deleted",
-                entry.document.id
-            );
-        }
-    }
+    let dangling: Vec<String> = documents
+        .iter()
+        .filter_map(|document| {
+            let key = document.remote_key.as_deref()?;
+            (!fixture.mount.join(key).is_file()).then(|| format!("{} -> {key}", document.id))
+        })
+        .collect();
+    assert!(
+        dangling.is_empty(),
+        "live documents still reference a remote_key with no backing bucket object \
+         (MC-4 double-bind): {dangling:?}"
+    );
 }
 
+/// A second sync must not re-bind a.pdf to the superseded owner. That owner is
+/// keyless again and would otherwise be re-uploaded under its file name; the
+/// listing must reserve a.pdf so the upload is disambiguated instead.
 #[test]
 fn a_following_sync_keeps_the_replacement_as_the_single_owner() {
     let (mut fixture, original, replacement_id) = import_and_replace_bucket_object();
 
-    // A second sync must not re-bind a.pdf to the superseded owner. That owner
-    // is keyless again and would otherwise be re-uploaded under its file name;
-    // the listing must reserve a.pdf so the upload is disambiguated instead.
     sync(&mut fixture);
 
-    let entries = fixture.library.entries().unwrap();
-    let owners: Vec<_> = entries
+    let documents = all_documents(&fixture);
+    let owners: Vec<_> = documents
         .iter()
-        .filter(|entry| entry.document.remote_key.as_deref() == Some("a.pdf"))
+        .filter(|document| document.remote_key.as_deref() == Some("a.pdf"))
         .collect();
     assert_eq!(
         owners.len(),
@@ -210,11 +258,11 @@ fn a_following_sync_keeps_the_replacement_as_the_single_owner() {
         "a second sync must not create a second owner of a.pdf: {:?}",
         owners
             .iter()
-            .map(|entry| entry.document.id.clone())
+            .map(|document| document.id.clone())
             .collect::<Vec<_>>()
     );
-    assert_eq!(owners[0].document.id, replacement_id);
-    assert_ne!(owners[0].document.id, original.id);
+    assert_eq!(owners[0].id, replacement_id);
+    assert_ne!(owners[0].id, original.id);
     assert!(
         fixture.mount.join("a.pdf").is_file(),
         "the replacement object must still be in the bucket"
