@@ -270,12 +270,8 @@ fn install_payload(extracted: &Path) -> Result<Relaunch> {
     })?;
     let pid = std::process::id();
     let stage = parent.join(format!(".{}-update-{pid}.app", brand::NAME));
-    let backup = parent.join(format!(".{}-backup-{pid}.app", brand::NAME));
     if stage.exists() {
         let _ = fs::remove_dir_all(&stage);
-    }
-    if backup.exists() {
-        let _ = fs::remove_dir_all(&backup);
     }
 
     let mut copy = Command::new("ditto");
@@ -290,20 +286,27 @@ fn install_payload(extracted: &Path) -> Result<Relaunch> {
         });
     }
 
-    fs::rename(&bundle, &backup).with_context(|| {
+    // Swap the staged bundle into place in a single atomic step so the
+    // installed path is never missing, even if the process dies mid-update:
+    // a crash before the swap leaves the old bundle, and a crash after it
+    // leaves the new one.
+    if let Err(error) = swap_app_bundle(&bundle, &stage) {
         let _ = fs::remove_dir_all(&stage);
-        format!(
-            "could not move {} out of the way (do you have permission to update it?)",
-            bundle.display()
-        )
-    })?;
-    if let Err(error) = fs::rename(&stage, &bundle) {
-        let _ = fs::rename(&backup, &bundle);
-        let _ = fs::remove_dir_all(&stage);
-        return Err(error)
-            .with_context(|| format!("could not install the new bundle at {}", bundle.display()));
+        return Err(error).with_context(|| {
+            format!(
+                "could not install the new bundle at {} (do you have permission to update it?)",
+                bundle.display()
+            )
+        });
     }
-    let _ = fs::remove_dir_all(&backup);
+    // The previous bundle now sits at the staging path; remove it.
+    if let Err(error) = fs::remove_dir_all(&stage) {
+        tracing::warn!(
+            %error,
+            path = %stage.display(),
+            "could not remove the previous app bundle"
+        );
+    }
 
     // The release is ad-hoc signed; strip any quarantine left over from a
     // previous install so the relaunch opens without a Gatekeeper prompt.
@@ -315,6 +318,43 @@ fn install_payload(extracted: &Path) -> Result<Relaunch> {
         executable: app_executable(&bundle),
         app_bundle: Some(bundle),
     })
+}
+
+/// Atomically exchange the installed bundle and a staged update.
+///
+/// `rename(2)` cannot replace a non-empty directory in one step, so a
+/// move-aside-then-rename sequence leaves the installed path missing if the
+/// process dies between the two calls. `renamex_np(2)` with `RENAME_SWAP`
+/// exchanges both directory entries in one syscall: a crash leaves either the
+/// old or the new bundle at `bundle`, never nothing there.
+#[cfg(target_os = "macos")]
+pub(super) fn swap_app_bundle(bundle: &Path, stage: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // From <sys/stdio.h>: exchange the two directory entries atomically.
+    const RENAME_SWAP: c_uint = 0x0000_0002;
+
+    unsafe extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+
+    fn c_path(path: &Path) -> std::io::Result<CString> {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    }
+
+    let from = c_path(bundle)?;
+    let to = c_path(stage)?;
+    // SAFETY: `from` and `to` are live NUL-terminated strings for the duration
+    // of the call, and `renamex_np` only reads them.
+    let status = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_SWAP) };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 #[cfg(target_os = "macos")]
