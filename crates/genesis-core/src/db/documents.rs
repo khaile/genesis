@@ -75,9 +75,22 @@ impl Db {
 
     /// Insert a document, or refresh the metadata of an existing one while
     /// preserving its last-opened timestamp.
+    ///
+    /// When the row carries a bucket key, any other live document in that
+    /// bucket gives the key up in the same transaction. The bytes just
+    /// registered are the object at that key; the previous owner keeps its
+    /// file and is uploaded again under a free name. `documents_bucket_remote_key`
+    /// makes sharing the key impossible.
     pub fn upsert_document(&self, doc: &Document) -> Result<()> {
-        let conn = self.lock();
-        conn.execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        release_remote_key(
+            &tx,
+            doc.remote_key.as_deref(),
+            doc.bucket.as_deref(),
+            &doc.id,
+        )?;
+        tx.execute(
             "INSERT INTO documents
                 (id, title, file_name, local_path, size_bytes, page_count, remote_key,
                  created_at, updated_at, last_opened_at, bucket)
@@ -105,6 +118,7 @@ impl Db {
                 doc.bucket,
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -118,17 +132,24 @@ impl Db {
     }
 
     /// Record a document's bucket key (and owning bucket), or clear them.
+    ///
+    /// Assigning a key detaches it from any other document in the same bucket
+    /// first, so a download of replaced bytes cannot bind the key twice.
     pub fn set_remote_key(
         &self,
         id: &str,
         remote_key: Option<&str>,
         bucket: Option<&str>,
     ) -> Result<()> {
-        self.lock().execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        release_remote_key(&tx, remote_key, bucket, id)?;
+        tx.execute(
             "UPDATE documents SET remote_key = ?2, bucket = COALESCE(?3, bucket), updated_at = ?4
              WHERE id = ?1",
             params![id, remote_key, bucket, now_unix()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -219,4 +240,26 @@ impl Db {
         )?;
         Ok(())
     }
+}
+
+/// Give `remote_key` up from every document in `bucket` except `except_id`.
+///
+/// A missing key or bucket is not an identity: unsynced documents share a
+/// NULL key, and a key with no bucket is not scoped. Callers that assign a
+/// real key do so in the same transaction as this update.
+pub(super) fn release_remote_key(
+    tx: &rusqlite::Transaction<'_>,
+    remote_key: Option<&str>,
+    bucket: Option<&str>,
+    except_id: &str,
+) -> Result<()> {
+    let (Some(key), Some(bucket)) = (remote_key, bucket) else {
+        return Ok(());
+    };
+    tx.execute(
+        "UPDATE documents SET remote_key = NULL, updated_at = ?3
+         WHERE remote_key = ?1 AND bucket = ?2 AND id != ?4",
+        params![key, bucket, now_unix(), except_id],
+    )?;
+    Ok(())
 }

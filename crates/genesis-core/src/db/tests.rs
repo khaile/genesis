@@ -868,6 +868,157 @@ fn categories_attach_to_documents_and_cascade() {
     assert!(db.list_categories().unwrap().is_empty());
 }
 
+#[test]
+fn finishing_a_rename_transfers_remote_key_ownership() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "mount:/books";
+    let mut current_owner = sample_document("current-owner");
+    current_owner.remote_key = Some("target.pdf".to_string());
+    current_owner.bucket = Some(scope.to_string());
+    db.upsert_document(&current_owner).unwrap();
+
+    let mut renamed = sample_document("renamed");
+    renamed.remote_key = Some("source.pdf".to_string());
+    renamed.bucket = Some(scope.to_string());
+    db.upsert_document(&renamed).unwrap();
+
+    db.finish_rename(
+        &renamed.id,
+        scope,
+        "source.pdf",
+        "target.pdf",
+        "renamed-etag",
+        renamed.size_bytes,
+    )
+    .unwrap();
+
+    assert_eq!(
+        db.get_document(&current_owner.id)
+            .unwrap()
+            .unwrap()
+            .remote_key,
+        None
+    );
+    assert_eq!(
+        db.get_document(&renamed.id)
+            .unwrap()
+            .unwrap()
+            .remote_key
+            .as_deref(),
+        Some("target.pdf")
+    );
+}
+
+#[test]
+fn recording_an_upload_transfers_remote_key_ownership() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "mount:/books";
+    let mut owner = sample_document("owner");
+    owner.remote_key = Some("a.pdf".to_string());
+    owner.bucket = Some(scope.to_string());
+    db.upsert_document(&owner).unwrap();
+
+    let mut replacement = sample_document("replacement");
+    replacement.bucket = Some(scope.to_string());
+    db.upsert_document(&replacement).unwrap();
+
+    db.record_upload(
+        &replacement.id,
+        scope,
+        "a.pdf",
+        "replacement-etag",
+        replacement.size_bytes,
+    )
+    .unwrap();
+
+    assert_eq!(
+        db.get_document(&owner.id).unwrap().unwrap().remote_key,
+        None
+    );
+    assert_eq!(
+        db.get_document(&replacement.id)
+            .unwrap()
+            .unwrap()
+            .remote_key
+            .as_deref(),
+        Some("a.pdf")
+    );
+}
+
+#[test]
+fn migration_keeps_the_latest_document_bound_to_a_duplicated_bucket_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let db = Db::open(&path).unwrap();
+    let scope = "mount:/books";
+    let mut original = sample_document("original");
+    original.remote_key = Some("a.pdf".to_string());
+    original.bucket = Some(scope.to_string());
+    db.upsert_document(&original).unwrap();
+
+    // Simulate a version-10 database written before the unique-key migration,
+    // with a later registration for replacement bytes bound to the same key.
+    {
+        let conn = db.lock();
+        conn.execute_batch(
+            "DROP INDEX documents_bucket_remote_key;
+             PRAGMA user_version = 10;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO documents
+                (id, title, file_name, local_path, size_bytes, page_count, remote_key,
+                 created_at, updated_at, last_opened_at, bucket)
+             SELECT 'replacement', title, file_name, '/tmp/replacement.pdf', size_bytes,
+                    page_count, remote_key, created_at, updated_at, last_opened_at, bucket
+             FROM documents WHERE id = 'original'",
+            [],
+        )
+        .unwrap();
+    }
+    db.record_sync(
+        scope,
+        "a.pdf",
+        "replacement-etag",
+        original.size_bytes,
+        Path::new("/tmp/replacement.pdf"),
+    )
+    .unwrap();
+    drop(db);
+
+    let migrated = Db::open(&path).unwrap();
+
+    assert_eq!(
+        migrated
+            .get_document("original")
+            .unwrap()
+            .unwrap()
+            .remote_key,
+        None,
+        "the older document must not retain the replacement's key"
+    );
+    assert_eq!(
+        migrated
+            .get_document("replacement")
+            .unwrap()
+            .unwrap()
+            .remote_key
+            .as_deref(),
+        Some("a.pdf"),
+        "the document registered from the current bucket bytes must keep the key"
+    );
+    assert!(
+        migrated
+            .lock()
+            .execute(
+                "UPDATE documents SET remote_key = 'a.pdf' WHERE id = 'original'",
+                [],
+            )
+            .is_err(),
+        "the migration must enforce one live owner per bucket key"
+    );
+}
+
 fn passage(text: &str) -> impl Fn(usize, usize) -> String + '_ {
     move |_, _| text.to_string()
 }

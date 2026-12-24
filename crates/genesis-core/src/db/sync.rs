@@ -1,5 +1,6 @@
 //! Sync journal queries: bucket renames, deletions, and object metadata.
 
+use super::documents::release_remote_key;
 use super::{Db, RemovedDocument, SyncRecord, document_from_row, now_unix};
 use anyhow::Result;
 use rusqlite::OptionalExtension as _;
@@ -135,6 +136,7 @@ impl Db {
             [id],
             |row| row.get(0),
         )?;
+        release_remote_key(&tx, Some(new_key), Some(scope), id)?;
         let pending = tx
             .query_row(
                 "SELECT old_key, new_key FROM pending_renames WHERE document_id = ?1",
@@ -199,6 +201,7 @@ impl Db {
             [id],
             |row| row.get(0),
         )?;
+        release_remote_key(&tx, Some(object_key), Some(scope), id)?;
         let now = now_unix();
         tx.execute(
             "UPDATE documents SET remote_key = ?2, updated_at = ?3 WHERE id = ?1",

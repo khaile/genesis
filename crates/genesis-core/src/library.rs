@@ -1379,6 +1379,121 @@ mod tests {
         );
     }
 
+    /// Replacing the bytes under a key transfers its ownership to the new
+    /// content. Removing the previous document immediately after sync must not
+    /// delete the replacement object.
+    #[test]
+    fn removing_the_previous_document_preserves_a_replaced_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mount");
+        let library_dir = dir.path().join("library");
+        let covers_dir = dir.path().join("covers");
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::create_dir_all(&library_dir).unwrap();
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        let config = BucketConfig {
+            mount: true,
+            mount_path: mount.display().to_string(),
+            ..Default::default()
+        };
+        let scope = config.scope_id();
+        let library = Library::open_with_mounted_bucket(
+            Db::open_in_memory().unwrap(),
+            LibraryPaths::new(library_dir, covers_dir),
+            config,
+        );
+        let input = dir.path().join("a.pdf");
+        let original_bytes = sample_pdf("a");
+        std::fs::write(&input, &original_bytes).unwrap();
+        let imported = library.import_file(&input).unwrap();
+
+        library.sync_now().unwrap();
+        let uploaded = document_by_id(&library, &imported.id).unwrap();
+        assert_eq!(uploaded.remote_key.as_deref(), Some("a.pdf"));
+        assert!(mount.join("a.pdf").is_file());
+
+        let replacement_bytes = sample_pdf("replacement-content");
+        assert_ne!(replacement_bytes.len(), original_bytes.len());
+        std::fs::write(mount.join("a.pdf"), &replacement_bytes).unwrap();
+
+        library.sync_now().unwrap();
+
+        let documents: Vec<_> = library
+            .core
+            .db
+            .list_library(Some(&scope))
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.document)
+            .collect();
+        assert_eq!(
+            documents.len(),
+            2,
+            "the replacement is a second document, not a second binding of the first"
+        );
+        let owners: Vec<_> = documents
+            .iter()
+            .filter(|document| document.remote_key.as_deref() == Some("a.pdf"))
+            .collect();
+        assert_eq!(
+            owners.len(),
+            1,
+            "one bucket key must name one live document"
+        );
+        let owner = owners[0];
+        assert_ne!(owner.id, imported.id);
+        assert_eq!(owner.size_bytes, replacement_bytes.len() as u64);
+        assert_eq!(
+            library
+                .core
+                .db
+                .find_document_by_remote_key("a.pdf", &scope)
+                .unwrap()
+                .map(|document| document.id),
+            Some(owner.id.clone())
+        );
+        let original = documents
+            .iter()
+            .find(|document| document.id == imported.id)
+            .unwrap();
+        assert_ne!(original.remote_key.as_deref(), Some("a.pdf"));
+        assert!(
+            Path::new(&original.local_path).is_file(),
+            "the imported PDF stays in the library"
+        );
+        assert_eq!(
+            std::fs::read(mount.join("a.pdf")).unwrap(),
+            replacement_bytes
+        );
+
+        // Remove the original before another sync can re-upload it under a
+        // different key. Its stale binding must already have been cleared by
+        // the replacement registration above.
+        library.remove(&imported.id).unwrap();
+        library.sync_now().unwrap();
+
+        assert!(
+            mount.join("a.pdf").is_file(),
+            "removing the old owner must not delete the replacement object"
+        );
+        assert_eq!(
+            std::fs::read(mount.join("a.pdf")).unwrap(),
+            replacement_bytes
+        );
+        assert_eq!(
+            library
+                .core
+                .db
+                .find_document_by_remote_key("a.pdf", &scope)
+                .unwrap()
+                .expect("the replacement still owns a.pdf")
+                .id,
+            owner.id
+        );
+        assert_eq!(library.core.db.list_library(Some(&scope)).unwrap().len(), 1);
+        assert!(library.core.db.deleted_objects(&scope).unwrap().is_empty());
+    }
+
     #[test]
     fn transfer_summary_reports_bytes_time_and_rate() {
         let summary = SyncSummary {
