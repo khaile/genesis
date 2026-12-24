@@ -57,6 +57,10 @@ jobs:
         if: runner.os == 'Linux'
         uses: ./.github/actions/linux-deps
 
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        uses: ./.github/actions/macos-deps
+
       - name: Install Metal toolchain
         if: runner.os == 'macOS'
         run: |
