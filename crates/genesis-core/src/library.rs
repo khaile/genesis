@@ -1351,6 +1351,38 @@ mod tests {
             replacement_bytes
         );
 
+        // The sync record must follow the replacement, not the superseded
+        // owner, so the next sync treats a.pdf as already synced.
+        let record = library
+            .core
+            .db
+            .sync_record(&scope, "a.pdf")
+            .unwrap()
+            .expect("sync record for a.pdf");
+        assert_eq!(
+            record.local_path.as_deref(),
+            Some(owner.local_path.as_str())
+        );
+        assert_eq!(record.size_bytes, owner.size_bytes);
+        assert_ne!(
+            record.local_path.as_deref(),
+            Some(original.local_path.as_str())
+        );
+
+        // A following sync must not re-bind a.pdf to the superseded owner.
+        library.sync_now().unwrap();
+        let owners_after: Vec<_> = library
+            .core
+            .db
+            .list_library(Some(&scope))
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.document)
+            .filter(|document| document.remote_key.as_deref() == Some("a.pdf"))
+            .collect();
+        assert_eq!(owners_after.len(), 1, "a.pdf must keep one owner");
+        assert_eq!(owners_after[0].id, owner.id);
+
         // Remove the original before another sync can re-upload it under a
         // different key. Its stale binding must already have been cleared by
         // the replacement registration above.
