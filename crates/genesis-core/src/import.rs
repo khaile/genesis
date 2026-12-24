@@ -83,17 +83,17 @@ pub fn import_pdf_bytes(
     register_document(id, &target, size_bytes, file_name, db, remote_key, bucket)
 }
 
-/// Adopt a PDF that has been streamed into a hidden staging file inside
-/// `library_dir`. The file is hashed in bounded chunks and moved to its
-/// content-addressed name; duplicate content drops the staging copy.
-pub(crate) fn import_staged_pdf_file(
+/// Adopt a staged bucket download only if its key has not been removed while
+/// the request was in flight. A rejected download leaves no newly moved local
+/// copy and cannot recreate the document row.
+pub(crate) fn import_staged_pdf_file_from_bucket(
     staged: &Path,
     file_name: &str,
     library_dir: &Path,
     db: &Db,
-    remote_key: Option<String>,
-    bucket: Option<&str>,
-) -> Result<Document> {
+    remote_key: &str,
+    bucket: &str,
+) -> Result<Option<Document>> {
     let (id, size_bytes) = match sha256_file(staged) {
         Ok(staged) => staged,
         Err(error) => {
@@ -102,24 +102,41 @@ pub(crate) fn import_staged_pdf_file(
         }
     };
     let target = library_dir.join(format!("{id}.pdf"));
-    commit_staging(staged, &target)?;
-    register_document(id, &target, size_bytes, file_name, db, remote_key, bucket)
+    let created_target = commit_staging(staged, &target)?;
+    let document = document_for_file(
+        id.clone(),
+        &target,
+        size_bytes,
+        file_name,
+        Some(remote_key.to_string()),
+        Some(bucket.to_string()),
+    );
+    let registered = db.register_remote_document(&document, bucket, remote_key);
+    if matches!(&registered, Ok(None)) && created_target && db.get_document(&id)?.is_none() {
+        let _ = std::fs::remove_file(&target);
+    }
+    registered
 }
 
-/// Register a PDF that already lives at `local_path` - a file inside a mounted
-/// bucket - without copying it into the library. The mount is the storage, so
-/// the document opens in place.
-pub fn import_pdf_reference(
+/// Register a mounted bucket object only if the user has not removed its key
+/// while the sync was reading it.
+pub(crate) fn import_pdf_reference_from_bucket(
     local_path: &Path,
     file_name: &str,
     db: &Db,
-    remote_key: Option<String>,
-    bucket: Option<&str>,
-) -> Result<Document> {
+    remote_key: &str,
+    bucket: &str,
+) -> Result<Option<Document>> {
     let (id, size_bytes) = sha256_file(local_path)?;
-    register_document(
-        id, local_path, size_bytes, file_name, db, remote_key, bucket,
-    )
+    let document = document_for_file(
+        id,
+        local_path,
+        size_bytes,
+        file_name,
+        Some(remote_key.to_string()),
+        Some(bucket.to_string()),
+    );
+    db.register_remote_document(&document, bucket, remote_key)
 }
 
 fn register_document(
@@ -150,38 +167,55 @@ fn register_document(
         return Ok(existing);
     }
 
-    let page_count = page_count_of(local_path);
+    let document = document_for_file(
+        id,
+        local_path,
+        size_bytes,
+        file_name,
+        remote_key,
+        bucket.map(str::to_string),
+    );
+    db.upsert_document(&document)?;
+    Ok(document)
+}
+
+fn document_for_file(
+    id: String,
+    local_path: &Path,
+    size_bytes: u64,
+    file_name: &str,
+    remote_key: Option<String>,
+    bucket: Option<String>,
+) -> Document {
     let now = now_unix();
-    let document = Document {
+    Document {
         id,
         title: title_from_file_name(file_name),
         file_name: file_name.to_string(),
         local_path: local_path.to_string_lossy().to_string(),
         size_bytes,
-        page_count,
+        page_count: page_count_of(local_path),
         remote_key,
-        bucket: bucket.map(str::to_string),
+        bucket,
         created_at: now,
         updated_at: now,
         last_opened_at: None,
-    };
-    db.upsert_document(&document)?;
-    Ok(document)
+    }
 }
 
 /// Move a finished staging file onto its content-addressed target. If the
 /// target already exists, the staging copy is duplicate content and is
 /// dropped.
-fn commit_staging(staged: &Path, target: &Path) -> Result<()> {
+fn commit_staging(staged: &Path, target: &Path) -> Result<bool> {
     if target.exists() {
         let _ = std::fs::remove_file(staged);
-        return Ok(());
+        return Ok(false);
     }
     if let Err(error) = std::fs::rename(staged, target) {
         let _ = std::fs::remove_file(staged);
         return Err(error).with_context(|| format!("moving into {}", target.display()));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Copy `source` to `destination` in bounded chunks while computing its
@@ -386,14 +420,10 @@ mod tests {
         let bytes = tiny_pdf();
         std::fs::write(&path, &bytes).unwrap();
 
-        let document = import_pdf_reference(
-            &path,
-            "book.pdf",
-            &db,
-            Some("book.pdf".into()),
-            Some("mount:/mnt"),
-        )
-        .unwrap();
+        let document =
+            import_pdf_reference_from_bucket(&path, "book.pdf", &db, "book.pdf", "mount:/mnt")
+                .unwrap()
+                .unwrap();
 
         assert_eq!(document.local_path, path.to_string_lossy());
         assert_eq!(document.remote_key.as_deref(), Some("book.pdf"));
