@@ -19,6 +19,8 @@ mod install;
 mod quit;
 
 use install::{Relaunch, install_update};
+#[cfg(target_os = "macos")]
+pub use quit::install_macos_terminate_hook;
 pub(crate) use quit::{QUIT_GATE, QuitGate};
 pub use quit::{QuitWhen, request_quit};
 
@@ -396,10 +398,10 @@ impl UpdateController {
             // A quit requested while the install ran is performed now, whether
             // the install succeeded or failed. `cx` (not the entity) carries
             // it out, so the quit also happens when the last window closed and
-            // released the controller while the install was running.
-            if gate.take_deferred_quit() {
-                tracing::info!("performing the quit deferred by the update install");
-                cx.update(|cx| cx.quit());
+            // released the controller while the install was running. A native
+            // macOS terminate request waits in AppKit for our reply instead.
+            if let Some(kind) = gate.take_deferred_quit() {
+                cx.update(|cx| quit::perform_deferred_quit(kind, || cx.quit()));
             }
         })
         .detach();
