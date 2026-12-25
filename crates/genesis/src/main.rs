@@ -4,7 +4,9 @@ use std::{
     time::Duration,
 };
 
-use gpui_kit::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui_kit::{
+    App, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use genesis_core::{
@@ -17,12 +19,13 @@ use genesis_core::{
     preferences::Preferences,
 };
 use genesis_ui::{
+    QuitWhen,
     app::{AppServices, BuildInfo, GenesisApp, key_bindings, menus},
     appearance::ThemePreference,
     assets::AppAssets,
     fonts::FontConfig,
     i18n::{LocaleConfig, apply},
-    theme,
+    request_quit, theme,
 };
 
 mod build_info;
@@ -207,12 +210,36 @@ fn init(cx: &mut App, prefs: &Preferences) {
 
     cx.bind_keys(key_bindings());
     cx.set_menus(menus(locale));
+    // GPUI Fast's macOS platform only hooks `applicationWillTerminate:`, so
+    // install an `applicationShouldTerminate:` hook that sends Dock ▸ Quit and
+    // Apple `quit` events through the same quit gate as ⌘Q.
+    #[cfg(target_os = "macos")]
+    genesis_ui::install_macos_terminate_hook();
+    // GPUI Fast quits on its own when the last window closes outside macOS.
+    // Take that decision over so closing the last window goes through the
+    // same quit gate as ⌘Q on every platform.
+    cx.set_quit_mode(QuitMode::Explicit);
     cx.on_window_closed(|cx, _| {
         if cx.windows().is_empty() {
-            cx.quit();
+            quit_when_idle(cx);
         }
     })
     .detach();
+}
+
+/// Quit the app, unless an update install is running: then the request is
+/// remembered and the update controller quits once the install finishes.
+///
+/// Native macOS terminate requests (Dock ▸ Quit, Apple events) do not reach
+/// this function; `install_macos_terminate_hook` routes them through the same
+/// quit gate.
+fn quit_when_idle(cx: &mut App) {
+    match request_quit() {
+        QuitWhen::Now => cx.quit(),
+        QuitWhen::AfterInstall => {
+            tracing::info!("deferring quit until the update install finishes");
+        }
+    }
 }
 
 fn open_main_window(

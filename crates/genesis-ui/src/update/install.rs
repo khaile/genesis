@@ -1,11 +1,11 @@
 //! Downloading, verifying, and installing a release in place.
 
 use std::{
-    fs,
+    fmt, fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -30,6 +30,74 @@ fn app_executable(bundle: &Path) -> PathBuf {
     bundle.join("Contents").join("MacOS").join(brand::NAME)
 }
 
+/// How long `Relaunch::launch` watches a freshly spawned replacement process
+/// for an early exit before assuming that it started successfully.
+const LAUNCH_CHECK_WINDOW: Duration = Duration::from_millis(750);
+
+/// How often the launch check polls the child process.
+const LAUNCH_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Why a relaunch failed before the replacement build was known to be running.
+#[derive(Debug)]
+pub(super) enum LaunchError {
+    /// The replacement executable could not be started at all.
+    Spawn {
+        executable: PathBuf,
+        source: std::io::Error,
+    },
+    /// The replacement process exited with a failure status before taking over.
+    Exited {
+        executable: PathBuf,
+        status: ExitStatus,
+        /// Trimmed standard error captured from the failed process.
+        stderr: String,
+    },
+    /// The replacement process's exit status could not be checked.
+    Wait {
+        executable: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Spawn { executable, source } => {
+                write!(f, "could not launch {}: {source}", executable.display())
+            }
+            Self::Exited {
+                executable,
+                status,
+                stderr,
+            } => {
+                write!(
+                    f,
+                    "{} exited during launch ({status})",
+                    executable.display()
+                )?;
+                if !stderr.is_empty() {
+                    write!(f, ": {stderr}")?;
+                }
+                Ok(())
+            }
+            Self::Wait { executable, source } => write!(
+                f,
+                "could not check whether {} started: {source}",
+                executable.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LaunchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn { source, .. } | Self::Wait { source, .. } => Some(source),
+            Self::Exited { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Relaunch {
     pub(super) executable: PathBuf,
@@ -40,21 +108,97 @@ pub(super) struct Relaunch {
 }
 
 impl Relaunch {
-    pub(super) fn launch(&self) -> Result<()> {
+    pub(super) fn launch(&self) -> Result<(), LaunchError> {
         // Launch the executable inside the bundle directly instead of going
         // through `open -n`: a bundle that sets `LSMultipleInstancesProhibited`
         // refuses a second LaunchServices instance while this process is still
         // alive. The new process waits for the single-instance lock this one
         // releases when it quits.
-        Command::new(&self.executable)
-            .arg(genesis_core::lock::WAIT_FOR_INSTANCE_ARG)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("could not launch {}", self.executable.display()))?;
-        Ok(())
+        //
+        // `Command::output()` cannot be used here: the replacement keeps
+        // running while it waits for that lock, so waiting for it to exit would
+        // deadlock the restart. Spawn it and poll briefly for an early failure.
+        launch_executable(&self.executable)
     }
+}
+
+fn launch_executable(executable: &Path) -> Result<(), LaunchError> {
+    launch_executable_within(executable, LAUNCH_CHECK_WINDOW)
+}
+
+/// Spawn `executable` and return an error if it exits unsuccessfully within
+/// `window`.
+///
+/// `spawn()` only proves the process started, not that the replacement build
+/// can run: a damaged bundle, a binary for another architecture, or a
+/// Gatekeeper block can make it exit immediately. A child still alive after
+/// `window` is assumed to be starting normally (it waits for the single-instance
+/// lock until this process quits). There is no portable "ready" signal to wait
+/// for, so this is a short heuristic rather than a guarantee.
+pub(super) fn launch_executable_within(
+    executable: &Path,
+    window: Duration,
+) -> Result<(), LaunchError> {
+    // Capture stderr in an unnamed temp file rather than a pipe: when the
+    // relaunch succeeds the replacement outlives this process, and closing a
+    // pipe would make its later stderr writes fail. The temp file disappears
+    // once both the child's and our handles close.
+    let mut stderr = tempfile::tempfile().map_err(launch_failure(executable))?;
+    let child_stderr = stderr.try_clone().map_err(launch_failure(executable))?;
+    let mut child = Command::new(executable)
+        .arg(genesis_core::lock::WAIT_FOR_INSTANCE_ARG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(child_stderr))
+        .spawn()
+        .map_err(launch_failure(executable))?;
+    match wait_for_early_exit(&mut child, window) {
+        Ok(None) => Ok(()),
+        Ok(Some(status)) if status.success() => Ok(()),
+        Ok(Some(status)) => Err(LaunchError::Exited {
+            executable: executable.to_path_buf(),
+            status,
+            stderr: read_stderr(&mut stderr),
+        }),
+        Err(source) => Err(LaunchError::Wait {
+            executable: executable.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Map an I/O error from setting up or spawning the replacement to `Spawn`.
+fn launch_failure(executable: &Path) -> impl Fn(std::io::Error) -> LaunchError + '_ {
+    move |source| LaunchError::Spawn {
+        executable: executable.to_path_buf(),
+        source,
+    }
+}
+
+/// Watch the child for up to `window` and return the exit status when it
+/// exits; `None` means it is still running.
+fn wait_for_early_exit(child: &mut Child, window: Duration) -> std::io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + window;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(LAUNCH_POLL_INTERVAL.min(deadline - now));
+    }
+}
+
+/// Trimmed stderr from a failed child, read from its capture file.
+fn read_stderr(file: &mut std::fs::File) -> String {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let _ = file.seek(SeekFrom::Start(0));
+    let mut bytes = Vec::new();
+    let _ = file.read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).trim().to_string()
 }
 
 /// Size ceiling for a downloaded release archive. The checksums file and API
@@ -505,8 +649,40 @@ fn unique_suffix() -> String {
     )
 }
 
+/// Test-only pause point for the child-process SIGKILL harness in `tests.rs`.
+///
+/// The harness runs the install in a child test process with
+/// `GENESIS_TEST_CR_D_21_KILL_AT` naming one of the install steps and
+/// `GENESIS_TEST_CR_D_21_KILL_DIR` pointing at a scratch directory. Reaching
+/// that step writes `reached-<step>` into the directory and blocks so the
+/// parent can kill the process there with SIGKILL. Without those variables —
+/// and in every non-test build — this is a no-op.
+#[cfg(all(target_os = "macos", test))]
+fn kill_point(step: &str) {
+    if std::env::var("GENESIS_TEST_CR_D_21_KILL_AT").as_deref() != Ok(step) {
+        return;
+    }
+    let Some(dir) = std::env::var_os("GENESIS_TEST_CR_D_21_KILL_DIR") else {
+        return;
+    };
+    let marker = Path::new(&dir).join(format!("reached-{step}"));
+    if fs::write(&marker, step).is_err() {
+        return;
+    }
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn kill_point(_step: &str) {}
+
 #[cfg(target_os = "macos")]
-fn install_payload(extracted: &Path, target: &Version) -> Result<Relaunch> {
+pub(super) fn install_payload(extracted: &Path, target: &Version) -> Result<Relaunch> {
+    // Close the quit gate for the whole payload install: a quit requested
+    // while the bundle is being replaced waits until the install ends. The
+    // guard is released on success, on error and on panic.
+    let _guard = super::QUIT_GATE.guard();
     let new_app = find_app_bundle(extracted).ok_or_else(|| {
         permanent_install_error(format!(
             "the update archive did not contain {}",
@@ -580,6 +756,7 @@ pub(super) fn install_app_bundle(
         let _ = fs::remove_dir_all(&stage);
     }
 
+    kill_point("before-stage");
     let mut copy = Command::new("ditto");
     copy.arg(new_app).arg(&stage);
     if let Err(error) = run_command(&mut copy) {
@@ -589,18 +766,36 @@ pub(super) fn install_app_bundle(
             parent.display()
         )));
     }
+    kill_point("staged");
 
     // Swap the staged bundle into place in a single atomic step so the
     // installed path is never missing, even if the process dies mid-update:
     // a crash before the swap leaves the old bundle, and a crash after it
-    // leaves the new one.
-    if let Err(error) = swap_app_bundle(bundle, &stage) {
+    // leaves the new one. If the filesystem cannot exchange directory entries
+    // atomically, the update is refused with the installed bundle untouched;
+    // there is no move-aside fallback because its window cannot be recovered
+    // once the installed bundle is gone (CR-D-21).
+    //
+    // The child-process kill harness in `tests.rs` forces the unsupported
+    // error with `GENESIS_TEST_CR_D_21_FORCE_UNSUPPORTED`; production only
+    // sees it when the filesystem reports the exchange is unsupported.
+    #[cfg(test)]
+    let swap = |bundle: &Path, stage: &Path| {
+        if std::env::var_os("GENESIS_TEST_CR_D_21_FORCE_UNSUPPORTED").is_some() {
+            // ENOTSUP: the error `swap_is_unsupported` classifies as an
+            // unsupported filesystem.
+            return Err(std::io::Error::from_raw_os_error(45));
+        }
+        swap_app_bundle(bundle, stage)
+    };
+    #[cfg(not(test))]
+    let swap = swap_app_bundle;
+    if let Err(error) = replace_app_bundle(bundle, &stage, swap) {
         let _ = fs::remove_dir_all(&stage);
-        return Err(permanent_install_error(format!(
-            "could not install the new bundle at {} (do you have permission to update it?): {error}",
-            bundle.display()
-        )));
+        kill_point("swap-unsupported");
+        return Err(permanent_install_error(format!("{error}")));
     }
+    kill_point("swapped");
     // The previous bundle now sits at the staging path; remove it.
     if let Err(error) = fs::remove_dir_all(&stage) {
         tracing::warn!(
@@ -609,6 +804,7 @@ pub(super) fn install_app_bundle(
             "could not remove the previous app bundle"
         );
     }
+    kill_point("cleaned");
 
     Ok(target.clone())
 }
@@ -649,14 +845,70 @@ pub(super) fn swap_app_bundle(bundle: &Path, stage: &Path) -> std::io::Result<()
 
     let from = c_path(bundle)?;
     let to = c_path(stage)?;
+    kill_point("before-swap");
     // SAFETY: `from` and `to` are live NUL-terminated strings for the duration
     // of the call, and `renamex_np` only reads them.
     let status = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_SWAP) };
     if status == 0 {
+        kill_point("after-swap");
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
     }
+}
+
+/// Exchange `stage` into place over `bundle` and report the outcome.
+///
+/// There is deliberately no move-aside fallback: `rename(2)` cannot replace
+/// a non-empty directory in one step, so moving the installed bundle aside
+/// and then renaming the staged bundle into place leaves the installed path
+/// missing if the process dies between the two renames — and the app cannot
+/// launch to run recovery while its only bundle is absent (CR-D-21). When the
+/// filesystem cannot exchange the two entries, the update is refused and
+/// `bundle` is left untouched.
+///
+/// On success the previous bundle sits at `stage` for the caller to remove.
+#[cfg(target_os = "macos")]
+pub(super) fn replace_app_bundle(
+    bundle: &Path,
+    stage: &Path,
+    swap: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    match swap(bundle, stage) {
+        Ok(()) => Ok(()),
+        Err(error) if swap_is_unsupported(&error) => {
+            tracing::warn!(
+                %error,
+                path = %bundle.display(),
+                "atomic bundle swap is unavailable; refusing the in-place update"
+            );
+            Err(anyhow!(
+                "the filesystem holding {} does not support atomic app updates \
+                 (RENAME_SWAP: {error}); the installed app was left untouched. \
+                 Download the latest release from https://github.com/{}/releases \
+                 and rerun install.sh to update",
+                bundle.display(),
+                brand::REPOSITORY
+            ))
+        }
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "could not install the new bundle at {} (do you have permission to update it?)",
+                bundle.display()
+            )
+        }),
+    }
+}
+
+/// Whether `error` means `renamex_np(RENAME_SWAP)` is unavailable: `ENOTSUP`
+/// on a filesystem without exchange support, or `EXDEV` when the two paths
+/// are on different volumes.
+#[cfg(target_os = "macos")]
+fn swap_is_unsupported(error: &std::io::Error) -> bool {
+    // <sys/errno.h>.
+    const ENOTSUP: i32 = 45;
+    const EXDEV: i32 = 18;
+    matches!(error.raw_os_error(), Some(code) if code == ENOTSUP || code == EXDEV)
 }
 
 #[cfg(target_os = "macos")]
@@ -685,7 +937,11 @@ pub(super) fn bundle_from_exe(exe: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn install_payload(extracted: &Path, target: &Version) -> Result<Relaunch> {
+pub(super) fn install_payload(extracted: &Path, target: &Version) -> Result<Relaunch> {
+    // Close the quit gate for the whole payload install: a quit requested
+    // while the binary is being replaced waits until the install ends. The
+    // guard is released on success, on error and on panic.
+    let _guard = super::QUIT_GATE.guard();
     let exe = std::env::current_exe().with_context(|| {
         format!(
             "could not locate the running {} binary",

@@ -16,10 +16,15 @@ use crate::app::{BuildInfo, StatusKind};
 use crate::theme;
 
 mod install;
+mod quit;
 
 use install::{
     InstallEnvironment, Relaunch, install_blocker, install_update, is_permanent_install_error,
 };
+#[cfg(target_os = "macos")]
+pub use quit::install_macos_terminate_hook;
+pub(crate) use quit::{QUIT_GATE, QuitGate};
+pub use quit::{QuitWhen, request_quit};
 
 /// Preference key for "update automatically".
 const KEY_AUTO_UPDATE: &str = "update.auto_update";
@@ -169,19 +174,29 @@ pub(crate) struct UpdateController {
     /// Release whose silent install failure was already toasted, so a
     /// background loop reports each failing release at most once.
     silent_error_reported: Option<Version>,
+    /// The gate that defers quits while this controller installs an update.
+    /// The app shares the process-wide [`QUIT_GATE`]; tests pass their own.
+    gate: &'static QuitGate,
 }
 
 impl UpdateController {
     pub(crate) fn new(build: BuildInfo) -> Self {
-        Self::with_source(build, Arc::new(GitHubSource), InstallEnvironment::current())
+        Self::with_source_and_gate(
+            build,
+            Arc::new(GitHubSource),
+            InstallEnvironment::current(),
+            &QUIT_GATE,
+        )
     }
 
-    /// Build a controller over a specific source and install environment.
-    /// Tests pass a fake source and an environment other than the real one.
-    fn with_source(
+    /// Build a controller over a specific source, install environment and quit
+    /// gate. Tests pass a fake source, their own environment, and their own
+    /// gate so they never share install state.
+    fn with_source_and_gate(
         build: BuildInfo,
         source: Arc<dyn UpdateSource>,
         environment: InstallEnvironment,
+        gate: &'static QuitGate,
     ) -> Self {
         Self {
             version: build.version,
@@ -194,6 +209,7 @@ impl UpdateController {
             permanent_failure: None,
             transient: None,
             silent_error_reported: None,
+            gate,
         }
     }
 
@@ -433,6 +449,13 @@ impl UpdateController {
         let info = info.clone();
         let version = info.version.clone();
         let source = self.source.clone();
+        let gate = self.gate;
+        // Close the quit gate before the status flips to `Updating`, and keep
+        // it closed until the install task has finished: ⌘Q and closing the
+        // last window then wait for the install instead of terminating the
+        // process mid-install. The guard is dropped on success, on failure and
+        // while unwinding from a panic.
+        let guard = gate.guard();
         self.status = UpdateStatus::Updating;
         if notice == CheckNotice::Toast {
             cx.emit(UpdateEvent::Toast {
@@ -461,8 +484,17 @@ impl UpdateController {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { source.install(&info, progress_tx) })
+                .spawn(async move {
+                    // Hold the install scope inside the background task, so it
+                    // is released however the install ends — including a panic
+                    // unwinding on the background thread.
+                    let _guard = guard;
+                    source.install(&info, progress_tx)
+                })
                 .await;
+            // The install is over, successfully or not: the guard was dropped
+            // as the background task ended, so the quit gate is open again and
+            // any deferred quit can run below.
             let _ = this.update(cx, |this, cx| {
                 this.progress = None;
                 match result {
@@ -524,25 +556,47 @@ impl UpdateController {
                 }
                 cx.notify();
             });
+            // A quit requested while the install ran is performed now, whether
+            // the install succeeded or failed. `cx` (not the entity) carries
+            // it out, so the quit also happens when the last window closed and
+            // released the controller while the install was running. A native
+            // macOS terminate request waits in AppKit for our reply instead.
+            if let Some(kind) = gate.take_deferred_quit() {
+                cx.update(|cx| quit::perform_deferred_quit(kind, || cx.quit()));
+            }
         })
         .detach();
     }
 
     /// Start the freshly installed build and quit this process.
+    ///
+    /// The app quits only once the launch is confirmed. On failure it stays
+    /// running and offers Restart again, keeping the installed update `Ready`
+    /// so it is not downloaded a second time.
     pub(crate) fn restart(&mut self, cx: &mut Context<Self>) {
+        self.restart_with(cx, |cx| cx.quit());
+    }
+
+    /// `restart` with the quit action injected so tests can observe whether
+    /// the app would quit without tearing down the test harness.
+    fn restart_with(&mut self, cx: &mut Context<Self>, quit: impl FnOnce(&mut Context<Self>)) {
         let UpdateStatus::Ready { relaunch } = &self.status else {
             return;
         };
         let relaunch = relaunch.clone();
         match relaunch.launch() {
-            Ok(()) => cx.quit(),
+            Ok(()) => quit(cx),
             Err(error) => {
-                let message = format!("{error:#}");
+                let message = format!("{error}");
                 tracing::warn!(%message, "update restart failed");
                 cx.emit(UpdateEvent::Toast {
-                    message: t!("update.restart_failed", error = message)
-                        .into_owned()
-                        .into(),
+                    message: t!(
+                        "update.restart_failed",
+                        brand = brand::DISPLAY_NAME,
+                        error = message
+                    )
+                    .into_owned()
+                    .into(),
                     kind: StatusKind::Error,
                     // The build is already on disk. Keep Restart available so
                     // the user can retry without a second download.
