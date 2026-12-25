@@ -205,6 +205,182 @@ fn read_stderr(file: &mut std::fs::File) -> String {
 /// responses are tiny, but app archives can be tens of megabytes.
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
+/// An install failure that retrying cannot fix: the install is managed or
+/// read-only, the release archive is unusable, or the filesystem refused the
+/// replacement. Errors without this marker (network failures, a busy install
+/// lock) are transient and may be retried.
+#[derive(Debug)]
+pub(super) struct PermanentInstallError {
+    message: String,
+}
+
+impl std::fmt::Display for PermanentInstallError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PermanentInstallError {}
+
+/// An install error that will not go away by trying again.
+pub(super) fn permanent_install_error(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(PermanentInstallError {
+        message: message.into(),
+    })
+}
+
+/// Whether `error`, or any context wrapping it, marks an install failure that
+/// retrying will not fix.
+pub(super) fn is_permanent_install_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<PermanentInstallError>())
+}
+
+/// The environment of the running app: its executable and package-manager
+/// variables. Kept in one place so tests can stand in a different install.
+#[derive(Clone, Debug)]
+pub(super) struct InstallEnvironment {
+    /// The running executable.
+    pub(super) exe: PathBuf,
+    /// `APPIMAGE` is set: the app runs from a read-only AppImage mount.
+    pub(super) appimage: bool,
+    /// `FLATPAK_ID` is set: Flatpak owns the install.
+    pub(super) flatpak: bool,
+    /// `SNAP` is set: Snap owns the install.
+    pub(super) snap: bool,
+}
+
+impl InstallEnvironment {
+    /// The environment of this process.
+    pub(super) fn current() -> Self {
+        Self::for_exe(std::env::current_exe().unwrap_or_default())
+    }
+
+    /// The environment of an executable at `exe`, using this process's
+    /// package-manager variables.
+    pub(super) fn for_exe(exe: PathBuf) -> Self {
+        Self {
+            exe,
+            appimage: std::env::var_os("APPIMAGE").is_some(),
+            flatpak: std::env::var_os("FLATPAK_ID").is_some(),
+            snap: std::env::var_os("SNAP").is_some(),
+        }
+    }
+}
+
+/// Why this copy cannot install an update in place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum InstallBlocker {
+    /// A package manager (AppImage, Flatpak, Snap) owns the install.
+    Managed(ManagedInstall),
+    /// The executable runs from a Cargo build directory.
+    CargoBuild,
+    /// On macOS the executable is not inside an application bundle.
+    #[cfg(target_os = "macos")]
+    NotAppBundle,
+    /// The directory holding the install cannot be written to.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ReadOnly(PathBuf),
+    /// In-place updates are unsupported on this platform.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Unsupported,
+}
+
+impl InstallBlocker {
+    /// What the user can do about it.
+    pub(super) fn message(&self) -> String {
+        match self {
+            Self::Managed(manager) => managed_install_message(*manager),
+            Self::CargoBuild => format!(
+                "{} is running from a Cargo build directory; update a release build instead",
+                brand::DISPLAY_NAME
+            ),
+            #[cfg(target_os = "macos")]
+            Self::NotAppBundle => format!(
+                "{} is not running from an app bundle; install a release with install.sh first",
+                brand::DISPLAY_NAME
+            ),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::ReadOnly(directory) => format!(
+                "{} is installed in {} which is not writable; reinstall with install.sh or \
+                 update it with the permissions it was installed with",
+                brand::DISPLAY_NAME,
+                directory.display()
+            ),
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            Self::Unsupported => "in-place updates are supported on macOS and Linux".to_string(),
+        }
+    }
+}
+
+/// The first reason this copy cannot update itself, if any. Runs the
+/// package-manager, Cargo-build, app-bundle and install-directory writability
+/// checks without touching the network or downloading anything.
+pub(super) fn install_blocker(environment: &InstallEnvironment) -> Option<InstallBlocker> {
+    let exe = &environment.exe;
+    if let Some(manager) = managed_install(
+        exe,
+        environment.appimage,
+        environment.flatpak,
+        environment.snap,
+    ) {
+        return Some(InstallBlocker::Managed(manager));
+    }
+    if is_cargo_build(exe) {
+        return Some(InstallBlocker::CargoBuild);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let bundle = match bundle_from_exe(exe) {
+            Ok(bundle) => bundle,
+            Err(_) => return Some(InstallBlocker::NotAppBundle),
+        };
+        let Some(directory) = bundle.parent() else {
+            return Some(InstallBlocker::NotAppBundle);
+        };
+        if !directory_is_writable(directory) {
+            return Some(InstallBlocker::ReadOnly(directory.to_path_buf()));
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(directory) = exe.parent() else {
+            return Some(InstallBlocker::ReadOnly(exe.clone()));
+        };
+        if !directory_is_writable(directory) {
+            return Some(InstallBlocker::ReadOnly(directory.to_path_buf()));
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Some(InstallBlocker::Unsupported)
+    }
+}
+
+/// Cheap probe that `directory` can accept new files: an in-place update
+/// stages a temporary executable or app bundle beside the install and renames
+/// it over the old one. False when the directory is missing or read-only.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn directory_is_writable(directory: &Path) -> bool {
+    let probe = directory.join(format!(".{}-update-probe-{}", brand::NAME, unique_suffix()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 pub(super) fn install_update(info: &UpdateInfo, progress: Progress) -> Result<Relaunch> {
     download_and_install(&http_agent(), info, progress)
 }
@@ -214,7 +390,7 @@ fn download_and_install(
     info: &UpdateInfo,
     progress: Progress,
 ) -> Result<Relaunch> {
-    let workspace = TempWorkspace::new()?;
+    let mut workspace = TempWorkspace::new()?;
 
     let checksums = fetch_text(agent, &info.checksums_url)?;
     let expected = checksum_for(&checksums, &info.asset_name)
@@ -242,7 +418,13 @@ fn download_and_install(
     let extracted = workspace.path.join("extracted");
     fs::create_dir_all(&extracted)?;
     extract_archive(&archive, &extracted)?;
-    install_payload(&extracted, &info.version)
+    let result = install_payload(&extracted, &info.version);
+    if result.is_err() {
+        // The archive and its extracted payload are of no use once the
+        // install bails; remove them before returning the error.
+        workspace.cleanup();
+    }
+    result
 }
 
 fn fetch_text(agent: &ureq::Agent, url: &str) -> Result<String> {
@@ -352,11 +534,18 @@ impl TempWorkspace {
             .with_context(|| format!("could not create {}", path.display()))?;
         Ok(Self { path })
     }
+
+    /// Remove the workspace and every downloaded or extracted file in it.
+    /// `Drop` calls this too; calling it explicitly frees the space as soon
+    /// as an install fails.
+    pub(super) fn cleanup(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
 }
 
 impl Drop for TempWorkspace {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        self.cleanup();
     }
 }
 
@@ -494,10 +683,16 @@ pub(super) fn install_payload(extracted: &Path, target: &Version) -> Result<Rela
     // while the bundle is being replaced waits until the install ends. The
     // guard is released on success, on error and on panic.
     let _guard = super::QUIT_GATE.guard();
-    let new_app = find_app_bundle(extracted)
-        .ok_or_else(|| anyhow!("the update archive did not contain {}", app_bundle_name()))?;
+    let new_app = find_app_bundle(extracted).ok_or_else(|| {
+        permanent_install_error(format!(
+            "the update archive did not contain {}",
+            app_bundle_name()
+        ))
+    })?;
     if !app_executable(&new_app).is_file() {
-        bail!("the update archive contained an unexpected app bundle");
+        return Err(permanent_install_error(
+            "the update archive contained an unexpected app bundle",
+        ));
     }
 
     let exe = std::env::current_exe().with_context(|| {
@@ -506,7 +701,12 @@ pub(super) fn install_payload(extracted: &Path, target: &Version) -> Result<Rela
             brand::DISPLAY_NAME
         )
     })?;
-    let bundle = bundle_from_exe(&exe)?;
+    let environment = InstallEnvironment::for_exe(exe);
+    if let Some(blocker) = install_blocker(&environment) {
+        return Err(permanent_install_error(blocker.message()));
+    }
+    let bundle = bundle_from_exe(&environment.exe)
+        .map_err(|error| permanent_install_error(format!("{error:#}")))?;
     let installed = install_app_bundle(&bundle, &new_app, target)?;
 
     // The release is ad-hoc signed; strip any quarantine left over from a
@@ -561,12 +761,10 @@ pub(super) fn install_app_bundle(
     copy.arg(new_app).arg(&stage);
     if let Err(error) = run_command(&mut copy) {
         let _ = fs::remove_dir_all(&stage);
-        return Err(error).with_context(|| {
-            format!(
-                "could not stage the update in {} (do you have permission to update it?)",
-                parent.display()
-            )
-        });
+        return Err(permanent_install_error(format!(
+            "could not stage the update in {} (do you have permission to update it?): {error:#}",
+            parent.display()
+        )));
     }
     kill_point("staged");
 
@@ -595,7 +793,7 @@ pub(super) fn install_app_bundle(
     if let Err(error) = replace_app_bundle(bundle, &stage, swap) {
         let _ = fs::remove_dir_all(&stage);
         kill_point("swap-unsupported");
-        return Err(error);
+        return Err(permanent_install_error(format!("{error}")));
     }
     kill_point("swapped");
     // The previous bundle now sits at the staging path; remove it.
@@ -750,25 +948,15 @@ pub(super) fn install_payload(extracted: &Path, target: &Version) -> Result<Rela
             brand::DISPLAY_NAME
         )
     })?;
-    if is_cargo_build(&exe) {
-        bail!(
-            "{} is running from a Cargo build directory; update a release build instead",
-            brand::DISPLAY_NAME
-        );
-    }
-    if let Some(manager) = managed_install(
-        &exe,
-        std::env::var_os("APPIMAGE").is_some(),
-        std::env::var_os("FLATPAK_ID").is_some(),
-        std::env::var_os("SNAP").is_some(),
-    ) {
-        bail!("{}", managed_install_message(manager));
+    let environment = InstallEnvironment::for_exe(exe.clone());
+    if let Some(blocker) = install_blocker(&environment) {
+        return Err(permanent_install_error(blocker.message()));
     }
     let binary = find_extracted_binary(extracted).ok_or_else(|| {
-        anyhow!(
+        permanent_install_error(format!(
             "the update archive did not contain a {} executable",
             brand::NAME
-        )
+        ))
     })?;
     let parent = exe
         .parent()
@@ -791,24 +979,29 @@ pub(super) fn install_payload(extracted: &Path, target: &Version) -> Result<Rela
 
     let stage = parent.join(format!(".{}-update-{}", brand::NAME, unique_suffix()));
     let _ = fs::remove_file(&stage);
-    fs::copy(&binary, &stage).with_context(|| {
-        format!(
-            "could not stage the new executable in {} (do you have permission to write there? \
-             install.sh puts it in your home directory)",
-            parent.display()
-        )
-    })?;
-    use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(&stage, fs::Permissions::from_mode(0o755))?;
-    if let Err(error) = fs::rename(&stage, &exe) {
-        let _ = fs::remove_file(&stage);
-        return Err(error).with_context(|| {
+    let staged = (|| -> Result<()> {
+        fs::copy(&binary, &stage).with_context(|| {
+            format!(
+                "could not stage the new executable in {} (do you have permission to write there? \
+                 install.sh puts it in your home directory)",
+                parent.display()
+            )
+        })?;
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o755))?;
+        fs::rename(&stage, &exe).with_context(|| {
             format!(
                 "could not replace {} (the install may be read-only; reinstall with install.sh \
                  or update it with the permissions it was installed with)",
                 exe.display()
             )
-        });
+        })?;
+        Ok(())
+    })();
+    if let Err(error) = staged {
+        // Leave no staged executable behind when the install bails.
+        let _ = fs::remove_file(&stage);
+        return Err(permanent_install_error(format!("{error:#}")));
     }
 
     update_desktop_files(&exe, &binary);
@@ -872,7 +1065,6 @@ fn update_desktop_files(exe: &Path, new_binary: &Path) {
 }
 
 /// A package format that owns the app and updates it itself.
-#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ManagedInstall {
     AppImage,
@@ -882,7 +1074,6 @@ pub(super) enum ManagedInstall {
 
 /// The package manager owning this copy, when it is not a plain install the
 /// app can update in place.
-#[cfg(any(target_os = "linux", test))]
 pub(super) fn managed_install(
     exe: &Path,
     appimage: bool,
@@ -907,7 +1098,6 @@ pub(super) fn managed_install(
 }
 
 /// What to do when the app is owned by a package manager.
-#[cfg(target_os = "linux")]
 fn managed_install_message(manager: ManagedInstall) -> String {
     match manager {
         ManagedInstall::AppImage => format!(
@@ -927,7 +1117,6 @@ fn managed_install_message(manager: ManagedInstall) -> String {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 pub(super) fn is_cargo_build(exe: &Path) -> bool {
     let Some(directory) = exe.parent() else {
         return false;

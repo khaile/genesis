@@ -18,7 +18,9 @@ use crate::theme;
 mod install;
 mod quit;
 
-use install::{Relaunch, install_update};
+use install::{
+    InstallEnvironment, Relaunch, install_blocker, install_update, is_permanent_install_error,
+};
 #[cfg(target_os = "macos")]
 pub use quit::install_macos_terminate_hook;
 pub(crate) use quit::{QUIT_GATE, QuitGate};
@@ -91,7 +93,8 @@ type Progress = tokio::sync::mpsc::UnboundedSender<(u64, Option<u64>)>;
 ///
 /// Production talks to GitHub. Tests substitute a fake so the whole flow
 /// (check, install, restart) runs without network access or touching the
-/// running binary.
+/// running binary. The controller decides whether this copy can update in
+/// place before it calls `install`.
 trait UpdateSource: Send + Sync + 'static {
     /// Find a release newer than `current`, if there is one.
     fn check(&self, current: &Version) -> Result<Option<UpdateInfo>>;
@@ -127,9 +130,29 @@ enum UpdateStatus {
     Checking,
     UpToDate,
     Available(UpdateInfo),
+    /// A newer release exists, but this copy cannot install it in place
+    /// (managed package, Cargo build, read-only install).
+    ManagedExternally,
+    /// Installing this release failed for a reason retrying will not fix;
+    /// background checks skip it until a newer release or a manual check.
+    InstallFailed,
+    /// Background checks are waiting out a transient install failure before
+    /// trying this release again.
+    RetryPending,
     Updating,
-    Ready { relaunch: Relaunch },
+    Ready {
+        relaunch: Relaunch,
+    },
     Error,
+}
+
+/// Backoff after a transient (usually network) install failure.
+struct TransientRetry {
+    version: Version,
+    /// Upcoming background checks to skip before trying again.
+    skips_left: u32,
+    /// How many checks the next failure will skip (doubles up to a cap).
+    next_skips: u32,
 }
 
 /// The in-app update flow: check, install, and restart.
@@ -139,9 +162,18 @@ pub(crate) struct UpdateController {
     current: Version,
     /// Where releases come from and how they are applied.
     source: Arc<dyn UpdateSource>,
+    /// The install this process runs from, probed before any download.
+    environment: InstallEnvironment,
     status: UpdateStatus,
     /// Bytes downloaded and the total size, while an update installs.
     progress: Option<(u64, Option<u64>)>,
+    /// Release whose install failed permanently; background checks skip it.
+    permanent_failure: Option<Version>,
+    /// Backoff after a transient install failure.
+    transient: Option<TransientRetry>,
+    /// Release whose silent install failure was already toasted, so a
+    /// background loop reports each failing release at most once.
+    silent_error_reported: Option<Version>,
     /// The gate that defers quits while this controller installs an update.
     /// The app shares the process-wide [`QUIT_GATE`]; tests pass their own.
     gate: &'static QuitGate,
@@ -149,19 +181,21 @@ pub(crate) struct UpdateController {
 
 impl UpdateController {
     pub(crate) fn new(build: BuildInfo) -> Self {
-        Self::with_source(build, Arc::new(GitHubSource))
+        Self::with_source_and_gate(
+            build,
+            Arc::new(GitHubSource),
+            InstallEnvironment::current(),
+            &QUIT_GATE,
+        )
     }
 
-    /// Build a controller over a specific source. Tests pass a fake.
-    fn with_source(build: BuildInfo, source: Arc<dyn UpdateSource>) -> Self {
-        Self::with_source_and_gate(build, source, &QUIT_GATE)
-    }
-
-    /// Build a controller over a specific source and quit gate. Tests pass a
-    /// fake source and their own gate so they never share install state.
+    /// Build a controller over a specific source, install environment and quit
+    /// gate. Tests pass a fake source, their own environment, and their own
+    /// gate so they never share install state.
     fn with_source_and_gate(
         build: BuildInfo,
         source: Arc<dyn UpdateSource>,
+        environment: InstallEnvironment,
         gate: &'static QuitGate,
     ) -> Self {
         Self {
@@ -169,8 +203,12 @@ impl UpdateController {
             commit: build.commit,
             current: Version::parse(build.version).unwrap_or_else(|_| Version::new(0, 0, 0)),
             source,
+            environment,
             status: UpdateStatus::Idle,
             progress: None,
+            permanent_failure: None,
+            transient: None,
+            silent_error_reported: None,
             gate,
         }
     }
@@ -200,9 +238,10 @@ impl UpdateController {
     /// Check GitHub for a release newer than this build. `notice` decides
     /// whether progress and the outcome are toasted (the user asked) or quiet
     /// (background). When `auto_install` is set, an available update is
-    /// downloaded and installed right away. An installed update stays in
-    /// `Ready` until the app restarts, so re-checking must not offer to install
-    /// the same version again.
+    /// downloaded and installed right away, unless this copy cannot update
+    /// itself or the release is being skipped after an earlier failure. An
+    /// installed update stays in `Ready` until the app restarts, so
+    /// re-checking must not offer to install the same version again.
     pub(crate) fn check(
         &mut self,
         notice: CheckNotice,
@@ -258,18 +297,66 @@ impl UpdateController {
                     // `Ready` state with a new `UpToDate` or `Error`.
                     return;
                 }
-                this.status = match result {
+                // A check the user asked for may try again after an earlier
+                // failure; background checks keep their latches and backoff.
+                if notice == CheckNotice::Toast {
+                    this.permanent_failure = None;
+                    this.transient = None;
+                }
+                let status = match result {
                     Ok(Some(info)) => {
-                        if notice == CheckNotice::Toast && !auto_install {
-                            cx.emit(UpdateEvent::Toast {
-                                message: t!("update.available", version = info.version.to_string())
+                        if let Some(blocker) = install_blocker(&this.environment) {
+                            let reason = blocker.message();
+                            tracing::info!(
+                                version = %info.version,
+                                %reason,
+                                "update cannot be installed in place"
+                            );
+                            if notice == CheckNotice::Toast {
+                                cx.emit(UpdateEvent::Toast {
+                                    message: t!(
+                                        "update.managed_externally",
+                                        version = info.version.to_string(),
+                                        reason = reason.clone()
+                                    )
                                     .into_owned()
                                     .into(),
-                                kind: StatusKind::Info,
-                                action: Some(UpdateAction::Install),
-                            });
+                                    kind: StatusKind::Info,
+                                    action: None,
+                                });
+                            }
+                            UpdateStatus::ManagedExternally
+                        } else if this
+                            .permanent_failure
+                            .as_ref()
+                            .is_some_and(|failed| *failed == info.version)
+                        {
+                            tracing::info!(
+                                version = %info.version,
+                                "skipping an update that already failed permanently"
+                            );
+                            UpdateStatus::InstallFailed
+                        } else if this.should_back_off(&info.version) {
+                            tracing::info!(
+                                version = %info.version,
+                                "backing off before retrying the update download"
+                            );
+                            UpdateStatus::RetryPending
+                        } else {
+                            if notice == CheckNotice::Toast && !auto_install {
+                                cx.emit(UpdateEvent::Toast {
+                                    message: t!(
+                                        "update.available",
+                                        version = info.version.to_string()
+                                    )
+                                    .into_owned()
+                                    .into(),
+                                    kind: StatusKind::Info,
+                                    action: Some(UpdateAction::Install),
+                                });
+                            }
+                            UpdateStatus::Available(info)
                         }
-                        UpdateStatus::Available(info)
                     }
                     Ok(None) => {
                         if notice == CheckNotice::Toast {
@@ -298,8 +385,9 @@ impl UpdateController {
                         UpdateStatus::Error
                     }
                 };
+                this.status = status;
                 if auto_install && matches!(this.status, UpdateStatus::Available(_)) {
-                    this.install(cx);
+                    this.install_with_notice(notice, cx);
                 }
                 cx.notify();
             });
@@ -307,8 +395,54 @@ impl UpdateController {
         .detach();
     }
 
-    /// Download, verify, and install the available update in place.
+    /// Whether this background check should skip downloading `version` to
+    /// back off after a transient failure. A different (newer) release clears
+    /// the backoff and is tried right away.
+    fn should_back_off(&mut self, version: &Version) -> bool {
+        match self.transient.as_mut() {
+            Some(retry) if retry.version == *version => {
+                if retry.skips_left == 0 {
+                    false
+                } else {
+                    retry.skips_left -= 1;
+                    true
+                }
+            }
+            Some(_) => {
+                self.transient = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Remember a transient failure for `version`: skip the next background
+    /// check, then 2, 4, ... up to a day of hourly checks, before retrying.
+    fn record_transient_failure(&mut self, version: &Version) {
+        const MAX_BACKOFF_CHECKS: u32 = 24;
+        let skips = match self.transient.as_ref() {
+            Some(retry) if retry.version == *version => retry.next_skips.max(1),
+            _ => 1,
+        };
+        let next_skips = skips.saturating_mul(2).min(MAX_BACKOFF_CHECKS);
+        self.transient = Some(TransientRetry {
+            version: version.clone(),
+            skips_left: skips,
+            next_skips,
+        });
+    }
+
+    /// Download, verify, and install the available update in place. Called
+    /// from the update toast's button, so progress and failures are toasted.
     pub(crate) fn install(&mut self, cx: &mut Context<Self>) {
+        self.install_with_notice(CheckNotice::Toast, cx);
+    }
+
+    /// Download, verify, and install the available update. A silent install
+    /// (auto-update) emits no "downloading" toast, and a failure is toasted
+    /// at most once per release while the failure is remembered for the
+    /// background checks.
+    fn install_with_notice(&mut self, notice: CheckNotice, cx: &mut Context<Self>) {
         let UpdateStatus::Available(info) = &self.status else {
             return;
         };
@@ -323,13 +457,15 @@ impl UpdateController {
         // while unwinding from a panic.
         let guard = gate.guard();
         self.status = UpdateStatus::Updating;
-        cx.emit(UpdateEvent::Toast {
-            message: t!("update.downloading_version", version = version.to_string())
-                .into_owned()
-                .into(),
-            kind: StatusKind::Info,
-            action: None,
-        });
+        if notice == CheckNotice::Toast {
+            cx.emit(UpdateEvent::Toast {
+                message: t!("update.downloading_version", version = version.to_string())
+                    .into_owned()
+                    .into(),
+                kind: StatusKind::Info,
+                action: None,
+            });
+        }
         cx.notify();
 
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -361,8 +497,11 @@ impl UpdateController {
             // any deferred quit can run below.
             let _ = this.update(cx, |this, cx| {
                 this.progress = None;
-                this.status = match result {
+                match result {
                     Ok(relaunch) => {
+                        this.permanent_failure = None;
+                        this.transient = None;
+                        this.silent_error_reported = None;
                         // Another instance may have installed a newer bundle
                         // while this one was downloading; report what is
                         // actually on disk so the toast is not misleading.
@@ -378,21 +517,43 @@ impl UpdateController {
                             kind: StatusKind::Success,
                             action: Some(UpdateAction::Restart),
                         });
-                        UpdateStatus::Ready { relaunch }
+                        this.status = UpdateStatus::Ready { relaunch };
                     }
                     Err(error) => {
                         let message = format!("{error:#}");
                         tracing::warn!(%message, "update install failed");
-                        cx.emit(UpdateEvent::Toast {
-                            message: t!("update.install_failed", error = message)
-                                .into_owned()
-                                .into(),
-                            kind: StatusKind::Error,
-                            action: None,
-                        });
-                        UpdateStatus::Error
+                        if is_permanent_install_error(&error) {
+                            // Retrying this release cannot help; remember it
+                            // so hourly checks stay quiet until a newer
+                            // release or a manual check.
+                            this.permanent_failure = Some(version.clone());
+                            this.transient = None;
+                        } else {
+                            this.record_transient_failure(&version);
+                        }
+                        let report = match notice {
+                            CheckNotice::Toast => true,
+                            CheckNotice::Silent => {
+                                if this.silent_error_reported.as_ref() == Some(&version) {
+                                    false
+                                } else {
+                                    this.silent_error_reported = Some(version.clone());
+                                    true
+                                }
+                            }
+                        };
+                        if report {
+                            cx.emit(UpdateEvent::Toast {
+                                message: t!("update.install_failed", error = message)
+                                    .into_owned()
+                                    .into(),
+                                kind: StatusKind::Error,
+                                action: None,
+                            });
+                        }
+                        this.status = UpdateStatus::Error;
                     }
-                };
+                }
                 cx.notify();
             });
             // A quit requested while the install ran is performed now, whether

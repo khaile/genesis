@@ -278,6 +278,7 @@ update:
   version_line: "Version %{version} (%{commit})"
   checking: "Checking for updates…"
   available: "Version %{version} is available."
+  managed_externally: "Version %{version} is available, but it cannot be installed automatically: %{reason}"
   update_now: "Update"
   updating: "Updating…"
   downloading: "Downloading update…"
