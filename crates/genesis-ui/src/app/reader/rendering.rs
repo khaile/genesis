@@ -4,7 +4,7 @@ use genesis_pdf::page_layout::{DEFAULT_ASPECT, PageLayout};
 use genesis_pdf::pdf::{MAX_RENDER_WIDTH, PageTone, RenderOutcome};
 use gpui_kit::{Context, Rgba, Window};
 
-use super::{READER_MIN_WIDTH, READER_PADDING};
+use super::{READER_MIN_WIDTH, READER_PADDING, trim_memory};
 use crate::app::{GenesisApp, PageSize, ReaderState, SidebarTab, View};
 use crate::theme;
 
@@ -233,7 +233,14 @@ impl GenesisApp {
                         reader.scroll_to_bottom_pending = false;
                         reader.scroll_handle.scroll_to_bottom();
                     }
-                    tracing::debug!(page, width, elapsed_ms, "rendered PDF tile");
+                    tracing::debug!(
+                        page,
+                        width,
+                        tile = tile.index,
+                        tiles = tile.count,
+                        elapsed_ms,
+                        "rendered PDF tile"
+                    );
                 }
                 self.request_visible_tiles(window);
             }
@@ -268,6 +275,11 @@ impl GenesisApp {
                     // The failed tile stays marked as requested, so it is not
                     // retried in a loop; "Try again" clears it.
                 }
+            }
+            RenderOutcome::Closed => {
+                // The worker has dropped the document and its tiles; now
+                // release whatever the allocators kept cached.
+                trim_memory();
             }
         }
         cx.notify();
@@ -340,14 +352,15 @@ mod tests {
 
     #[test]
     fn visible_tile_range_follows_the_scroll_offset() {
-        // Ten equal tiles: a 3200px-wide page fifteen times taller than wide.
+        // A 3200px-wide page 15 times taller than wide, split into tiles
+        // bounded by the bitmap budget.
         let layout = PageLayout::new(3200, 15.0);
-        assert_eq!(layout.tile_count(), 10);
+        assert_eq!(layout.tile_count(), 37);
 
-        // At the top, tiles 0 and 1 are visible.
-        assert_eq!(tile_range_for(&layout, 1000.0, 0.0, 200.0), (0, 1));
-        // Halfway down, tiles 5 and 6 are visible.
-        assert_eq!(tile_range_for(&layout, 1000.0, 536.0, 200.0), (5, 6));
+        // At the top, tiles 0 through 7 are visible.
+        assert_eq!(tile_range_for(&layout, 1000.0, 0.0, 200.0), (0, 7));
+        // Partway down, the tiles around that window are visible.
+        assert_eq!(tile_range_for(&layout, 1000.0, 536.0, 200.0), (18, 25));
         // Beyond the end, fall back to the first tiles.
         assert_eq!(tile_range_for(&layout, 1000.0, 5000.0, 200.0), (0, 1));
         assert_eq!(

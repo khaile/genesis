@@ -40,10 +40,14 @@ pub const MAX_RENDER_WIDTH: u32 = 3200;
 const SEARCH_CHUNK_PAGES: u32 = 4;
 /// Stop after this many matches so a common word cannot fill memory.
 const MAX_SEARCH_MATCHES: usize = 2000;
-/// Byte budget for cached page bitmaps. A full-width tile is tens of
-/// megabytes, so the cache is budgeted by bytes rather than entries. It holds
-/// a few tiles, so scrolling back through the visible region stays instant.
+/// Byte budget for cached page bitmaps. A full-width tile can reach the tile
+/// byte budget (16 MiB), so the cache is budgeted by bytes rather than entries.
+/// The viewport's tiles and a one-tile margin stay cached, so small scroll
+/// adjustments hit the cache while memory stays bounded.
 const BITMAP_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Extra tiles kept cached on each side of the visible range so scrolling back
+/// and forth near the viewport edge does not re-rasterize them.
+const VIEWPORT_CACHE_MARGIN_TILES: u32 = 1;
 /// Page text layers kept cached. Extracting text is slow, but each dense page
 /// can hold many glyphs, so the cache is bounded to a few recent pages.
 const TEXT_CACHE_PAGES: usize = 4;
@@ -185,6 +189,9 @@ pub enum RenderOutcome {
         /// Human-readable failure detail.
         message: String,
     },
+    /// The worker released the loaded document, its mapped file, and its
+    /// cached tiles.
+    Closed,
 }
 
 enum Command {
@@ -193,6 +200,8 @@ enum Command {
         path: PathBuf,
         generation: u64,
     },
+    /// Release the loaded document, its mapped file, and its cached tiles.
+    Close,
     Render {
         doc_id: String,
         generation: u64,
@@ -202,7 +211,8 @@ enum Command {
         tone: PageTone,
     },
     /// The tiles the UI currently wants. Queued renders outside it are
-    /// dropped instead of being rasterized for nothing.
+    /// dropped instead of being rasterized for nothing, and cached tiles
+    /// outside it are released.
     Viewport {
         doc_id: String,
         page: u32,
@@ -254,6 +264,12 @@ impl PdfRenderer {
             path,
             generation,
         });
+    }
+
+    /// Release the currently loaded document and all of its cached tiles.
+    /// The worker reports [`RenderOutcome::Closed`] once they are dropped.
+    pub fn close(&self) {
+        let _ = self.tx.send(Command::Close);
     }
 
     /// Rasterize one tile of one page at `width` pixels, toned for the theme.
@@ -372,6 +388,11 @@ fn worker_loop(
                     }
                 }
             }
+            Command::Close => {
+                current = None;
+                wanted = None;
+                let _ = events.send(RenderOutcome::Closed);
+            }
             Command::Viewport {
                 doc_id,
                 page,
@@ -380,6 +401,9 @@ fn worker_loop(
                 last,
                 tone,
             } => {
+                if let Some(doc) = current.as_mut().filter(|doc| doc.doc_id == doc_id) {
+                    doc.retain_viewport(page, width.clamp(64, MAX_RENDER_WIDTH), first, last, tone);
+                }
                 wanted = Some((doc_id, page, width, first, last, tone));
             }
             Command::Render {
@@ -817,6 +841,30 @@ impl LoadedDoc {
         self.artifact_order.push_back(page_index);
     }
 
+    /// Drop cached tiles outside the visible range (plus a small margin):
+    /// other pages, render widths, tones, or tiles far offscreen. The UI
+    /// keeps only the visible tiles too, so holding the rest here would pin
+    /// their bitmaps and GPU atlas textures after a scroll, page turn, zoom,
+    /// or theme switch.
+    fn retain_viewport(&mut self, page: u32, width: u32, first: u32, last: u32, tone: PageTone) {
+        let first = first.saturating_sub(VIEWPORT_CACHE_MARGIN_TILES);
+        let last = last.saturating_add(VIEWPORT_CACHE_MARGIN_TILES);
+        let mut dropped = 0;
+        self.bitmaps.retain(|key, tile| {
+            let keep =
+                key.0 == page && key.1 == width && key.3 == tone && key.2 >= first && key.2 <= last;
+            if !keep {
+                dropped += tile.bytes;
+            }
+            keep
+        });
+        if dropped > 0 {
+            self.bitmap_bytes -= dropped;
+            let bitmaps = &self.bitmaps;
+            self.cache_order.retain(|key| bitmaps.contains_key(key));
+        }
+    }
+
     /// Insert a rendered tile, evicting least recently used tiles while the
     /// cache is over budget.
     fn remember_bitmap(&mut self, key: TileKey, tile: CachedTile) {
@@ -1161,6 +1209,94 @@ mod tests {
         let mut pixels = vec![12, 200, 90, 255];
         PageTone::Natural.apply(&mut pixels, 1, &[]);
         assert_eq!(pixels, vec![12, 200, 90, 255]);
+    }
+
+    #[test]
+    fn drops_cached_tiles_the_viewport_cannot_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.pdf");
+        std::fs::write(&path, pdf_with_pages(2)).unwrap();
+        let mut doc = LoadedDoc::load("two", &path).unwrap();
+
+        // Seed tiles on two pages and several indices of the current page
+        // with tiny images; only the retained range plus its margin survives.
+        let mut add = |key: TileKey| {
+            let image = render_image_from_rgba_buffer(1, 1, vec![0, 0, 0, 255]).unwrap();
+            doc.remember_bitmap(key, CachedTile { image, bytes: 4 });
+        };
+        add((0, 100, 0, PageTone::Natural));
+        add((0, 100, 1, PageTone::Natural));
+        add((0, 100, 2, PageTone::Natural));
+        add((0, 100, 3, PageTone::Natural));
+        add((1, 100, 0, PageTone::Natural));
+        assert_eq!(doc.bitmaps.len(), 5);
+        assert_eq!(doc.bitmap_bytes, 20);
+
+        doc.retain_viewport(0, 100, 1, 1, PageTone::Natural);
+        assert_eq!(doc.bitmaps.len(), 3);
+        for index in [0, 1, 2] {
+            assert!(
+                doc.bitmaps
+                    .contains_key(&(0, 100, index, PageTone::Natural))
+            );
+        }
+        assert_eq!(doc.cache_order.len(), 3);
+        assert_eq!(doc.bitmap_bytes, 12);
+
+        // Changing width or tone drops the visible tile too.
+        doc.retain_viewport(0, 101, 1, 1, PageTone::Natural);
+        assert!(doc.bitmaps.is_empty());
+        assert_eq!(doc.bitmap_bytes, 0);
+        assert!(doc.cache_order.is_empty());
+
+        let recolor = PageTone::Recolor {
+            background: [28, 26, 23],
+            ink: [235, 229, 216],
+        };
+        let image = render_image_from_rgba_buffer(1, 1, vec![0, 0, 0, 255]).unwrap();
+        doc.remember_bitmap(
+            (0, 100, 1, PageTone::Natural),
+            CachedTile { image, bytes: 4 },
+        );
+        doc.retain_viewport(0, 100, 1, 1, recolor);
+        assert!(doc.bitmaps.is_empty());
+        assert_eq!(doc.bitmap_bytes, 0);
+    }
+
+    #[test]
+    fn closing_the_document_releases_it_for_later_renders() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiny.pdf");
+        std::fs::write(&path, tiny_pdf()).unwrap();
+
+        let (renderer, mut events) = PdfRenderer::start();
+        renderer.open("tiny", path, 1);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(matches!(
+            runtime.block_on(events.next()),
+            Some(RenderOutcome::Loaded { .. })
+        ));
+
+        renderer.close();
+        assert!(matches!(
+            runtime.block_on(events.next()),
+            Some(RenderOutcome::Closed)
+        ));
+        renderer.render("tiny", 1, 0, 100, 0, PageTone::Natural);
+        match runtime.block_on(events.next()) {
+            Some(RenderOutcome::Failed { page, message, .. }) => {
+                assert_eq!(page, Some(0));
+                assert!(
+                    message.contains("not open"),
+                    "unexpected failure: {message}"
+                );
+            }
+            Some(_) => panic!("a closed document should not render"),
+            None => panic!("worker ended without reporting the failure"),
+        }
     }
 
     #[test]

@@ -5,6 +5,9 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+[profile.dev.package.libmimalloc-sys]
+opt-level = 3
+
 [profile.release]
 opt-level = 3 # level 3 would speed rasterization
 lto = "thin" # "thin" is a good balance

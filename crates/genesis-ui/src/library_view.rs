@@ -124,6 +124,9 @@ pub(crate) struct LibraryView {
     covers: HashMap<String, Arc<RenderImage>>,
     /// Covers requested from the worker and not delivered yet.
     requested: HashSet<String>,
+    /// Whether the library is on screen. The reader hides it, and covers are
+    /// released and not requested again until it is shown.
+    visible: bool,
 }
 
 impl LibraryView {
@@ -148,6 +151,7 @@ impl LibraryView {
             layout: LibraryLayout::default(),
             covers: HashMap::new(),
             requested: HashSet::new(),
+            visible: true,
         }
     }
 
@@ -241,6 +245,24 @@ impl LibraryView {
         self.covers.get(document_id)
     }
 
+    /// Show or hide the library. Hiding it (the reader is open) releases every
+    /// cover image and ignores thumbnails still in flight, so they do not stay
+    /// resident (CPU and GPU) behind the page. Showing it again requests the
+    /// visible covers anew.
+    pub(crate) fn set_visible(&mut self, visible: bool) {
+        if self.visible == visible {
+            return;
+        }
+
+        self.visible = visible;
+        if visible {
+            self.sync_covers();
+        } else {
+            self.covers.clear();
+            self.requested.clear();
+        }
+    }
+
     /// Apply the title search, returning to the first page.
     pub(crate) fn set_query(&mut self, query: &str) {
         self.query = query.to_string();
@@ -305,7 +327,7 @@ impl LibraryView {
 
     /// Keep a finished cover when its document is still on the visible page.
     pub(crate) fn accept_cover(&mut self, thumbnail: Thumbnail) -> bool {
-        if !self.is_visible(&thumbnail.document_id) {
+        if !self.visible || !self.is_visible(&thumbnail.document_id) {
             return false;
         }
         self.requested.remove(&thumbnail.document_id);
@@ -326,6 +348,9 @@ impl LibraryView {
 
     /// Drop covers for rows that left the page, then request the missing ones.
     fn sync_covers(&mut self) {
+        if !self.visible {
+            return;
+        }
         let (start, end) = self.page_bounds();
         let visible: HashSet<&str> = self.rows[start..end]
             .iter()
@@ -526,6 +551,70 @@ mod tests {
         assert_eq!(view.page(), 0);
         assert_eq!(view.page_bounds(), (0, 10));
         assert_eq!(covers.requests.borrow().len(), 35);
+    }
+
+    #[test]
+    fn hiding_the_library_drops_covers_and_ignores_thumbnails_in_flight() {
+        let (mut view, covers) = view(&["Book 0", "Book 1"]);
+        let image = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(1, 1),
+        )]));
+        assert!(view.accept_cover(Thumbnail {
+            document_id: "book-0".into(),
+            image,
+        }));
+        assert!(view.cover("book-0").is_some());
+
+        // Opening the reader hides the library; its covers are released.
+        view.set_visible(false);
+        assert!(view.cover("book-0").is_none());
+
+        // A thumbnail that finishes while the reader is open is dropped, not
+        // stored behind the page.
+        let image = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(1, 1),
+        )]));
+        assert!(!view.accept_cover(Thumbnail {
+            document_id: "book-0".into(),
+            image,
+        }));
+        assert!(view.cover("book-0").is_none());
+
+        // Returning to the library requests the visible covers again.
+        view.set_visible(true);
+        assert!(view.cover("book-0").is_none());
+        assert!(
+            covers
+                .requests
+                .borrow()
+                .iter()
+                .filter(|id| id.as_str() == "book-0")
+                .count()
+                >= 2
+        );
+    }
+
+    #[test]
+    fn reloading_while_hidden_defers_cover_requests_until_shown() {
+        let titles: Vec<String> = (0..25).map(|index| format!("Book {index}")).collect();
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let (mut view, covers) = view(&titles);
+        assert!(view.change_page(1));
+        let before = covers.requests.borrow().len();
+
+        view.set_visible(false);
+        view.reload_at_first_page();
+        assert_eq!(covers.requests.borrow().len(), before);
+
+        view.set_visible(true);
+        let requests = covers.requests.borrow();
+        let after = &requests[before..];
+        assert_eq!(after.len(), 10);
+        assert!(after.iter().all(|id| {
+            id.strip_prefix("book-")
+                .and_then(|number| number.parse::<usize>().ok())
+                .is_some_and(|number| number < 10)
+        }));
     }
 
     #[test]
