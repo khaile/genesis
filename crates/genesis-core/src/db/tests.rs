@@ -85,6 +85,43 @@ fn deleted_objects_persist_until_cleared() {
 }
 
 #[test]
+fn removal_does_not_tombstone_a_key_another_live_document_owns() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "s3:test/books";
+    let mut keeper = sample_document("keeper");
+    keeper.remote_key = Some("pdfs/a.pdf".to_string());
+    keeper.bucket = Some(scope.to_string());
+    db.upsert_document(&keeper).unwrap();
+
+    let mut doomed = sample_document("doomed");
+    doomed.remote_key = Some("pdfs/b.pdf".to_string());
+    doomed.bucket = Some(scope.to_string());
+    db.upsert_document(&doomed).unwrap();
+
+    // The move is journaled but has not touched the bucket yet, so the wanted
+    // key still names the keeper's object.
+    db.rename_document_and_queue(&doomed.id, "a", "a.pdf", Some("pdfs/a.pdf"))
+        .unwrap();
+    assert_eq!(
+        db.pending_rename(&doomed.id).unwrap(),
+        Some(("pdfs/b.pdf".to_string(), "pdfs/a.pdf".to_string()))
+    );
+
+    let removed = db
+        .remove_document_and_mark_deleted(&doomed.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.keys, vec!["pdfs/b.pdf".to_string()]);
+    assert_eq!(
+        db.deleted_objects(scope).unwrap(),
+        vec!["pdfs/b.pdf".to_string()]
+    );
+    let keeper_after = db.get_document(&keeper.id).unwrap().unwrap();
+    assert_eq!(keeper_after.remote_key.as_deref(), Some("pdfs/a.pdf"));
+    assert!(db.pending_rename(&doomed.id).unwrap().is_none());
+}
+
+#[test]
 fn renaming_updates_the_document_and_tracks_the_bucket_move() {
     let db = Db::open_in_memory().unwrap();
     let mut document = sample_document("abc");

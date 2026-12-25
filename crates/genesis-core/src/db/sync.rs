@@ -65,6 +65,10 @@ impl Db {
     /// Remove a document and mark every bucket key it may occupy as deleted in
     /// the same transaction. The caller deletes local files and requests the
     /// remote deletions after the commit; a crash leaves retryable markers.
+    ///
+    /// A pending rename names the key the document wants, which can already
+    /// belong to another live document. That key is not this document's object,
+    /// so it is left alone.
     pub(crate) fn remove_document_and_mark_deleted(
         &self,
         id: &str,
@@ -101,6 +105,26 @@ impl Db {
 
         let now = now_unix();
         let scope = document.bucket.clone().unwrap_or_default();
+        // A pending rename can name a key another live document already owns.
+        // That object is not this document's, so deleting it would leave the
+        // survivor pointing at nothing. The row being removed is still present
+        // and is excluded by id, so its own remote key is still tombstoned.
+        let mut owned_by_self = Vec::with_capacity(keys.len());
+        for key in keys {
+            let taken = tx
+                .query_row(
+                    "SELECT 1 FROM documents
+                     WHERE remote_key = ?1 AND bucket = ?2 AND id != ?3
+                     LIMIT 1",
+                    params![key, scope, id],
+                    |_| Ok(1i32),
+                )
+                .optional()?;
+            if taken.is_none() {
+                owned_by_self.push(key);
+            }
+        }
+        let keys = owned_by_self;
         for key in &keys {
             tx.execute(
                 "INSERT INTO deleted_objects (bucket, object_key, deleted_at)
