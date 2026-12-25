@@ -16,8 +16,11 @@ use crate::app::{BuildInfo, StatusKind};
 use crate::theme;
 
 mod install;
+mod quit;
 
 use install::{Relaunch, install_update};
+pub(crate) use quit::{QUIT_GATE, QuitGate};
+pub use quit::{QuitWhen, request_quit};
 
 /// Preference key for "update automatically".
 const KEY_AUTO_UPDATE: &str = "update.auto_update";
@@ -137,6 +140,9 @@ pub(crate) struct UpdateController {
     status: UpdateStatus,
     /// Bytes downloaded and the total size, while an update installs.
     progress: Option<(u64, Option<u64>)>,
+    /// The gate that defers quits while this controller installs an update.
+    /// The app shares the process-wide [`QUIT_GATE`]; tests pass their own.
+    gate: &'static QuitGate,
 }
 
 impl UpdateController {
@@ -146,6 +152,16 @@ impl UpdateController {
 
     /// Build a controller over a specific source. Tests pass a fake.
     fn with_source(build: BuildInfo, source: Arc<dyn UpdateSource>) -> Self {
+        Self::with_source_and_gate(build, source, &QUIT_GATE)
+    }
+
+    /// Build a controller over a specific source and quit gate. Tests pass a
+    /// fake source and their own gate so they never share install state.
+    fn with_source_and_gate(
+        build: BuildInfo,
+        source: Arc<dyn UpdateSource>,
+        gate: &'static QuitGate,
+    ) -> Self {
         Self {
             version: build.version,
             commit: build.commit,
@@ -153,6 +169,7 @@ impl UpdateController {
             source,
             status: UpdateStatus::Idle,
             progress: None,
+            gate,
         }
     }
 
@@ -296,6 +313,13 @@ impl UpdateController {
         let info = info.clone();
         let version = info.version.clone();
         let source = self.source.clone();
+        let gate = self.gate;
+        // Close the quit gate before the status flips to `Updating`, and keep
+        // it closed until the install task has finished: ⌘Q and closing the
+        // last window then wait for the install instead of terminating the
+        // process mid-install. The guard is dropped on success, on failure and
+        // while unwinding from a panic.
+        let guard = gate.guard();
         self.status = UpdateStatus::Updating;
         cx.emit(UpdateEvent::Toast {
             message: t!("update.downloading_version", version = version.to_string())
@@ -322,8 +346,17 @@ impl UpdateController {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { source.install(&info, progress_tx) })
+                .spawn(async move {
+                    // Hold the install scope inside the background task, so it
+                    // is released however the install ends — including a panic
+                    // unwinding on the background thread.
+                    let _guard = guard;
+                    source.install(&info, progress_tx)
+                })
                 .await;
+            // The install is over, successfully or not: the guard was dropped
+            // as the background task ended, so the quit gate is open again and
+            // any deferred quit can run below.
             let _ = this.update(cx, |this, cx| {
                 this.progress = None;
                 this.status = match result {
@@ -360,6 +393,14 @@ impl UpdateController {
                 };
                 cx.notify();
             });
+            // A quit requested while the install ran is performed now, whether
+            // the install succeeded or failed. `cx` (not the entity) carries
+            // it out, so the quit also happens when the last window closed and
+            // released the controller while the install was running.
+            if gate.take_deferred_quit() {
+                tracing::info!("performing the quit deferred by the update install");
+                cx.update(|cx| cx.quit());
+            }
         })
         .detach();
     }

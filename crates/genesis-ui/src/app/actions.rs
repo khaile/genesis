@@ -3,15 +3,16 @@
 use super::{
     About, BackToLibrary, CheckForUpdates, CopySelection, ExplainSelection, Find, FirstPage,
     GenesisApp, LastPage, NextPage, OpenFile, OpenSettings, PrevPage, Quit, ScrollDown, ScrollUp,
-    SettingsTab, SidebarTab, SyncNow, ToggleBookmark, ToggleBookmarksPanel, ToggleContentsPanel,
-    ToggleFullscreen, Undo, ZoomIn, ZoomOut, ZoomReset,
+    SettingsTab, SidebarTab, StatusKind, SyncNow, ToggleBookmark, ToggleBookmarksPanel,
+    ToggleContentsPanel, ToggleFullscreen, Undo, ZoomIn, ZoomOut, ZoomReset,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Bounds, Context, TitlebarOptions, Window, WindowBounds, WindowKind, WindowOptions, px, size,
 };
+use rust_i18n::t;
 
-use crate::update::{AboutView, CheckNotice, UpdateAction};
+use crate::update::{AboutView, CheckNotice, QuitWhen, UpdateAction, request_quit};
 
 impl GenesisApp {
     pub(super) fn handle_copy_selection(
@@ -277,6 +278,18 @@ impl GenesisApp {
     }
 
     pub(super) fn handle_quit(&mut self, _: &Quit, _window: &mut Window, cx: &mut Context<Self>) {
-        cx.quit();
+        match request_quit() {
+            QuitWhen::Now => cx.quit(),
+            // An update install is running and must not be interrupted: the
+            // request is remembered, and the update controller quits as soon
+            // as the install ends (successfully or not). Say why the app is
+            // not closing yet.
+            QuitWhen::AfterInstall => self.show_toast(
+                t!("update.finishing_before_quit").into_owned(),
+                StatusKind::Info,
+                None,
+                cx,
+            ),
+        }
     }
 }

@@ -256,6 +256,216 @@ fn a_failed_bundle_swap_leaves_the_installed_app_in_place() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(target_os = "macos")]
+fn assert_bundle_contents(bundle: &Path, expected: &[u8]) {
+    assert_eq!(
+        fs::read(bundle.join("Contents/MacOS/genesis"))
+            .unwrap()
+            .as_slice(),
+        expected,
+        "unexpected contents at {}",
+        bundle.display()
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn write_bundle(bundle: &Path, contents: &[u8]) {
+    fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+    fs::write(bundle.join("Contents/MacOS/genesis"), contents).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn recovery_dir(tag: &str) -> (PathBuf, PathBuf) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "genesis-recovery-{tag}-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let bundle = root.join("Genesis.app");
+    (root, bundle)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unsupported_swap_falls_back_to_a_move_aside_install() {
+    // ENOTSUP and EXDEV are the errors that mean RENAME_SWAP cannot be used.
+    for code in [45, 18] {
+        let (root, bundle, stage) = swap_fixture(&format!("fallback-{code}")).unwrap();
+
+        let previous = replace_app_bundle(&bundle, &stage, |_, _| {
+            Err(std::io::Error::from_raw_os_error(code))
+        })
+        .unwrap();
+
+        assert_eq!(previous, fallback_backup_path(&bundle));
+        assert_bundle_contents(&bundle, b"new app");
+        assert_bundle_contents(&previous, b"old app");
+        assert!(!stage.exists());
+        assert!(!fallback_tmp_path(&bundle).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_swap_error_other_than_unsupported_leaves_the_bundle_in_place() {
+    let (root, bundle, stage) = swap_fixture("swap-error").unwrap();
+
+    let result = replace_app_bundle(&bundle, &stage, |_, _| {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    });
+
+    assert!(result.is_err());
+    assert_bundle_contents(&bundle, b"old app");
+    assert_bundle_contents(&stage, b"new app");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_failed_move_aside_fallback_keeps_the_original_bundle() {
+    use std::cell::Cell;
+
+    for fail_on in [1, 2, 3] {
+        let (root, bundle, stage) = swap_fixture(&format!("fallback-fail-{fail_on}")).unwrap();
+        let calls = Cell::new(0);
+
+        let result = fallback_swap_app_bundle_with(&bundle, &stage, |from, to| {
+            calls.set(calls.get() + 1);
+            if calls.get() == fail_on {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            fs::rename(from, to)
+        });
+
+        assert!(
+            result.is_err(),
+            "failure at rename {fail_on} must be reported"
+        );
+        assert_bundle_contents(&bundle, b"old app");
+        assert!(!fallback_backup_path(&bundle).exists());
+        assert!(!fallback_tmp_path(&bundle).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recovery_restores_the_previous_bundle_when_the_installed_path_is_missing() {
+    let (root, bundle) = recovery_dir("backup");
+    let backup = fallback_backup_path(&bundle);
+    write_bundle(&backup, b"old app");
+
+    recover_interrupted_install(&bundle).unwrap();
+
+    assert_bundle_contents(&bundle, b"old app");
+    assert!(!backup.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recovery_finishes_the_install_from_tmp_when_crash_hit_the_window() {
+    let (root, bundle) = recovery_dir("tmp");
+    let tmp = fallback_tmp_path(&bundle);
+    let backup = fallback_backup_path(&bundle);
+    write_bundle(&tmp, b"new app");
+    write_bundle(&backup, b"old app");
+
+    recover_interrupted_install(&bundle).unwrap();
+
+    assert_bundle_contents(&bundle, b"new app");
+    assert!(!tmp.exists());
+    assert!(!backup.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recovery_clears_leftovers_beside_an_intact_bundle() {
+    let (root, bundle) = recovery_dir("intact");
+    let tmp = fallback_tmp_path(&bundle);
+    let backup = fallback_backup_path(&bundle);
+    write_bundle(&bundle, b"installed app");
+    write_bundle(&tmp, b"new app");
+    write_bundle(&backup, b"old app");
+
+    recover_interrupted_install(&bundle).unwrap();
+
+    assert_bundle_contents(&bundle, b"installed app");
+    assert!(!tmp.exists());
+    assert!(!backup.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recovery_is_a_no_op_when_nothing_was_left_behind() {
+    let (root, bundle) = recovery_dir("empty");
+
+    recover_interrupted_install(&bundle).unwrap();
+
+    assert!(!bundle.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_recovered_newer_bundle_is_not_replaced_by_a_stale_download() {
+    let dir = test_dir("recover-stale");
+    let bundle = dir.join("Genesis.app");
+    let extracted = dir.join("extracted");
+    let new_app = fake_app_bundle(&extracted, "Genesis.app", "0.1.17");
+    let backup = fallback_backup_path(&bundle);
+    let installed = fake_app_bundle(&dir, ".genesis-backup.app", "0.1.18");
+    assert_eq!(installed, backup);
+
+    let result = install_app_bundle(&bundle, &new_app, &Version::parse("0.1.17").unwrap());
+
+    assert_eq!(result.unwrap(), Version::parse("0.1.18").unwrap());
+    assert_eq!(
+        fs::read(bundle.join("Contents/MacOS/genesis")).unwrap(),
+        b"genesis 0.1.18\n"
+    );
+    assert!(!backup.exists());
+    assert_eq!(leftover_staging_dirs(&dir), Vec::<String>::new());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn install_recovers_a_bundle_left_in_tmp_before_installing() {
+    let dir = test_dir("recover-install");
+    let bundle = dir.join("Genesis.app");
+    let extracted = dir.join("extracted");
+    let new_app = fake_app_bundle(&extracted, "Genesis.app", "0.1.17");
+    let tmp = fallback_tmp_path(&bundle);
+    let backup = fallback_backup_path(&bundle);
+    // Simulate a crash inside the fallback window: the previous bundle was
+    // moved to backup and the new one to tmp, but tmp never reached bundle.
+    let recovered = fake_app_bundle(&dir, ".genesis-update-tmp.app", "0.1.16");
+    assert_eq!(recovered, tmp);
+    write_bundle(&backup, b"genesis 0.1.15\n");
+
+    let result = install_app_bundle(&bundle, &new_app, &Version::parse("0.1.17").unwrap());
+
+    assert_eq!(result.unwrap(), Version::parse("0.1.17").unwrap());
+    assert_eq!(
+        fs::read(bundle.join("Contents/MacOS/genesis")).unwrap(),
+        b"genesis 0.1.17\n"
+    );
+    assert!(!tmp.exists());
+    assert!(!backup.exists());
+    assert_eq!(leftover_staging_dirs(&dir), Vec::<String>::new());
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn cargo_builds_are_not_overwritten_in_place() {
     assert!(is_cargo_build(Path::new("/repo/target/debug/genesis")));
@@ -354,6 +564,9 @@ struct FakeSource {
     install_error: Mutex<Option<String>>,
     checks: AtomicUsize,
     installs: AtomicUsize,
+    /// Run at the start of `install`, standing in for the user asking to quit
+    /// while the install runs.
+    during_install: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl FakeSource {
@@ -375,6 +588,23 @@ impl FakeSource {
             ..Self::with_release("0.2.0")
         }
     }
+
+    /// A source whose install asks `gate` to quit while it runs, recording
+    /// the answer the gate gave.
+    fn asking_to_quit_during_install(
+        version: &str,
+        gate: &'static QuitGate,
+    ) -> (Self, Arc<Mutex<Option<QuitWhen>>>) {
+        let answer = Arc::new(Mutex::new(None));
+        let recorded = answer.clone();
+        let source = Self {
+            during_install: Mutex::new(Some(Box::new(move || {
+                *recorded.lock().unwrap() = Some(gate.request_quit());
+            }))),
+            ..Self::with_release(version)
+        };
+        (source, answer)
+    }
 }
 
 impl UpdateSource for FakeSource {
@@ -385,6 +615,9 @@ impl UpdateSource for FakeSource {
 
     fn install(&self, _info: &UpdateInfo, progress: Progress) -> Result<Relaunch> {
         self.installs.fetch_add(1, Ordering::SeqCst);
+        if let Some(during) = self.during_install.lock().unwrap().as_ref() {
+            during();
+        }
         if let Some(error) = self.install_error.lock().unwrap().as_deref() {
             return Err(anyhow!(error.to_string()));
         }
@@ -401,16 +634,29 @@ fn update_controller(
     cx: &mut TestAppContext,
     source: &Arc<FakeSource>,
 ) -> Entity<UpdateController> {
+    // Every controller gets its own gate so parallel tests never share
+    // install state. A test that inspects the gate uses
+    // `update_controller_with_gate` instead.
+    update_controller_with_gate(cx, source, Box::leak(Box::new(QuitGate::new()))).0
+}
+
+fn update_controller_with_gate(
+    cx: &mut TestAppContext,
+    source: &Arc<FakeSource>,
+    gate: &'static QuitGate,
+) -> (Entity<UpdateController>, &'static QuitGate) {
     let source: Arc<dyn UpdateSource> = source.clone();
-    cx.new(move |_| {
-        UpdateController::with_source(
+    let controller = cx.new(move |_| {
+        UpdateController::with_source_and_gate(
             BuildInfo {
                 version: "0.1.0",
                 commit: "test",
             },
             source,
+            gate,
         )
-    })
+    });
+    (controller, gate)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -907,5 +1153,537 @@ fn concurrent_installs_never_leave_the_older_bundle_installed() {
         );
         assert_eq!(leftover_staging_dirs(&dir), Vec::<String>::new());
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quit gate: a quit requested while an update install runs waits until the
+// install finishes (CR-D-21).
+// ---------------------------------------------------------------------------
+
+fn leaked_gate() -> &'static QuitGate {
+    Box::leak(Box::new(QuitGate::new()))
+}
+
+#[test]
+fn a_quit_with_no_install_runs_immediately() {
+    let gate = leaked_gate();
+    assert!(!gate.install_in_progress());
+    assert_eq!(gate.request_quit(), QuitWhen::Now);
+    assert!(
+        !gate.take_deferred_quit(),
+        "an immediate quit leaves nothing deferred"
+    );
+}
+
+#[test]
+fn a_quit_during_an_install_waits_for_the_install_to_end() {
+    let gate = leaked_gate();
+    let guard = gate.guard();
+    assert!(gate.install_in_progress());
+
+    assert_eq!(gate.request_quit(), QuitWhen::AfterInstall);
+    assert!(
+        !gate.take_deferred_quit(),
+        "the quit must not run while the install is still running"
+    );
+
+    drop(guard);
+    assert!(!gate.install_in_progress());
+    assert!(
+        gate.take_deferred_quit(),
+        "the deferred quit runs once the install ends"
+    );
+    assert!(
+        !gate.take_deferred_quit(),
+        "the deferred quit runs only once"
+    );
+}
+
+#[test]
+fn nested_install_scopes_only_reopen_the_gate_when_the_last_one_ends() {
+    let gate = leaked_gate();
+    // The update controller holds one scope around the whole install and
+    // install_payload holds another around the bundle swap.
+    let controller = gate.guard();
+    let payload = gate.guard();
+    assert_eq!(gate.request_quit(), QuitWhen::AfterInstall);
+
+    drop(payload);
+    assert!(
+        gate.install_in_progress(),
+        "the controller's scope is still open"
+    );
+    assert!(!gate.take_deferred_quit());
+
+    drop(controller);
+    assert!(!gate.install_in_progress());
+    assert!(gate.take_deferred_quit());
+}
+
+#[test]
+fn a_failed_install_reopens_the_gate_and_still_quits() {
+    let gate = leaked_gate();
+    let install = || -> Result<(), &'static str> {
+        let _guard = gate.guard();
+        assert_eq!(gate.request_quit(), QuitWhen::AfterInstall);
+        Err("disk full")
+    };
+
+    assert_eq!(install(), Err("disk full"));
+    assert!(
+        !gate.install_in_progress(),
+        "an error must not leave the gate closed"
+    );
+    assert!(
+        gate.take_deferred_quit(),
+        "the deferred quit must still run after a failed install"
+    );
+}
+
+#[test]
+fn a_panicking_install_reopens_the_gate_and_still_quits() {
+    let gate = leaked_gate();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = gate.guard();
+        assert_eq!(gate.request_quit(), QuitWhen::AfterInstall);
+        panic!("install blew up");
+    }));
+
+    assert!(outcome.is_err());
+    assert!(
+        !gate.install_in_progress(),
+        "the guard must release while unwinding"
+    );
+    assert!(
+        gate.take_deferred_quit(),
+        "a pending quit must still run after a panic"
+    );
+}
+
+#[test]
+fn a_quit_after_the_install_ended_runs_immediately_and_consumes_the_request() {
+    let gate = leaked_gate();
+    let guard = gate.guard();
+    assert_eq!(gate.request_quit(), QuitWhen::AfterInstall);
+    drop(guard);
+
+    // The user asks to quit again before the deferred quit is taken: it runs
+    // immediately, and the finished install's end must not quit a second time.
+    assert_eq!(gate.request_quit(), QuitWhen::Now);
+    assert!(!gate.take_deferred_quit());
+}
+
+#[gpui_kit::test]
+fn a_quit_requested_during_an_install_is_performed_when_the_install_finishes(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let gate = leaked_gate();
+    let (source, answer) = FakeSource::asking_to_quit_during_install("0.2.0", gate);
+    let source = Arc::new(source);
+    let (controller, _) = update_controller_with_gate(cx, &source, gate);
+    let _toasts = record_toasts(&controller, cx);
+
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Toast, true, cx)
+    });
+    cx.run_until_parked();
+
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *answer.lock().unwrap(),
+        Some(QuitWhen::AfterInstall),
+        "a quit during the install must be deferred, not carried out"
+    );
+    assert!(
+        !gate.install_in_progress(),
+        "the install scope must end with the install"
+    );
+    assert!(
+        !gate.take_deferred_quit(),
+        "the controller must have taken the deferred quit and performed it"
+    );
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::Ready { .. }));
+    });
+}
+
+/// Closing the last window drops the `GenesisApp` and with it the
+/// `UpdateController` while its detached install task is still running. The
+/// task keeps only a weak entity and the `AsyncApp`, so it must still finish
+/// the install and take the deferred quit.
+#[gpui_kit::test]
+fn a_quit_requested_during_an_install_runs_after_the_controller_is_gone(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let gate = leaked_gate();
+    let (source, answer) = FakeSource::asking_to_quit_during_install("0.2.0", gate);
+    let source = Arc::new(source);
+    let (controller, _) = update_controller_with_gate(cx, &source, gate);
+    let _toasts = record_toasts(&controller, cx);
+
+    // Make the update available first, then start the install synchronously:
+    // `install` takes the quit gate and spawns the detached install task.
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, false, cx)
+    });
+    cx.run_until_parked();
+    controller.update(cx, |controller, cx| controller.install(cx));
+
+    let weak = controller.downgrade();
+    drop(controller);
+    assert!(
+        weak.upgrade().is_none(),
+        "the controller entity must be released with the last window"
+    );
+    cx.run_until_parked();
+
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *answer.lock().unwrap(),
+        Some(QuitWhen::AfterInstall),
+        "the install must still have asked to quit while it ran"
+    );
+    assert!(
+        !gate.install_in_progress(),
+        "the install scope must end even after the controller is dropped"
+    );
+    assert!(
+        !gate.take_deferred_quit(),
+        "the detached install task must still take and perform the deferred quit"
+    );
+}
+
+#[gpui_kit::test]
+fn a_quit_requested_during_a_failed_install_is_still_performed(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let gate = leaked_gate();
+    let (source, answer) = FakeSource::asking_to_quit_during_install("0.2.0", gate);
+    *source.install_error.lock().unwrap() = Some("disk full".into());
+    let source = Arc::new(source);
+    let (controller, _) = update_controller_with_gate(cx, &source, gate);
+    let _toasts = record_toasts(&controller, cx);
+
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Toast, true, cx)
+    });
+    cx.run_until_parked();
+
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    assert_eq!(*answer.lock().unwrap(), Some(QuitWhen::AfterInstall));
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::Error));
+    });
+    assert!(
+        !gate.install_in_progress(),
+        "a failed install must not leave the gate closed"
+    );
+    assert!(
+        !gate.take_deferred_quit(),
+        "the deferred quit must have been performed after the failure"
+    );
+}
+
+#[gpui_kit::test]
+fn an_install_without_a_quit_request_leaves_nothing_pending(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let gate = leaked_gate();
+    let source = Arc::new(FakeSource::with_release("0.2.0"));
+    let (controller, _) = update_controller_with_gate(cx, &source, gate);
+    let _toasts = record_toasts(&controller, cx);
+
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, true, cx)
+    });
+    cx.run_until_parked();
+
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    assert!(!gate.install_in_progress());
+    assert!(!gate.take_deferred_quit());
+}
+
+/// The payload install holds its own install scope. When it fails early the
+/// scope must still be released, or every later quit would be deferred.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_failed_payload_install_releases_the_quit_gate() {
+    let dir = test_dir("payload-gate");
+    // An empty directory is not an extracted app archive, so install_payload
+    // fails early (and, on a cargo build, cannot install over itself anyway).
+    let result = install_payload(&dir, &Version::parse("9.9.9").unwrap());
+    assert!(result.is_err());
+    assert!(
+        !QUIT_GATE.install_in_progress(),
+        "a failed install_payload must release the quit gate"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// CR-D-21: killing the install process at every step must leave a valid app
+// bundle at the installed path (the old one or the new one).
+//
+// The install runs in a child process (this test binary, re-executed for the
+// ignored `cr_d_21_install_child` test). Test-only pause points in `install.rs`
+// (`kill_point`) announce each step and block, and the parent sends SIGKILL
+// there — the same abrupt death macOS `terminate:` causes, but deterministic.
+// The parent then inspects the installed path.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+const CR_D_21_CHILD_TEST: &str = "update::tests::cr_d_21_install_child";
+
+/// Child side of the kill harness. Does nothing unless spawned by the tests
+/// below with a fixture root; runs the real `install_app_bundle` against the
+/// fixture bundle and payload. A configured kill point makes the install pause
+/// until the parent kills this process.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "child process of the CR-D-21 kill-at-every-step test"]
+fn cr_d_21_install_child() {
+    let root = std::env::var_os("GENESIS_CR_D_21_CHILD_ROOT")
+        .expect("GENESIS_CR_D_21_CHILD_ROOT must be set by the CR-D-21 kill harness");
+    let root = PathBuf::from(root);
+    let bundle = root.join("Genesis.app");
+    let new_app = root.join("payload").join("Genesis.app");
+    let target = Version::parse("0.2.0").unwrap();
+    let result = install_app_bundle(&bundle, &new_app, &target);
+    fs::write(root.join("child-result.txt"), format!("{result:?}")).unwrap();
+    assert!(
+        result.is_ok(),
+        "the control install must succeed: {result:?}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstalledApp {
+    Previous,
+    New,
+    Missing,
+}
+
+#[cfg(target_os = "macos")]
+struct KillFixture {
+    root: PathBuf,
+    bundle: PathBuf,
+    kill_dir: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl KillFixture {
+    fn new(tag: &str) -> Self {
+        let root = test_dir(&format!("cr-d-21-kill-{tag}"));
+        let bundle = fake_app_bundle(&root, "Genesis.app", "0.1.17");
+        fake_app_bundle(&root.join("payload"), "Genesis.app", "0.2.0");
+        let kill_dir = root.join("kill");
+        fs::create_dir_all(&kill_dir).unwrap();
+        Self {
+            root,
+            bundle,
+            kill_dir,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cr_d_21_child_command(fixture: &KillFixture) -> std::process::Command {
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", CR_D_21_CHILD_TEST, "--ignored", "--nocapture"])
+        .env("GENESIS_CR_D_21_CHILD_ROOT", &fixture.root)
+        .env("GENESIS_TEST_CR_D_21_KILL_DIR", &fixture.kill_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// Spawn the child install, wait for `point` to be reached, send SIGKILL, and
+/// assert that the process really died from that signal. Returns its stderr
+/// for diagnostics.
+#[cfg(target_os = "macos")]
+fn kill_child_at(fixture: &KillFixture, point: &str, force_fallback: bool) -> String {
+    use std::io::Read as _;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::time::{Duration, Instant};
+
+    let mut command = cr_d_21_child_command(fixture);
+    command.env("GENESIS_TEST_CR_D_21_KILL_AT", point);
+    if force_fallback {
+        command.env("GENESIS_TEST_CR_D_21_FORCE_FALLBACK", "1");
+    }
+    let mut child = command.spawn().expect("spawn the CR-D-21 child install");
+    let marker = fixture.kill_dir.join(format!("reached-{point}"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if marker.exists() {
+            break;
+        }
+        if let Some(status) = child.try_wait().expect("wait on the CR-D-21 child") {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            panic!("the install exited ({status}) before reaching {point}: {stderr}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the install to reach {point}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.kill().expect("send SIGKILL to the CR-D-21 child");
+    let output = child.wait_with_output().expect("collect the killed child");
+    assert_eq!(
+        output.status.signal(),
+        Some(9),
+        "the install must die from SIGKILL at {point}; status={:?}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// What a complete app bundle holds at the installed path, or `Missing` when
+/// nothing is there. Any other contents are a corrupt bundle and fail.
+#[cfg(target_os = "macos")]
+fn installed_app(bundle: &Path) -> InstalledApp {
+    match fs::read(bundle.join("Contents/MacOS/genesis")) {
+        Ok(contents) if contents == b"genesis 0.1.17\n" => InstalledApp::Previous,
+        Ok(contents) if contents == b"genesis 0.2.0\n" => InstalledApp::New,
+        Ok(other) => panic!(
+            "corrupt bundle contents at {}: {:?}",
+            bundle.display(),
+            String::from_utf8_lossy(&other)
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => InstalledApp::Missing,
+        Err(error) => panic!("could not read {}: {error}", bundle.display()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn assert_installed_bundle(bundle: &Path, expected: InstalledApp) {
+    let installed = installed_app(bundle);
+    assert_eq!(
+        installed,
+        expected,
+        "unexpected state at the installed path {}",
+        bundle.display()
+    );
+    assert_ne!(
+        installed,
+        InstalledApp::Missing,
+        "no app bundle at the installed path {}",
+        bundle.display()
+    );
+    let version = installed_app_version(bundle)
+        .unwrap_or_else(|| panic!("{} has no readable Info.plist version", bundle.display()));
+    let wanted = match installed {
+        InstalledApp::Previous => "0.1.17",
+        InstalledApp::New => "0.2.0",
+        InstalledApp::Missing => unreachable!(),
+    };
+    assert_eq!(version, Version::parse(wanted).unwrap());
+    assert!(bundle.join("Contents/MacOS/genesis").is_file());
+}
+
+/// A control run: the same child install with no kill point completes and
+/// replaces the old bundle with the new one. This also proves the harness can
+/// drive the real install to completion.
+#[cfg(target_os = "macos")]
+#[test]
+fn cr_d_21_control_install_without_a_kill_installs_the_new_bundle() {
+    use std::time::{Duration, Instant};
+
+    let fixture = KillFixture::new("control");
+    let mut child = cr_d_21_child_command(&fixture)
+        .spawn()
+        .expect("spawn the CR-D-21 control install");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .expect("wait on the CR-D-21 control install")
+        {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the control install did not finish in time"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "the control install failed: {status}");
+    assert_installed_bundle(&fixture.bundle, InstalledApp::New);
+    assert_eq!(
+        leftover_staging_dirs(&fixture.root),
+        Vec::<String>::new(),
+        "a completed install must not leave staged or backup bundles behind"
+    );
+    let _ = fs::remove_dir_all(&fixture.root);
+}
+
+/// Kill the install at every step of the macOS sequence — staging, the atomic
+/// exchange, and cleanup of the previous bundle. After every kill a complete
+/// bundle must exist at the installed path: the previous bundle before the
+/// exchange, the new one after it, never nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn cr_d_21_killing_the_install_at_every_step_leaves_a_valid_bundle_installed() {
+    for (point, expected) in [
+        ("before-stage", InstalledApp::Previous),
+        ("staged", InstalledApp::Previous),
+        ("before-swap", InstalledApp::Previous),
+        ("after-swap", InstalledApp::New),
+        ("swapped", InstalledApp::New),
+        ("cleaned", InstalledApp::New),
+    ] {
+        let fixture = KillFixture::new(&format!("atomic-{point}"));
+        kill_child_at(&fixture, point, false);
+        assert_installed_bundle(&fixture.bundle, expected);
+        let _ = fs::remove_dir_all(&fixture.root);
+    }
+}
+
+/// Filesystems without `RENAME_SWAP` use the move-aside fallback. Killing
+/// between moving the installed bundle to the backup name and moving the
+/// staged bundle into place leaves the installed path missing; that window
+/// cannot be closed without an atomic exchange. Every other step keeps a
+/// valid bundle at the installed path. This test records the exact state at
+/// each fallback step, including that both complete bundles survive beside the
+/// missing path and that the next install's recovery restores the newer one.
+#[cfg(target_os = "macos")]
+#[test]
+fn cr_d_21_fallback_kill_at_every_step_documents_the_move_aside_window() {
+    for (point, expected) in [
+        ("staged", Some(InstalledApp::Previous)),
+        ("fallback-staged", Some(InstalledApp::Previous)),
+        ("fallback-moved-aside", None),
+        ("fallback-placed", Some(InstalledApp::New)),
+        ("swapped", Some(InstalledApp::New)),
+        ("cleaned", Some(InstalledApp::New)),
+    ] {
+        let fixture = KillFixture::new(&format!("fallback-{point}"));
+        kill_child_at(&fixture, point, true);
+        match expected {
+            Some(expected) => assert_installed_bundle(&fixture.bundle, expected),
+            None => {
+                assert_eq!(
+                    installed_app(&fixture.bundle),
+                    InstalledApp::Missing,
+                    "the fallback window leaves the installed path missing"
+                );
+                // Both complete bundles survive beside the installed path, and
+                // recovery on the next install restores the newest one.
+                assert_bundle_contents(&fallback_tmp_path(&fixture.bundle), b"genesis 0.2.0\n");
+                assert_bundle_contents(&fallback_backup_path(&fixture.bundle), b"genesis 0.1.17\n");
+                recover_interrupted_install(&fixture.bundle).unwrap();
+                assert_bundle_contents(&fixture.bundle, b"genesis 0.2.0\n");
+            }
+        }
+        let _ = fs::remove_dir_all(&fixture.root);
     }
 }
