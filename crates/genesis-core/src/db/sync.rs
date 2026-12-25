@@ -16,6 +16,12 @@ impl Db {
     /// bucket rename that finished concurrently cannot leave a stale source.
     /// Asking for the key the document already has while a move is in flight
     /// records the move back, so the newest name always wins.
+    ///
+    /// A document whose first upload has not recorded a key yet has no source
+    /// object. Its rename still journals the wanted key with an empty source;
+    /// whichever upload (or registration) records the key later binds the
+    /// entry to the object it wrote, or drops it if the object already carries
+    /// the wanted name.
     pub(crate) fn rename_document_and_queue(
         &self,
         id: &str,
@@ -44,6 +50,9 @@ impl Db {
             (Some(current), Some(desired)) => in_flight
                 .filter(|(old_key, new_key)| old_key == current && new_key != desired)
                 .map(|(_, new_key)| (new_key, desired.to_string())),
+            // No object exists yet: remember the wanted name until the first
+            // upload records which key it actually wrote.
+            (None, Some(desired)) => Some((String::new(), desired.to_string())),
             _ => None,
         };
 
@@ -100,8 +109,14 @@ impl Db {
             )
             .optional()?;
         if let Some((old_key, new_key)) = pending {
-            keys.push(old_key);
-            keys.push(new_key);
+            // An empty source is a rename recorded before the document had an
+            // object. Neither key names bytes of ours yet (the wanted key may
+            // even belong to another document), so only an in-flight upload
+            // can have a key to tombstone.
+            if !old_key.is_empty() {
+                keys.push(old_key);
+                keys.push(new_key);
+            }
         }
         let now = now_unix();
         let scope = document.bucket.clone().unwrap_or_default();
@@ -262,6 +277,9 @@ impl Db {
             params![scope, object_key, etag, size_bytes as i64, local_path, now],
         )?;
         tx.execute("DELETE FROM pending_uploads WHERE document_id = ?1", [id])?;
+        // A rename that landed while the upload was streaming waits in the
+        // journal with no source object. The uploaded key is that source now.
+        bind_pending_rename(&tx, id, object_key)?;
         tx.commit()?;
         Ok(true)
     }
@@ -470,7 +488,10 @@ impl Db {
         Ok(())
     }
 
-    /// A document's queued rename as `(old key, new key)`, if any.
+    /// A document's queued rename as `(old key, new key)`, if any. An empty
+    /// old key is an intent recorded before the document had an object; the
+    /// upload that records its first key binds the entry (see
+    /// [`bind_pending_rename`]).
     pub fn pending_rename(&self, document_id: &str) -> Result<Option<(String, String)>> {
         let conn = self.lock();
         let mut stmt =
@@ -480,19 +501,58 @@ impl Db {
             .optional()?)
     }
 
-    /// Every unfinished rename in one bucket, oldest first, as
-    /// `(document_id, old_key, new_key)`.
+    /// Every unfinished rename in one bucket that has an object to move from,
+    /// oldest first, as `(document_id, old_key, new_key)`. Entries recorded
+    /// before a document's first upload have no source key yet and are left
+    /// for the upload's completion to bind.
     pub fn pending_renames(&self, scope: &str) -> Result<Vec<(String, String, String)>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT p.document_id, p.old_key, p.new_key
              FROM pending_renames p JOIN documents d ON d.id = p.document_id
-             WHERE d.bucket = ?1
+             WHERE d.bucket = ?1 AND p.old_key != ''
              ORDER BY p.rowid",
         )?;
         let rows = stmt.query_map([scope], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+}
+
+/// Bind a rename journaled before the document had a bucket key to the object
+/// that just landed at `object_key`.
+///
+/// The rename transaction leaves `old_key` empty when there is no object to
+/// move yet. Once any path records a key for the document, the move has a real
+/// source: point it at that key, or drop the entry when the object already
+/// carries the wanted name. Runs inside the caller's transaction so the key
+/// binding and the journal update commit together.
+pub(super) fn bind_pending_rename(
+    conn: &Connection,
+    document_id: &str,
+    object_key: &str,
+) -> Result<()> {
+    let pending: Option<(String, String)> = conn
+        .query_row(
+            "SELECT old_key, new_key FROM pending_renames WHERE document_id = ?1",
+            [document_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((_old_key, new_key)) = pending else {
+        return Ok(());
+    };
+    if new_key == object_key {
+        conn.execute(
+            "DELETE FROM pending_renames WHERE document_id = ?1",
+            [document_id],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE pending_renames SET old_key = ?2 WHERE document_id = ?1",
+            params![document_id, object_key],
+        )?;
+    }
+    Ok(())
 }
 
 /// Record that one object must not survive in its bucket. The marker outlives

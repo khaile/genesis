@@ -384,12 +384,17 @@ impl Library {
             return Ok(current);
         }
 
-        let desired_key = self.core.bucket().key_for(&file_name);
+        let bucket = self.core.bucket();
+        // Without a configured bucket there is no target key to remember: a
+        // first upload after the user configures one derives the key from the
+        // name the document has then, so don't pin a key from an empty config.
+        let desired_key = (bucket.config().has_target() || current.remote_key.is_some())
+            .then(|| bucket.key_for(&file_name));
         self.core.db.rename_document_and_queue(
             document_id,
             &name,
             &file_name,
-            Some(&desired_key),
+            desired_key.as_deref(),
         )?;
         let _ = self.commands.send(Command::Rename {
             document_id: document_id.to_string(),
@@ -680,6 +685,12 @@ async fn handle_command(core: &Core, command: Command, events: &EventSink) {
             let Some((old_key, new_key)) = pending else {
                 return;
             };
+            if old_key.is_empty() {
+                // The document has no bucket object yet. Its first upload
+                // binds this intent to the key it writes (or the upload will
+                // use the new name directly), so there is nothing to move now.
+                return;
+            }
             if let Err(error) =
                 sync::rename_object(&bucket, &core.db, &document_id, &old_key, &new_key, events)
                     .await
@@ -1132,6 +1143,297 @@ mod tests {
             "a retry must not rebind the document to the colliding object's key"
         );
         assert!(fixture.store.keys().contains(&"pdfs/B.pdf".to_string()));
+    }
+
+    /// A rename that lands while the first upload is streaming must end with
+    /// the bucket object under the new name. The upload snapshotted
+    /// `Before.pdf` before the rename; the rename journals the wanted key with
+    /// no source, and recording the upload binds that intent to the key the
+    /// upload wrote so the queued bucket move has an object to move from.
+    #[test]
+    fn rename_during_first_upload_moves_the_object_and_settles() {
+        let fixture = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Before.pdf");
+        std::fs::write(&path, sample_pdf("before")).unwrap();
+        let document = fixture.library.import_file(&path).unwrap();
+        assert!(document.remote_key.is_none());
+
+        fixture.store.hold_next_put();
+        let syncing = fixture.library.clone();
+        let sync = std::thread::spawn(move || syncing.sync_now());
+        fixture.store.wait_for_put();
+
+        let renamed = fixture.library.rename(&document.id, "After").unwrap();
+        assert_eq!(renamed.title, "After");
+        assert_eq!(renamed.file_name, "After.pdf");
+        assert!(renamed.remote_key.is_none());
+        assert_eq!(
+            fixture
+                .library
+                .core
+                .db
+                .pending_rename(&document.id)
+                .unwrap(),
+            Some((String::new(), "pdfs/After.pdf".to_string())),
+            "the rename is journaled while the document has no object yet"
+        );
+        fixture.store.release_put();
+
+        let summary = sync.join().unwrap().unwrap();
+        assert_eq!(summary.uploaded, 1);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(
+            fixture.store.keys(),
+            vec!["pdfs/Before.pdf".to_string()],
+            "the upload wrote the key it snapshotted before the rename"
+        );
+        assert_eq!(
+            fixture
+                .library
+                .core
+                .db
+                .pending_rename(&document.id)
+                .unwrap(),
+            Some(("pdfs/Before.pdf".to_string(), "pdfs/After.pdf".to_string())),
+            "recording the upload must bind the rename to the object it wrote"
+        );
+
+        // The rename queued this command while the worker was still syncing;
+        // the worker runs it right after the sync that recorded the upload.
+        let (events, _events_rx) = async_mpsc::unbounded_channel();
+        test_runtime().block_on(handle_command(
+            &fixture.library.core,
+            Command::Rename {
+                document_id: document.id.clone(),
+            },
+            &events,
+        ));
+
+        let after = document_by_id(&fixture.library, &document.id).unwrap();
+        assert_eq!(after.file_name, "After.pdf");
+        assert_eq!(after.remote_key.as_deref(), Some("pdfs/After.pdf"));
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .pending_rename(&document.id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            fixture.store.keys(),
+            vec!["pdfs/After.pdf".to_string()],
+            "only the object named after the current name may remain"
+        );
+
+        // A later sync must not upload the document again or queue another
+        // rename. `s3s-fs` leaves ETags out of its listings, so the first pass
+        // re-adopts the same content id into its sync record; the bucket and
+        // the document stay untouched, and the following pass is a full no-op.
+        let next = fixture.library.sync_now().unwrap();
+        assert_eq!(next.uploaded, 0, "a later sync must not upload again");
+        assert_eq!(next.failed, 0);
+        assert_eq!(entry_count(&fixture.library), 1, "no duplicate document");
+        let again = document_by_id(&fixture.library, &document.id).unwrap();
+        assert_eq!(again.remote_key.as_deref(), Some("pdfs/After.pdf"));
+        assert_eq!(fixture.store.keys(), vec!["pdfs/After.pdf".to_string()]);
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .pending_rename(&document.id)
+                .unwrap()
+                .is_none(),
+            "a later sync must not queue another rename"
+        );
+
+        let steady = fixture.library.sync_now().unwrap();
+        assert_eq!(steady.uploaded, 0);
+        assert_eq!(steady.downloaded, 0);
+        assert_eq!(steady.skipped, 1);
+        let still = document_by_id(&fixture.library, &document.id).unwrap();
+        assert_eq!(still.remote_key.as_deref(), Some("pdfs/After.pdf"));
+        assert_eq!(fixture.store.keys(), vec!["pdfs/After.pdf".to_string()]);
+    }
+
+    /// The same race is healed by the next sync when the queued command does
+    /// not get to run (for example after a restart).
+    #[test]
+    fn rename_during_first_upload_is_reconciled_by_the_next_sync() {
+        let fixture = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Before.pdf");
+        std::fs::write(&path, sample_pdf("before")).unwrap();
+        let document = fixture.library.import_file(&path).unwrap();
+
+        fixture.store.hold_next_put();
+        let syncing = fixture.library.clone();
+        let sync = std::thread::spawn(move || syncing.sync_now());
+        fixture.store.wait_for_put();
+        fixture.library.rename(&document.id, "After").unwrap();
+        fixture.store.release_put();
+
+        let summary = sync.join().unwrap().unwrap();
+        assert_eq!(summary.uploaded, 1);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(fixture.store.keys(), vec!["pdfs/Before.pdf".to_string()]);
+
+        let repaired = fixture.library.sync_now().unwrap();
+        assert_eq!(repaired.failed, 0);
+        let after = document_by_id(&fixture.library, &document.id).unwrap();
+        assert_eq!(after.file_name, "After.pdf");
+        assert_eq!(after.remote_key.as_deref(), Some("pdfs/After.pdf"));
+        assert_eq!(fixture.store.keys(), vec!["pdfs/After.pdf".to_string()]);
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .pending_rename(&document.id)
+                .unwrap()
+                .is_none()
+        );
+
+        let next = fixture.library.sync_now().unwrap();
+        assert_eq!(next.uploaded, 0);
+        assert_eq!(next.downloaded, 0);
+        assert_eq!(next.skipped, 1);
+        assert_eq!(fixture.store.keys(), vec!["pdfs/After.pdf".to_string()]);
+    }
+
+    /// Renaming a never-synced document with no upload in flight uploads
+    /// directly under the new name, as before.
+    #[test]
+    fn rename_before_first_upload_lands_on_the_new_name() {
+        let fixture = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Before.pdf");
+        std::fs::write(&path, sample_pdf("before")).unwrap();
+        let document = fixture.library.import_file(&path).unwrap();
+
+        let renamed = fixture.library.rename(&document.id, "After").unwrap();
+        assert!(renamed.remote_key.is_none());
+        assert_eq!(
+            fixture
+                .library
+                .core
+                .db
+                .pending_rename(&document.id)
+                .unwrap(),
+            Some((String::new(), "pdfs/After.pdf".to_string()))
+        );
+
+        let summary = fixture.library.sync_now().unwrap();
+        assert_eq!(summary.uploaded, 1);
+        assert_eq!(summary.failed, 0);
+        let after = document_by_id(&fixture.library, &document.id).unwrap();
+        assert_eq!(after.remote_key.as_deref(), Some("pdfs/After.pdf"));
+        assert_eq!(fixture.store.keys(), vec!["pdfs/After.pdf".to_string()]);
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .pending_rename(&document.id)
+                .unwrap()
+                .is_none()
+        );
+
+        let next = fixture.library.sync_now().unwrap();
+        assert_eq!(next.uploaded, 0, "a later sync must not upload again");
+        assert_eq!(next.failed, 0);
+        assert_eq!(entry_count(&fixture.library), 1);
+        let steady = fixture.library.sync_now().unwrap();
+        assert_eq!(steady.uploaded, 0);
+        assert_eq!(steady.downloaded, 0);
+        assert_eq!(steady.skipped, 1);
+    }
+
+    /// Renaming a never-synced document without a configured bucket must not
+    /// pin a target key from the empty config: the first upload after the
+    /// user configures a bucket derives the key from the current name.
+    #[test]
+    fn rename_without_a_bucket_does_not_journal_a_stale_target_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let library_dir = dir.path().join("library");
+        let covers_dir = dir.path().join("covers");
+        std::fs::create_dir_all(&library_dir).unwrap();
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        let store = test_s3::TestS3::start();
+        let library = Library::open_with_s3_bucket(
+            Db::open_in_memory().unwrap(),
+            LibraryPaths::new(library_dir, covers_dir),
+            store,
+            BucketConfig::default(),
+        );
+        let path = dir.path().join("Before.pdf");
+        std::fs::write(&path, sample_pdf("before")).unwrap();
+        let document = library.import_file(&path).unwrap();
+        assert!(document.bucket.is_none());
+
+        let renamed = library.rename(&document.id, "After").unwrap();
+        assert_eq!(renamed.file_name, "After.pdf");
+        assert!(
+            library
+                .core
+                .db
+                .pending_rename(&document.id)
+                .unwrap()
+                .is_none(),
+            "there is no bucket key to remember until a bucket is configured"
+        );
+    }
+
+    /// Removing the document after a rename that landed mid-upload must not
+    /// tombstone the name it only wanted: nothing of ours ever had that key.
+    #[test]
+    fn removing_during_first_upload_after_a_rename_leaves_no_object() {
+        let fixture = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Before.pdf");
+        std::fs::write(&path, sample_pdf("before")).unwrap();
+        let document = fixture.library.import_file(&path).unwrap();
+
+        fixture.store.hold_next_put();
+        let syncing = fixture.library.clone();
+        let sync = std::thread::spawn(move || syncing.sync_now());
+        fixture.store.wait_for_put();
+
+        fixture.library.rename(&document.id, "After").unwrap();
+        fixture.library.remove(&document.id).unwrap();
+        assert_eq!(
+            fixture
+                .library
+                .core
+                .db
+                .deleted_objects("s3:test/books")
+                .unwrap(),
+            vec!["pdfs/Before.pdf".to_string()],
+            "only the key the upload is writing belongs to us"
+        );
+        fixture.store.release_put();
+
+        let summary = sync.join().unwrap().unwrap();
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.uploaded, 0);
+        assert!(fixture.store.keys().is_empty());
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .deleted_objects("s3:test/books")
+                .unwrap()
+                .is_empty()
+        );
+
+        let next = fixture.library.sync_now().unwrap();
+        assert_eq!(next.downloaded, 0);
+        assert_eq!(entry_count(&fixture.library), 0);
+        assert!(fixture.store.keys().is_empty());
     }
 
     #[test]
