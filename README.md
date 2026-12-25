@@ -92,8 +92,9 @@ sudo apt install build-essential clang pkg-config \
 Create a Storage Bucket and an access token with read (or write) access, then
 choose **Generate S3 credentials** from the token's menu. In Genesis, open
 **Settings** (`⌘,`), fill in the namespace, bucket, folder prefix (default
-`pdfs`), access key and secret, then **Test connection** and **Sync now**
-(`⌘S`). Settings opens as a modal over the page you are on, so you can change
+`pdfs`), access key and secret, then **Save**. **Test connection** and
+**Sync now** (`⌘S`) run with the values on the form without saving them.
+Settings opens as a modal over the page you are on, so you can change
 a setting mid-document and keep your reading position.
 
 The same Settings dialog also changes the theme, interface font family and
@@ -107,6 +108,9 @@ export HF_BUCKET=namespace/bucket
 export HF_S3_ACCESS_KEY=HFAK...
 export HF_S3_SECRET_KEY=...
 ```
+
+Environment values override the stored settings for that run and are never
+saved into the app database.
 
 ## Where your data lives
 

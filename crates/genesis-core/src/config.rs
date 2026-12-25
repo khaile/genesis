@@ -58,11 +58,9 @@ impl BucketConfig {
     /// Lay the process environment over the stored settings. Environment values
     /// win, so a token exported by the shell never has to be pasted into the app.
     fn apply_env(mut self, env: impl Fn(&str) -> Option<String>) -> Self {
-        if let Some(value) = env("HF_BUCKET").or_else(|| env("GENESIS_BUCKET"))
-            && let Some((namespace, bucket)) = value.split_once('/')
-        {
-            self.namespace = namespace.trim().to_string();
-            self.bucket = bucket.trim().to_string();
+        if let Some((namespace, bucket)) = env_bucket(&env) {
+            self.namespace = namespace;
+            self.bucket = bucket;
         }
         if let Some(value) = env("HF_S3_ACCESS_KEY") {
             self.access_key = value;
@@ -70,9 +68,40 @@ impl BucketConfig {
         if let Some(value) = env("HF_S3_SECRET_KEY") {
             self.secret_key = value;
         }
-        if let Some(value) = env("HF_MOUNT").or_else(|| env("GENESIS_MOUNT")) {
+        if let Some(value) = env_mount_path(&env) {
             self.mount_path = value;
             self.mount = true;
+        }
+        self
+    }
+
+    /// The form values ready to persist: for every field the process
+    /// environment overrides, the `stored` value is kept instead. Environment
+    /// variables are transient runtime overrides and must never be copied into
+    /// preferences just because the user saved another setting.
+    #[must_use]
+    pub fn without_env_overrides(self, stored: &Self) -> Self {
+        self.without_env_overrides_in(stored, |name| std::env::var(name).ok())
+    }
+
+    fn without_env_overrides_in(
+        mut self,
+        stored: &Self,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        if env_bucket(&env).is_some() {
+            self.namespace = stored.namespace.clone();
+            self.bucket = stored.bucket.clone();
+        }
+        if env("HF_S3_ACCESS_KEY").is_some() {
+            self.access_key = stored.access_key.clone();
+        }
+        if env("HF_S3_SECRET_KEY").is_some() {
+            self.secret_key = stored.secret_key.clone();
+        }
+        if env_mount_path(&env).is_some() {
+            self.mount_path = stored.mount_path.clone();
+            self.mount = stored.mount;
         }
         self
     }
@@ -102,6 +131,10 @@ impl BucketConfig {
     }
 
     /// Persist this configuration, normalizing the prefix.
+    ///
+    /// Every field is written as given; callers saving a Settings form that
+    /// may show environment overrides should pass it through
+    /// [`BucketConfig::without_env_overrides`] first.
     pub fn save(&self, prefs: &Preferences) -> Result<()> {
         self.validate_for_save()
             .map_err(|err| anyhow!(err.to_string()))?;
@@ -243,6 +276,18 @@ impl BucketConfig {
     }
 }
 
+/// `namespace/bucket` supplied by `HF_BUCKET` or `GENESIS_BUCKET`, if usable.
+fn env_bucket(env: &impl Fn(&str) -> Option<String>) -> Option<(String, String)> {
+    let value = env("HF_BUCKET").or_else(|| env("GENESIS_BUCKET"))?;
+    let (namespace, bucket) = value.split_once('/')?;
+    Some((namespace.trim().to_string(), bucket.trim().to_string()))
+}
+
+/// Mount folder supplied by `HF_MOUNT` or `GENESIS_MOUNT`, if any.
+fn env_mount_path(env: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    env("HF_MOUNT").or_else(|| env("GENESIS_MOUNT"))
+}
+
 /// Preferences store flags as `"1"` / `"0"`.
 fn pref_bool(value: &str) -> bool {
     value == "1"
@@ -334,6 +379,70 @@ mod tests {
         // Stored values without an environment override are kept.
         assert_eq!(loaded.namespace, "stored");
         assert_eq!(loaded.prefix, "pdfs");
+    }
+
+    #[test]
+    fn saving_a_form_keeps_environment_overrides_out_of_preferences() {
+        let form = BucketConfig {
+            namespace: "env-ns".into(),
+            bucket: "env-bucket".into(),
+            prefix: "/library/".into(),
+            mount: true,
+            mount_path: "/tmp/env-mount".into(),
+            access_key: "env-key".into(),
+            secret_key: "env-secret".into(),
+            auto_sync: true,
+        };
+        let stored = BucketConfig {
+            namespace: "stored-ns".into(),
+            bucket: "stored-bucket".into(),
+            prefix: "pdfs".into(),
+            mount: false,
+            mount_path: "/tmp/stored-mount".into(),
+            access_key: "stored-key".into(),
+            secret_key: "stored-secret".into(),
+            auto_sync: false,
+        };
+
+        let saved = form
+            .clone()
+            .without_env_overrides_in(&stored, |name| match name {
+                "HF_BUCKET" => Some("env-ns/env-bucket".into()),
+                "HF_S3_ACCESS_KEY" => Some("env-key".into()),
+                "HF_S3_SECRET_KEY" => Some("env-secret".into()),
+                "HF_MOUNT" => Some("/tmp/env-mount".into()),
+                _ => None,
+            });
+
+        // Fields the form alone controls are saved as edited.
+        assert_eq!(saved.prefix, "/library/");
+        assert!(saved.auto_sync);
+        // Fields the environment supplies keep their stored values: the
+        // overrides are transient and must not be copied into preferences.
+        assert_eq!(saved.namespace, "stored-ns");
+        assert_eq!(saved.bucket, "stored-bucket");
+        assert_eq!(saved.access_key, "stored-key");
+        assert_eq!(saved.secret_key, "stored-secret");
+        assert!(!saved.mount);
+        assert_eq!(saved.mount_path, "/tmp/stored-mount");
+
+        // Without environment overrides the form is saved exactly as typed.
+        let unchanged = form.clone().without_env_overrides_in(&stored, |_| None);
+        assert_eq!(unchanged, form);
+
+        // The GENESIS_* aliases override the same fields as HF_*.
+        let genesis = form.clone().without_env_overrides_in(&stored, |name| {
+            (name == "GENESIS_BUCKET").then(|| "genesis-ns/genesis-bucket".into())
+        });
+        assert_eq!(genesis.namespace, "stored-ns");
+        assert_eq!(genesis.bucket, "stored-bucket");
+
+        // A malformed HF_BUCKET is ignored by `apply_env`, so it must not
+        // count as an override here either.
+        let malformed = form.clone().without_env_overrides_in(&stored, |name| {
+            (name == "HF_BUCKET").then(|| "no-slash".into())
+        });
+        assert_eq!(malformed, form);
     }
 
     #[test]
