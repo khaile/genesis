@@ -199,9 +199,9 @@ impl GenesisApp {
         self.open_settings_tab(SettingsTab::Appearance, window, cx);
     }
 
-    /// Close the settings modal without saving: drop any font or theme
-    /// preview, forget the form, and return focus to the page underneath
-    /// (the reader, still on the same page, or the library).
+    /// Close the settings modal without saving: drop any font, theme or bucket
+    /// preview, forget the form, and return focus to the page underneath (the
+    /// reader, still on the same page, or the library).
     pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.is_none() {
             return;
@@ -215,6 +215,18 @@ impl GenesisApp {
         if saved_theme != self.theme_preference {
             self.theme_preference = saved_theme;
             theme::set_mode(saved_theme.mode(window.appearance()), cx);
+        }
+        // Sync now and Test connection point the library at the form's
+        // values while the modal is open; closing without saving returns it
+        // to the settings in effect (stored settings plus environment
+        // overrides).
+        let saved_bucket = BucketConfig::load(&self.prefs).unwrap_or_default();
+        let previewed_bucket =
+            self.collect_bucket_config(cx) != saved_bucket || self.bucket_config != saved_bucket;
+        self.bucket_config = saved_bucket.clone();
+        if previewed_bucket {
+            self.library.configure(saved_bucket);
+            self.reload_library();
         }
         self.refresh_page_tone(window, cx);
         self.settings = None;
@@ -311,7 +323,12 @@ impl GenesisApp {
     }
 
     pub(crate) fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let config = self.collect_bucket_config(cx);
+        // Never persist fields the environment overrides: those stay in the
+        // environment and the stored values remain underneath.
+        let stored = BucketConfig::from_preferences(&self.prefs).unwrap_or_default();
+        let config = self
+            .collect_bucket_config(cx)
+            .without_env_overrides(&stored);
 
         if let Err(message) = config.validate_for_save() {
             self.set_status(self.message_text(&message), StatusKind::Error, cx);
@@ -340,7 +357,8 @@ impl GenesisApp {
             .and_then(|()| crate::update::save_auto_update(&self.prefs, auto_update));
         match result {
             Ok(()) => {
-                self.bucket_config = BucketConfig::from_preferences(&self.prefs).unwrap_or(config);
+                // Environment overrides still apply at runtime after a save.
+                self.bucket_config = BucketConfig::load(&self.prefs).unwrap_or(config);
                 self.font = FontConfig::load(&self.prefs).unwrap_or_default();
                 self.auto_update = auto_update;
                 if auto_update {
@@ -371,11 +389,32 @@ impl GenesisApp {
         cx.notify();
     }
 
+    /// Sync with the settings currently in effect: the Settings form values
+    /// while the modal is open, otherwise the saved settings plus environment
+    /// overrides. Sync now (⌘S, header and Settings buttons) uses this. It
+    /// never writes preferences: Save is the only path that persists them.
     pub(crate) fn start_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let config = self.collect_bucket_config(cx);
+        self.start_sync_with(config, window, cx);
+    }
+
+    /// Sync with the last saved configuration plus environment overrides,
+    /// ignoring any unsaved Settings form. Startup and the periodic auto-sync
+    /// tick use this, so a background sync never applies half-edited values.
+    pub(crate) fn start_sync_effective(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let config = self.bucket_config.clone();
+        self.start_sync_with(config, window, cx);
+    }
+
+    fn start_sync_with(
+        &mut self,
+        config: BucketConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.sync_running {
             return;
         }
-        let config = self.collect_bucket_config(cx);
         if let Err(message) = config.validate() {
             // Open (or switch to) Settings first: opening clears the status,
             // so the error has to be set after it to stay visible.
@@ -388,8 +427,9 @@ impl GenesisApp {
             self.set_status(self.message_text(&message), StatusKind::Error, cx);
             return;
         }
-        self.bucket_config = config.clone();
-        let _ = config.save(&self.prefs);
+        // Save is the only path that persists bucket settings. `config` may be
+        // an unsaved form preview or carry transient environment overrides;
+        // either way it belongs to this run only.
         self.library.configure(config);
         // The bucket scope may have changed with the unsaved form values.
         self.reload_library();
@@ -507,3 +547,6 @@ fn parse_top_k(raw: &str) -> Result<Option<u32>, String> {
         .into_owned()
     })
 }
+
+#[cfg(test)]
+mod tests;

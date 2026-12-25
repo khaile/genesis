@@ -1,0 +1,355 @@
+//! Regression tests for CR-D-46: sync and saving must keep transient values
+//! (an unsaved Settings form, environment overrides) out of preferences.
+
+use std::{
+    env,
+    path::PathBuf,
+    sync::{Mutex, MutexGuard},
+    time::Duration,
+};
+
+use genesis_core::{
+    config::BucketConfig,
+    db::Db,
+    library::{Library, LibraryPaths},
+    preferences::Preferences,
+};
+use gpui_kit::{
+    AppContext, Entity, TestAppContext, VisualTestContext, component::input::InputState,
+};
+
+use crate::app::{AppServices, BuildInfo, GenesisApp, SettingsTab};
+
+/// Environment variables are process-global; the tests here take this lock so
+/// none of them reads or writes the environment while another mutates it.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn env_lock() -> MutexGuard<'static, ()> {
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Sets environment variables for one test and restores the previous values
+/// when dropped.
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<String>)>,
+}
+
+impl EnvGuard {
+    fn set(vars: &[(&'static str, &str)]) -> Self {
+        let saved = vars
+            .iter()
+            .map(|(name, _)| (*name, env::var(name).ok()))
+            .collect();
+        for (name, value) in vars {
+            // SAFETY: every test in this module holds ENV_LOCK while it
+            // changes the environment, so no test thread races on it.
+            unsafe { env::set_var(name, value) };
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (name, value) in self.saved.drain(..) {
+            // SAFETY: as above; the lock is still held.
+            unsafe {
+                match value {
+                    Some(value) => env::set_var(name, value),
+                    None => env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
+/// A scratch directory tree for one test, removed on drop.
+struct Scratch {
+    root: PathBuf,
+}
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let root = env::temp_dir().join(format!("genesis-settings-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("mount")).unwrap();
+        std::fs::create_dir_all(root.join("library")).unwrap();
+        std::fs::create_dir_all(root.join("covers")).unwrap();
+        Self { root }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Build the real `GenesisApp` in a headless test window over an in-memory
+/// database seeded with `stored` preferences.
+fn open_app(
+    cx: &mut TestAppContext,
+    scratch: &Scratch,
+    stored: BucketConfig,
+) -> (Entity<GenesisApp>, Preferences, VisualTestContext) {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        INIT.call_once(crate::i18n::init);
+        crate::theme::init(cx);
+    });
+
+    let db = Db::open_in_memory().unwrap();
+    let prefs = Preferences::new(db.clone());
+    stored.save(&prefs).unwrap();
+    // What the app loads at startup: stored values plus env overrides.
+    let config = BucketConfig::load(&prefs).unwrap();
+    let (library, library_events) = Library::open(
+        db,
+        LibraryPaths::new(scratch.root.join("library"), scratch.root.join("covers")),
+        config,
+    )
+    .unwrap();
+    let (_open_tx, open_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (app, vcx) = cx.add_window_view(|window, cx| {
+        GenesisApp::new(
+            AppServices {
+                library,
+                prefs: prefs.clone(),
+                library_events,
+                build: BuildInfo {
+                    version: "test",
+                    commit: "test",
+                },
+            },
+            None,
+            open_rx,
+            window,
+            cx,
+        )
+    });
+    let vcx = vcx.clone();
+    vcx.run_until_parked();
+    (app, prefs, vcx)
+}
+
+/// A stored, valid mount configuration: no network is needed to sync, and
+/// `validate()` passes.
+fn stored_mount_config(scratch: &Scratch) -> BucketConfig {
+    BucketConfig {
+        namespace: "stored-ns".into(),
+        bucket: "stored-bucket".into(),
+        prefix: "pdfs".into(),
+        mount: true,
+        mount_path: scratch.root.join("mount").display().to_string(),
+        access_key: "stored-key".into(),
+        secret_key: "stored-secret".into(),
+        auto_sync: false,
+    }
+}
+
+/// Wait for the library worker to finish its sync and the app to handle the
+/// final event. The worker runs on its own thread; tests that trigger a sync
+/// call `allow_parking` on the test executor so its event wake-up is allowed.
+fn wait_for_sync_to_finish(app: &Entity<GenesisApp>, vcx: &mut VisualTestContext) {
+    for _ in 0..200 {
+        vcx.run_until_parked();
+        if !app.update(vcx, |app, _| app.sync_running) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the sync did not finish");
+}
+
+/// The user opens Settings, replaces the text of the prefix field (standing in
+/// for typing into it) and leaves the modal open without pressing Save.
+fn edit_prefix_without_saving(app: &Entity<GenesisApp>, vcx: &mut VisualTestContext, prefix: &str) {
+    let prefix = prefix.to_string();
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_settings_tab(SettingsTab::Sync, window, cx);
+            // The same widget the view builds, holding the text the user typed.
+            let edited = cx.new(|cx| InputState::new(window, cx).default_value(prefix.clone()));
+            app.settings.as_mut().unwrap().prefix = edited;
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn auto_sync_tick_does_not_persist_unsaved_settings_form(cx: &mut TestAppContext) {
+    let _env = env_lock();
+    cx.executor().allow_parking();
+    let scratch = Scratch::new("tick");
+    let stored = stored_mount_config(&scratch);
+    let (app, prefs, mut vcx) = open_app(cx, &scratch, stored.clone());
+
+    edit_prefix_without_saving(&app, &mut vcx, "edited-but-never-saved");
+
+    // The user already has auto-sync on (set here after opening Settings,
+    // which reloads the config from preferences); no sync is running.
+    app.update(&mut vcx, |app, _| {
+        app.bucket_config.auto_sync = true;
+    });
+
+    // Five minutes pass: the periodic auto-sync tick fires while Settings is
+    // open with the unsaved edit.
+    vcx.executor()
+        .advance_clock(Duration::from_secs(5 * 60 + 1));
+    vcx.run_until_parked();
+    wait_for_sync_to_finish(&app, &mut vcx);
+
+    assert_eq!(
+        BucketConfig::from_preferences(&prefs).unwrap(),
+        stored,
+        "an auto-sync tick persisted the unsaved Settings form"
+    );
+    app.update(&mut vcx, |app, _| {
+        assert_eq!(
+            app.bucket_config.prefix, "pdfs",
+            "an auto-sync tick applied the unsaved prefix"
+        );
+        assert_eq!(app.bucket_config.bucket_id(), stored.bucket_id());
+        assert!(app.settings.is_some(), "Settings should stay open");
+    });
+    vcx.update(|_window, cx| {
+        app.update(cx, |app, cx| {
+            let settings = app.settings.as_ref().expect("Settings is still open");
+            assert_eq!(
+                settings.prefix.read(cx).value().to_string(),
+                "edited-but-never-saved",
+                "the form should still hold the user's text"
+            );
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn sync_now_in_settings_does_not_persist_unsaved_form(cx: &mut TestAppContext) {
+    let _env = env_lock();
+    cx.executor().allow_parking();
+    let scratch = Scratch::new("form-sync");
+    let stored = stored_mount_config(&scratch);
+    let (app, prefs, mut vcx) = open_app(cx, &scratch, stored.clone());
+
+    edit_prefix_without_saving(&app, &mut vcx, "edited-but-never-saved");
+
+    // The Sync now button in Settings (and ⌘S while the modal is open).
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| app.start_sync(window, cx));
+    });
+    wait_for_sync_to_finish(&app, &mut vcx);
+
+    assert_eq!(
+        BucketConfig::from_preferences(&prefs).unwrap(),
+        stored,
+        "Sync now persisted the unsaved Settings form"
+    );
+    app.update(&mut vcx, |app, _| {
+        assert_eq!(
+            app.bucket_config, stored,
+            "the effective settings must stay the saved ones"
+        );
+    });
+
+    // Closing without saving discards the previewed form values too.
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| app.close_settings(window, cx));
+    });
+    vcx.run_until_parked();
+    app.update(&mut vcx, |app, _| {
+        assert!(app.settings.is_none());
+        assert_eq!(app.bucket_config, stored);
+    });
+}
+
+#[gpui_kit::test]
+fn sync_now_does_not_persist_environment_overrides(cx: &mut TestAppContext) {
+    let _env = env_lock();
+    cx.executor().allow_parking();
+    let scratch = Scratch::new("env-sync");
+    let stored = stored_mount_config(&scratch);
+    let _env_vars = EnvGuard::set(&[
+        ("HF_BUCKET", "env-ns/env-bucket"),
+        ("HF_S3_ACCESS_KEY", "env-access-key"),
+        ("HF_S3_SECRET_KEY", "env-secret-key"),
+    ]);
+    let (app, prefs, mut vcx) = open_app(cx, &scratch, stored.clone());
+
+    // The app loaded the environment override into its effective config.
+    app.update(&mut vcx, |app, _| {
+        assert_eq!(app.bucket_config.namespace, "env-ns");
+        assert_eq!(app.bucket_config.access_key, "env-access-key");
+    });
+
+    // "Sync now" (cmd-s / header button) while Settings is closed.
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| app.start_sync(window, cx));
+    });
+    wait_for_sync_to_finish(&app, &mut vcx);
+
+    assert_eq!(
+        BucketConfig::from_preferences(&prefs).unwrap(),
+        stored,
+        "Sync now copied environment overrides into preferences"
+    );
+}
+
+#[gpui_kit::test]
+fn saving_settings_does_not_copy_environment_overrides(cx: &mut TestAppContext) {
+    let _env = env_lock();
+    cx.executor().allow_parking();
+    let scratch = Scratch::new("env-save");
+    let stored = stored_mount_config(&scratch);
+    let _env_vars = EnvGuard::set(&[
+        ("HF_BUCKET", "env-ns/env-bucket"),
+        ("HF_S3_ACCESS_KEY", "env-access-key"),
+        ("HF_S3_SECRET_KEY", "env-secret-key"),
+    ]);
+    let (app, prefs, mut vcx) = open_app(cx, &scratch, stored.clone());
+
+    // Settings opens showing the effective values, with the environment
+    // overlaid, and the user edits the prefix and turns auto-sync on.
+    edit_prefix_without_saving(&app, &mut vcx, "library");
+    vcx.update(|_window, cx| {
+        app.update(cx, |app, cx| {
+            let settings = app.settings.as_ref().expect("Settings is open");
+            assert_eq!(settings.namespace.read(cx).value().to_string(), "env-ns");
+            assert_eq!(
+                settings.access_key.read(cx).value().to_string(),
+                "env-access-key"
+            );
+            app.settings.as_mut().unwrap().auto_sync = true;
+        });
+    });
+
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| app.save_settings(window, cx));
+    });
+    vcx.run_until_parked();
+
+    let saved = BucketConfig::from_preferences(&prefs).unwrap();
+    // Form-only fields are saved.
+    assert_eq!(saved.prefix, "library");
+    assert!(saved.auto_sync);
+    // Environment-supplied fields keep their stored values instead of the
+    // transient override.
+    assert_eq!(saved.namespace, "stored-ns");
+    assert_eq!(saved.bucket, "stored-bucket");
+    assert_eq!(saved.access_key, "stored-key");
+    assert_eq!(saved.secret_key, "stored-secret");
+    assert_eq!(saved.mount_path, stored.mount_path);
+    assert!(saved.mount);
+
+    // The environment still wins at runtime after a save.
+    app.update(&mut vcx, |app, _| {
+        assert_eq!(app.bucket_config.namespace, "env-ns");
+        assert_eq!(app.bucket_config.bucket, "env-bucket");
+        assert_eq!(app.bucket_config.access_key, "env-access-key");
+        assert_eq!(app.bucket_config.secret_key, "env-secret-key");
+        assert_eq!(app.bucket_config.prefix, "library");
+        assert!(app.settings.is_none());
+    });
+}

@@ -581,7 +581,7 @@ impl GenesisApp {
             app.import_paths(vec![path], window, cx);
         }
         if app.bucket_config.auto_sync && app.bucket_config.validate().is_ok() {
-            app.start_sync(window, cx);
+            app.start_sync_effective(window, cx);
         }
         app.spawn_auto_sync(window, cx);
         app.spawn_auto_update_check(window, cx);
@@ -624,7 +624,7 @@ impl GenesisApp {
                         && !app.sync_running
                         && app.bucket_config.validate().is_ok()
                     {
-                        app.start_sync(window, cx);
+                        app.start_sync_effective(window, cx);
                     }
                 });
                 if updated.is_err() {

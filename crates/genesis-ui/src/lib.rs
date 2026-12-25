@@ -17,4 +17,5 @@ pub mod i18n;
 mod library_view;
 pub mod theme;
 mod update;
+pub use update::{QuitWhen, request_quit};
 pub mod views;
