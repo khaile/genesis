@@ -352,19 +352,24 @@ use gpui_kit::{AppContext, Entity, TestAppContext};
 struct FakeSource {
     release: Mutex<Option<UpdateInfo>>,
     install_error: Mutex<Option<String>>,
+    permanent_error: Mutex<Option<String>>,
     checks: AtomicUsize,
     installs: AtomicUsize,
+}
+
+fn release_info(version: &str) -> UpdateInfo {
+    UpdateInfo {
+        version: Version::parse(version).unwrap(),
+        asset_name: "app.zip".into(),
+        asset_url: "https://example.com/app.zip".into(),
+        checksums_url: "https://example.com/SHA256SUMS".into(),
+    }
 }
 
 impl FakeSource {
     fn with_release(version: &str) -> Self {
         Self {
-            release: Mutex::new(Some(UpdateInfo {
-                version: Version::parse(version).unwrap(),
-                asset_name: "app.zip".into(),
-                asset_url: "https://example.com/app.zip".into(),
-                checksums_url: "https://example.com/SHA256SUMS".into(),
-            })),
+            release: Mutex::new(Some(release_info(version))),
             ..Self::default()
         }
     }
@@ -374,6 +379,25 @@ impl FakeSource {
             install_error: Mutex::new(Some(error.to_string())),
             ..Self::with_release("0.2.0")
         }
+    }
+
+    fn permanently_failing_install(error: &str) -> Self {
+        Self {
+            permanent_error: Mutex::new(Some(error.to_string())),
+            ..Self::with_release("0.2.0")
+        }
+    }
+
+    /// Change the release the next check reports, as GitHub would after a
+    /// newer version is published.
+    fn set_release(&self, version: &str) {
+        *self.release.lock().unwrap() = Some(release_info(version));
+    }
+
+    /// Stop failing installs so a later release can succeed.
+    fn clear_install_errors(&self) {
+        *self.install_error.lock().unwrap() = None;
+        *self.permanent_error.lock().unwrap() = None;
     }
 }
 
@@ -385,6 +409,9 @@ impl UpdateSource for FakeSource {
 
     fn install(&self, _info: &UpdateInfo, progress: Progress) -> Result<Relaunch> {
         self.installs.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = self.permanent_error.lock().unwrap().as_deref() {
+            return Err(permanent_install_error(error.to_string()));
+        }
         if let Some(error) = self.install_error.lock().unwrap().as_deref() {
             return Err(anyhow!(error.to_string()));
         }
@@ -397,9 +424,10 @@ impl UpdateSource for FakeSource {
     }
 }
 
-fn update_controller(
+fn update_controller_in(
     cx: &mut TestAppContext,
     source: &Arc<FakeSource>,
+    environment: InstallEnvironment,
 ) -> Entity<UpdateController> {
     let source: Arc<dyn UpdateSource> = source.clone();
     cx.new(move |_| {
@@ -409,8 +437,16 @@ fn update_controller(
                 commit: "test",
             },
             source,
+            environment,
         )
     })
+}
+
+fn update_controller(
+    cx: &mut TestAppContext,
+    source: &Arc<FakeSource>,
+) -> Entity<UpdateController> {
+    update_controller_in(cx, source, updatable_environment())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -908,4 +944,498 @@ fn concurrent_installs_never_leave_the_older_bundle_installed() {
         assert_eq!(leftover_staging_dirs(&dir), Vec::<String>::new());
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+/// An install environment that passes the up-front checks: a writable
+/// directory holding the executable (inside an app bundle on macOS).
+fn updatable_environment() -> InstallEnvironment {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = test_dir(&format!("install-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+    #[cfg(target_os = "macos")]
+    let exe = {
+        let macos = dir.join("Genesis.app").join("Contents").join("MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        macos.join("genesis")
+    };
+    #[cfg(not(target_os = "macos"))]
+    let exe = dir.join("genesis");
+    InstallEnvironment {
+        exe,
+        appimage: false,
+        flatpak: false,
+        snap: false,
+    }
+}
+
+fn environment_with_exe(exe: &str) -> InstallEnvironment {
+    InstallEnvironment {
+        exe: PathBuf::from(exe),
+        appimage: false,
+        flatpak: false,
+        snap: false,
+    }
+}
+
+/// An install whose directory is read-only, along with that directory.
+#[cfg(unix)]
+fn read_only_environment(name: &str) -> (InstallEnvironment, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = test_dir(&format!("readonly-{name}"));
+    #[cfg(target_os = "macos")]
+    let exe = {
+        let macos = dir.join("Genesis.app").join("Contents").join("MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        macos.join("genesis")
+    };
+    #[cfg(not(target_os = "macos"))]
+    let exe = dir.join("genesis");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    (
+        InstallEnvironment {
+            exe,
+            appimage: false,
+            flatpak: false,
+            snap: false,
+        },
+        dir,
+    )
+}
+
+#[cfg(unix)]
+fn restore_permissions(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+}
+
+#[test]
+fn install_blocker_detects_each_unmanageable_environment() {
+    // Package-manager copies: detected from the executable path or the flag.
+    assert_eq!(
+        install_blocker(&environment_with_exe("/app/bin/genesis")),
+        Some(InstallBlocker::Managed(ManagedInstall::Flatpak))
+    );
+    let mut flatpak = environment_with_exe("/home/me/.local/bin/genesis");
+    flatpak.flatpak = true;
+    assert_eq!(
+        install_blocker(&flatpak),
+        Some(InstallBlocker::Managed(ManagedInstall::Flatpak))
+    );
+    assert_eq!(
+        install_blocker(&environment_with_exe("/snap/genesis/12/bin/genesis")),
+        Some(InstallBlocker::Managed(ManagedInstall::Snap))
+    );
+    let mut snap = environment_with_exe("/home/me/.local/bin/genesis");
+    snap.snap = true;
+    assert_eq!(
+        install_blocker(&snap),
+        Some(InstallBlocker::Managed(ManagedInstall::Snap))
+    );
+    assert_eq!(
+        install_blocker(&environment_with_exe(
+            "/tmp/.mount_Genesis123/usr/bin/genesis"
+        )),
+        Some(InstallBlocker::Managed(ManagedInstall::AppImage))
+    );
+    let mut appimage = environment_with_exe("/home/me/Genesis.AppImage");
+    appimage.appimage = true;
+    assert_eq!(
+        install_blocker(&appimage),
+        Some(InstallBlocker::Managed(ManagedInstall::AppImage))
+    );
+
+    // Cargo build trees.
+    assert_eq!(
+        install_blocker(&environment_with_exe("/repo/target/debug/genesis")),
+        Some(InstallBlocker::CargoBuild)
+    );
+    assert_eq!(
+        install_blocker(&environment_with_exe(
+            "/repo/target/x86_64-unknown-linux-gnu/release/genesis"
+        )),
+        Some(InstallBlocker::CargoBuild)
+    );
+
+    // A normal, writable install stays on the self-updatable path.
+    assert_eq!(install_blocker(&updatable_environment()), None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_macos_binary_outside_an_app_bundle_is_not_updatable() {
+    assert_eq!(
+        install_blocker(&environment_with_exe("/usr/local/bin/genesis")),
+        Some(InstallBlocker::NotAppBundle)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_install_directory_is_not_updatable() {
+    let (environment, parent) = read_only_environment("probe");
+    if directory_is_writable(&parent) {
+        // Root ignores directory permissions, so there is nothing to test.
+        restore_permissions(&parent);
+        let _ = fs::remove_dir_all(&parent);
+        return;
+    }
+    assert_eq!(
+        install_blocker(&environment),
+        Some(InstallBlocker::ReadOnly(parent.clone()))
+    );
+    assert!(
+        InstallBlocker::ReadOnly(parent.clone())
+            .message()
+            .contains("not writable")
+    );
+    restore_permissions(&parent);
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn blocker_messages_tell_the_user_what_to_do() {
+    assert!(
+        InstallBlocker::Managed(ManagedInstall::Flatpak)
+            .message()
+            .contains("Flatpak")
+    );
+    assert!(
+        InstallBlocker::Managed(ManagedInstall::Snap)
+            .message()
+            .contains("Snap")
+    );
+    assert!(
+        InstallBlocker::Managed(ManagedInstall::AppImage)
+            .message()
+            .contains("AppImage")
+    );
+    assert!(InstallBlocker::CargoBuild.message().contains("Cargo build"));
+    #[cfg(target_os = "macos")]
+    assert!(
+        InstallBlocker::NotAppBundle
+            .message()
+            .contains("app bundle")
+    );
+}
+
+/// Two or more simulated hourly ticks of the silent auto-update loop must
+/// perform zero downloads and show zero toasts for an install that cannot
+/// update itself.
+fn assert_silent_auto_check_stays_quiet(cx: &mut TestAppContext, environment: InstallEnvironment) {
+    cx.update(gpui_kit::init);
+    let source = Arc::new(FakeSource::with_release("0.2.0"));
+    let controller = update_controller_in(cx, &source, environment);
+    let toasts = record_toasts(&controller, cx);
+
+    for iteration in 0..3 {
+        controller.update(cx, |controller, cx| {
+            controller.check(CheckNotice::Silent, true, cx)
+        });
+        cx.run_until_parked();
+
+        assert_eq!(source.checks.load(Ordering::SeqCst), iteration + 1);
+        assert_eq!(
+            source.installs.load(Ordering::SeqCst),
+            0,
+            "iteration {iteration}: an unmanageable install must not be downloaded"
+        );
+        {
+            let recorded = toasts.lock().unwrap();
+            assert!(
+                recorded.is_empty(),
+                "iteration {iteration}: a silent check must not toast: {recorded:?}"
+            );
+        }
+        controller.update(cx, |controller, _| {
+            assert!(
+                matches!(controller.status, UpdateStatus::ManagedExternally),
+                "iteration {iteration}: expected ManagedExternally, got {:?}",
+                controller.status
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn flatpak_install_is_never_downloaded_by_the_silent_loop(cx: &mut TestAppContext) {
+    assert_silent_auto_check_stays_quiet(cx, environment_with_exe("/app/bin/genesis"));
+}
+
+#[gpui_kit::test]
+fn snap_install_is_never_downloaded_by_the_silent_loop(cx: &mut TestAppContext) {
+    assert_silent_auto_check_stays_quiet(cx, environment_with_exe("/snap/genesis/12/bin/genesis"));
+}
+
+#[gpui_kit::test]
+fn appimage_install_is_never_downloaded_by_the_silent_loop(cx: &mut TestAppContext) {
+    assert_silent_auto_check_stays_quiet(
+        cx,
+        environment_with_exe("/tmp/.mount_Genesis123/usr/bin/genesis"),
+    );
+}
+
+#[gpui_kit::test]
+fn cargo_build_is_never_downloaded_by_the_silent_loop(cx: &mut TestAppContext) {
+    assert_silent_auto_check_stays_quiet(cx, environment_with_exe("/repo/target/debug/genesis"));
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn read_only_install_is_never_downloaded_by_the_silent_loop(cx: &mut TestAppContext) {
+    let (environment, parent) = read_only_environment("loop");
+    if !directory_is_writable(&parent) {
+        assert_silent_auto_check_stays_quiet(cx, environment);
+    }
+    restore_permissions(&parent);
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[gpui_kit::test]
+fn a_manual_check_reports_a_blocked_update_and_the_reason(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let source = Arc::new(FakeSource::with_release("0.2.0"));
+    let controller = update_controller_in(cx, &source, environment_with_exe("/app/bin/genesis"));
+    let toasts = record_toasts(&controller, cx);
+
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Toast, false, cx)
+    });
+    cx.run_until_parked();
+
+    assert_eq!(source.installs.load(Ordering::SeqCst), 0);
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::ManagedExternally));
+    });
+    let recorded = toasts.lock().unwrap();
+    let last = recorded
+        .last()
+        .expect("manual check should report the update");
+    assert_eq!(last.kind, StatusKind::Info);
+    assert_eq!(last.action, None, "a blocked update must not offer Install");
+    assert!(last.message.contains("0.2.0"), "{}", last.message);
+    assert!(last.message.contains("Flatpak"), "{}", last.message);
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_manual_check_reports_a_read_only_install_and_does_not_download(cx: &mut TestAppContext) {
+    let (environment, parent) = read_only_environment("manual");
+    if directory_is_writable(&parent) {
+        restore_permissions(&parent);
+        let _ = fs::remove_dir_all(&parent);
+        return;
+    }
+    cx.update(gpui_kit::init);
+    let source = Arc::new(FakeSource::with_release("0.2.0"));
+    let controller = update_controller_in(cx, &source, environment);
+    let toasts = record_toasts(&controller, cx);
+
+    // A manual check with auto-update on must still report the update and
+    // why it cannot be installed, without downloading.
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Toast, true, cx)
+    });
+    cx.run_until_parked();
+
+    assert_eq!(source.installs.load(Ordering::SeqCst), 0);
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::ManagedExternally));
+    });
+    {
+        let recorded = toasts.lock().unwrap();
+        let last = recorded
+            .last()
+            .expect("manual check should report the update");
+        assert!(last.message.contains("0.2.0"), "{}", last.message);
+        assert!(last.message.contains("not writable"), "{}", last.message);
+    }
+    restore_permissions(&parent);
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[gpui_kit::test]
+fn a_permanent_failure_is_skipped_until_a_newer_release(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let source = Arc::new(FakeSource::permanently_failing_install(
+        "could not replace /usr/local/bin/genesis (permission denied)",
+    ));
+    let controller = update_controller(cx, &source);
+    let toasts = record_toasts(&controller, cx);
+
+    // First silent tick: one download and one error toast, no "downloading"
+    // progress toast.
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, true, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    {
+        let recorded = toasts.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "silent install must not toast progress: {recorded:?}"
+        );
+        assert_eq!(recorded[0].kind, StatusKind::Error);
+        assert!(recorded[0].message.contains("permission denied"));
+    }
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::Error));
+    });
+
+    // Later silent ticks skip the failed release: no download, no toast.
+    for _ in 0..2 {
+        controller.update(cx, |controller, cx| {
+            controller.check(CheckNotice::Silent, true, cx)
+        });
+        cx.run_until_parked();
+    }
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    assert_eq!(toasts.lock().unwrap().len(), 1);
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::InstallFailed));
+    });
+
+    // A newer release is attempted again and can succeed.
+    source.set_release("0.3.0");
+    source.clear_install_errors();
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, true, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(source.installs.load(Ordering::SeqCst), 2);
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::Ready { .. }));
+    });
+}
+
+#[gpui_kit::test]
+fn a_manual_check_retries_a_permanently_failed_release(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let source = Arc::new(FakeSource::permanently_failing_install("read-only install"));
+    let controller = update_controller(cx, &source);
+    let toasts = record_toasts(&controller, cx);
+
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, true, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, true, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        source.installs.load(Ordering::SeqCst),
+        1,
+        "a background check skips the permanently failed release"
+    );
+
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Toast, true, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        source.installs.load(Ordering::SeqCst),
+        2,
+        "a manual check may try the same release again"
+    );
+    let recorded = toasts.lock().unwrap();
+    let last = recorded.last().unwrap();
+    assert_eq!(last.kind, StatusKind::Error);
+    assert!(last.message.contains("read-only install"));
+}
+
+#[gpui_kit::test]
+fn a_transient_failure_backs_off_before_retrying(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let source = Arc::new(FakeSource::failing_install("network unreachable"));
+    let controller = update_controller(cx, &source);
+    let toasts = record_toasts(&controller, cx);
+
+    // First silent tick: one download and one error toast.
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, true, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    assert_eq!(toasts.lock().unwrap().len(), 1);
+
+    // Next silent tick backs off: no download, no new toast.
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, true, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    assert_eq!(toasts.lock().unwrap().len(), 1);
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::RetryPending));
+    });
+
+    // The tick after that retries, without toasting the same release again.
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, true, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(source.installs.load(Ordering::SeqCst), 2);
+    assert_eq!(toasts.lock().unwrap().len(), 1);
+
+    // A manual check retries immediately and reports the failure.
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Toast, true, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(source.installs.load(Ordering::SeqCst), 3);
+    let recorded = toasts.lock().unwrap();
+    let last = recorded.last().unwrap();
+    assert_eq!(last.kind, StatusKind::Error);
+    assert!(last.message.contains("network unreachable"));
+}
+
+#[gpui_kit::test]
+fn a_successful_silent_update_skips_the_downloading_toast(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let source = Arc::new(FakeSource::with_release("0.2.0"));
+    let controller = update_controller(cx, &source);
+    let toasts = record_toasts(&controller, cx);
+
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, true, cx)
+    });
+    cx.run_until_parked();
+
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::Ready { .. }));
+    });
+    let recorded = toasts.lock().unwrap();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "only the result toast is expected: {recorded:?}"
+    );
+    assert!(!recorded[0].message.contains("Downloading"));
+    assert_eq!(recorded[0].kind, StatusKind::Success);
+    assert_eq!(recorded[0].action, Some(UpdateAction::Restart));
+}
+
+#[test]
+fn permanent_install_errors_are_marked_across_context() {
+    let error = permanent_install_error("read-only").context("could not install the update");
+    assert!(is_permanent_install_error(&error));
+    let transient = anyhow!("network unreachable");
+    assert!(!is_permanent_install_error(&transient));
+}
+
+#[test]
+fn a_bailed_install_cleans_up_the_temp_workspace() {
+    let mut workspace = TempWorkspace::new().unwrap();
+    let path = workspace.path.clone();
+    fs::create_dir_all(path.join("extracted")).unwrap();
+    fs::write(path.join("extracted/genesis"), b"payload").unwrap();
+    fs::write(path.join("archive.zip"), b"archive").unwrap();
+    workspace.cleanup();
+    assert!(!path.exists(), "no archive or extracted files may remain");
 }
