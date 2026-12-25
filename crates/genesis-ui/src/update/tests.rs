@@ -1,4 +1,5 @@
 use super::install::*;
+use super::quit::DeferredQuit;
 use super::*;
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -1014,8 +1015,9 @@ fn a_quit_with_no_install_runs_immediately() {
     let gate = leaked_gate();
     assert!(!gate.install_in_progress());
     assert_eq!(gate.request_quit(), QuitWhen::Now);
-    assert!(
-        !gate.take_deferred_quit(),
+    assert_eq!(
+        gate.take_deferred_quit(),
+        None,
         "an immediate quit leaves nothing deferred"
     );
 }
@@ -1027,19 +1029,22 @@ fn a_quit_during_an_install_waits_for_the_install_to_end() {
     assert!(gate.install_in_progress());
 
     assert_eq!(gate.request_quit(), QuitWhen::AfterInstall);
-    assert!(
-        !gate.take_deferred_quit(),
+    assert_eq!(
+        gate.take_deferred_quit(),
+        None,
         "the quit must not run while the install is still running"
     );
 
     drop(guard);
     assert!(!gate.install_in_progress());
-    assert!(
+    assert_eq!(
         gate.take_deferred_quit(),
+        Some(DeferredQuit::InApp),
         "the deferred quit runs once the install ends"
     );
-    assert!(
-        !gate.take_deferred_quit(),
+    assert_eq!(
+        gate.take_deferred_quit(),
+        None,
         "the deferred quit runs only once"
     );
 }
@@ -1058,11 +1063,11 @@ fn nested_install_scopes_only_reopen_the_gate_when_the_last_one_ends() {
         gate.install_in_progress(),
         "the controller's scope is still open"
     );
-    assert!(!gate.take_deferred_quit());
+    assert_eq!(gate.take_deferred_quit(), None);
 
     drop(controller);
     assert!(!gate.install_in_progress());
-    assert!(gate.take_deferred_quit());
+    assert_eq!(gate.take_deferred_quit(), Some(DeferredQuit::InApp));
 }
 
 #[test]
@@ -1079,8 +1084,9 @@ fn a_failed_install_reopens_the_gate_and_still_quits() {
         !gate.install_in_progress(),
         "an error must not leave the gate closed"
     );
-    assert!(
+    assert_eq!(
         gate.take_deferred_quit(),
+        Some(DeferredQuit::InApp),
         "the deferred quit must still run after a failed install"
     );
 }
@@ -1099,8 +1105,9 @@ fn a_panicking_install_reopens_the_gate_and_still_quits() {
         !gate.install_in_progress(),
         "the guard must release while unwinding"
     );
-    assert!(
+    assert_eq!(
         gate.take_deferred_quit(),
+        Some(DeferredQuit::InApp),
         "a pending quit must still run after a panic"
     );
 }
@@ -1115,7 +1122,69 @@ fn a_quit_after_the_install_ended_runs_immediately_and_consumes_the_request() {
     // The user asks to quit again before the deferred quit is taken: it runs
     // immediately, and the finished install's end must not quit a second time.
     assert_eq!(gate.request_quit(), QuitWhen::Now);
-    assert!(!gate.take_deferred_quit());
+    assert_eq!(gate.take_deferred_quit(), None);
+}
+
+#[test]
+fn a_native_terminate_with_no_install_proceeds_immediately() {
+    let gate = leaked_gate();
+    assert_eq!(gate.request_native_terminate(), QuitWhen::Now);
+    assert_eq!(
+        gate.take_deferred_quit(),
+        None,
+        "an immediate terminate leaves nothing deferred"
+    );
+}
+
+#[test]
+fn a_native_terminate_during_an_install_waits_and_is_answered_after() {
+    let gate = leaked_gate();
+    let guard = gate.guard();
+    assert_eq!(gate.request_native_terminate(), QuitWhen::AfterInstall);
+    assert_eq!(
+        gate.take_deferred_quit(),
+        None,
+        "AppKit must wait while the install is still running"
+    );
+
+    drop(guard);
+    assert_eq!(
+        gate.take_deferred_quit(),
+        Some(DeferredQuit::NativeTerminate),
+        "the waiting AppKit request is answered once the install ends"
+    );
+    assert_eq!(
+        gate.take_deferred_quit(),
+        None,
+        "the waiting request is answered only once"
+    );
+}
+
+#[test]
+fn a_native_terminate_wins_over_an_in_app_quit_requested_during_the_install() {
+    let gate = leaked_gate();
+    let guard = gate.guard();
+    assert_eq!(gate.request_quit(), QuitWhen::AfterInstall);
+    assert_eq!(gate.request_native_terminate(), QuitWhen::AfterInstall);
+    drop(guard);
+    assert_eq!(
+        gate.take_deferred_quit(),
+        Some(DeferredQuit::NativeTerminate),
+        "AppKit is waiting for a reply, so it is answered instead of quitting twice"
+    );
+}
+
+#[test]
+fn a_native_terminate_after_the_install_ended_runs_immediately_and_consumes_the_request() {
+    let gate = leaked_gate();
+    let guard = gate.guard();
+    assert_eq!(gate.request_quit(), QuitWhen::AfterInstall);
+    drop(guard);
+
+    // AppKit asks again once the install is over: termination proceeds now,
+    // and the finished install's end must not answer a second time.
+    assert_eq!(gate.request_native_terminate(), QuitWhen::Now);
+    assert_eq!(gate.take_deferred_quit(), None);
 }
 
 #[gpui_kit::test]
@@ -1145,7 +1214,7 @@ fn a_quit_requested_during_an_install_is_performed_when_the_install_finishes(
         "the install scope must end with the install"
     );
     assert!(
-        !gate.take_deferred_quit(),
+        gate.take_deferred_quit().is_none(),
         "the controller must have taken the deferred quit and performed it"
     );
     controller.update(cx, |controller, _| {
@@ -1193,7 +1262,7 @@ fn a_quit_requested_during_an_install_runs_after_the_controller_is_gone(cx: &mut
         "the install scope must end even after the controller is dropped"
     );
     assert!(
-        !gate.take_deferred_quit(),
+        gate.take_deferred_quit().is_none(),
         "the detached install task must still take and perform the deferred quit"
     );
 }
@@ -1223,7 +1292,7 @@ fn a_quit_requested_during_a_failed_install_is_still_performed(cx: &mut TestAppC
         "a failed install must not leave the gate closed"
     );
     assert!(
-        !gate.take_deferred_quit(),
+        gate.take_deferred_quit().is_none(),
         "the deferred quit must have been performed after the failure"
     );
 }
@@ -1243,7 +1312,7 @@ fn an_install_without_a_quit_request_leaves_nothing_pending(cx: &mut TestAppCont
 
     assert_eq!(source.installs.load(Ordering::SeqCst), 1);
     assert!(!gate.install_in_progress());
-    assert!(!gate.take_deferred_quit());
+    assert!(gate.take_deferred_quit().is_none());
 }
 
 /// The payload install holds its own install scope. When it fails early the

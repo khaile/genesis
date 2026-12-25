@@ -210,6 +210,11 @@ fn init(cx: &mut App, prefs: &Preferences) {
 
     cx.bind_keys(key_bindings());
     cx.set_menus(menus(locale));
+    // GPUI Fast's macOS platform only hooks `applicationWillTerminate:`, so
+    // install an `applicationShouldTerminate:` hook that sends Dock ▸ Quit and
+    // Apple `quit` events through the same quit gate as ⌘Q.
+    #[cfg(target_os = "macos")]
+    genesis_ui::install_macos_terminate_hook();
     // GPUI Fast quits on its own when the last window closes outside macOS.
     // Take that decision over so closing the last window goes through the
     // same quit gate as ⌘Q on every platform.
@@ -225,10 +230,9 @@ fn init(cx: &mut App, prefs: &Preferences) {
 /// Quit the app, unless an update install is running: then the request is
 /// remembered and the update controller quits once the install finishes.
 ///
-/// GPUI Fast's macOS platform only hooks `applicationWillTerminate:`, which
-/// runs after a native terminate request is committed and cannot defer it, so
-/// the Dock's Quit and Apple events are not routed here; the atomic bundle swap
-/// in `install.rs` keeps the installed app intact on that path.
+/// Native macOS terminate requests (Dock ▸ Quit, Apple events) do not reach
+/// this function; `install_macos_terminate_hook` routes them through the same
+/// quit gate.
 fn quit_when_idle(cx: &mut App) {
     match request_quit() {
         QuitWhen::Now => cx.quit(),
