@@ -256,6 +256,216 @@ fn a_failed_bundle_swap_leaves_the_installed_app_in_place() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(target_os = "macos")]
+fn assert_bundle_contents(bundle: &Path, expected: &[u8]) {
+    assert_eq!(
+        fs::read(bundle.join("Contents/MacOS/genesis"))
+            .unwrap()
+            .as_slice(),
+        expected,
+        "unexpected contents at {}",
+        bundle.display()
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn write_bundle(bundle: &Path, contents: &[u8]) {
+    fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+    fs::write(bundle.join("Contents/MacOS/genesis"), contents).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn recovery_dir(tag: &str) -> (PathBuf, PathBuf) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "genesis-recovery-{tag}-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let bundle = root.join("Genesis.app");
+    (root, bundle)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unsupported_swap_falls_back_to_a_move_aside_install() {
+    // ENOTSUP and EXDEV are the errors that mean RENAME_SWAP cannot be used.
+    for code in [45, 18] {
+        let (root, bundle, stage) = swap_fixture(&format!("fallback-{code}")).unwrap();
+
+        let previous = replace_app_bundle(&bundle, &stage, |_, _| {
+            Err(std::io::Error::from_raw_os_error(code))
+        })
+        .unwrap();
+
+        assert_eq!(previous, fallback_backup_path(&bundle));
+        assert_bundle_contents(&bundle, b"new app");
+        assert_bundle_contents(&previous, b"old app");
+        assert!(!stage.exists());
+        assert!(!fallback_tmp_path(&bundle).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_swap_error_other_than_unsupported_leaves_the_bundle_in_place() {
+    let (root, bundle, stage) = swap_fixture("swap-error").unwrap();
+
+    let result = replace_app_bundle(&bundle, &stage, |_, _| {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    });
+
+    assert!(result.is_err());
+    assert_bundle_contents(&bundle, b"old app");
+    assert_bundle_contents(&stage, b"new app");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_failed_move_aside_fallback_keeps_the_original_bundle() {
+    use std::cell::Cell;
+
+    for fail_on in [1, 2, 3] {
+        let (root, bundle, stage) = swap_fixture(&format!("fallback-fail-{fail_on}")).unwrap();
+        let calls = Cell::new(0);
+
+        let result = fallback_swap_app_bundle_with(&bundle, &stage, |from, to| {
+            calls.set(calls.get() + 1);
+            if calls.get() == fail_on {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            fs::rename(from, to)
+        });
+
+        assert!(
+            result.is_err(),
+            "failure at rename {fail_on} must be reported"
+        );
+        assert_bundle_contents(&bundle, b"old app");
+        assert!(!fallback_backup_path(&bundle).exists());
+        assert!(!fallback_tmp_path(&bundle).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recovery_restores_the_previous_bundle_when_the_installed_path_is_missing() {
+    let (root, bundle) = recovery_dir("backup");
+    let backup = fallback_backup_path(&bundle);
+    write_bundle(&backup, b"old app");
+
+    recover_interrupted_install(&bundle).unwrap();
+
+    assert_bundle_contents(&bundle, b"old app");
+    assert!(!backup.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recovery_finishes_the_install_from_tmp_when_crash_hit_the_window() {
+    let (root, bundle) = recovery_dir("tmp");
+    let tmp = fallback_tmp_path(&bundle);
+    let backup = fallback_backup_path(&bundle);
+    write_bundle(&tmp, b"new app");
+    write_bundle(&backup, b"old app");
+
+    recover_interrupted_install(&bundle).unwrap();
+
+    assert_bundle_contents(&bundle, b"new app");
+    assert!(!tmp.exists());
+    assert!(!backup.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recovery_clears_leftovers_beside_an_intact_bundle() {
+    let (root, bundle) = recovery_dir("intact");
+    let tmp = fallback_tmp_path(&bundle);
+    let backup = fallback_backup_path(&bundle);
+    write_bundle(&bundle, b"installed app");
+    write_bundle(&tmp, b"new app");
+    write_bundle(&backup, b"old app");
+
+    recover_interrupted_install(&bundle).unwrap();
+
+    assert_bundle_contents(&bundle, b"installed app");
+    assert!(!tmp.exists());
+    assert!(!backup.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recovery_is_a_no_op_when_nothing_was_left_behind() {
+    let (root, bundle) = recovery_dir("empty");
+
+    recover_interrupted_install(&bundle).unwrap();
+
+    assert!(!bundle.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_recovered_newer_bundle_is_not_replaced_by_a_stale_download() {
+    let dir = test_dir("recover-stale");
+    let bundle = dir.join("Genesis.app");
+    let extracted = dir.join("extracted");
+    let new_app = fake_app_bundle(&extracted, "Genesis.app", "0.1.17");
+    let backup = fallback_backup_path(&bundle);
+    let installed = fake_app_bundle(&dir, ".genesis-backup.app", "0.1.18");
+    assert_eq!(installed, backup);
+
+    let result = install_app_bundle(&bundle, &new_app, &Version::parse("0.1.17").unwrap());
+
+    assert_eq!(result.unwrap(), Version::parse("0.1.18").unwrap());
+    assert_eq!(
+        fs::read(bundle.join("Contents/MacOS/genesis")).unwrap(),
+        b"genesis 0.1.18\n"
+    );
+    assert!(!backup.exists());
+    assert_eq!(leftover_staging_dirs(&dir), Vec::<String>::new());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn install_recovers_a_bundle_left_in_tmp_before_installing() {
+    let dir = test_dir("recover-install");
+    let bundle = dir.join("Genesis.app");
+    let extracted = dir.join("extracted");
+    let new_app = fake_app_bundle(&extracted, "Genesis.app", "0.1.17");
+    let tmp = fallback_tmp_path(&bundle);
+    let backup = fallback_backup_path(&bundle);
+    // Simulate a crash inside the fallback window: the previous bundle was
+    // moved to backup and the new one to tmp, but tmp never reached bundle.
+    let recovered = fake_app_bundle(&dir, ".genesis-update-tmp.app", "0.1.16");
+    assert_eq!(recovered, tmp);
+    write_bundle(&backup, b"genesis 0.1.15\n");
+
+    let result = install_app_bundle(&bundle, &new_app, &Version::parse("0.1.17").unwrap());
+
+    assert_eq!(result.unwrap(), Version::parse("0.1.17").unwrap());
+    assert_eq!(
+        fs::read(bundle.join("Contents/MacOS/genesis")).unwrap(),
+        b"genesis 0.1.17\n"
+    );
+    assert!(!tmp.exists());
+    assert!(!backup.exists());
+    assert_eq!(leftover_staging_dirs(&dir), Vec::<String>::new());
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn cargo_builds_are_not_overwritten_in_place() {
     assert!(is_cargo_build(Path::new("/repo/target/debug/genesis")));
