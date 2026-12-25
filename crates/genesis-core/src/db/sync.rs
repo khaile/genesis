@@ -68,7 +68,10 @@ impl Db {
     /// remote deletions after the commit; a crash leaves retryable markers.
     ///
     /// Keys the row does not name yet are included too: a pending rename's
-    /// source and target, and the key an in-flight upload is writing.
+    /// source and target, and the key an in-flight upload is writing. A pending
+    /// rename names the key the document wants, which can already belong to
+    /// another live document. That key is not this document's object, so it is
+    /// left alone.
     pub(crate) fn remove_document_and_mark_deleted(
         &self,
         id: &str,
@@ -118,6 +121,26 @@ impl Db {
         keys.sort();
         keys.dedup();
 
+        // A pending rename can name a key another live document already owns.
+        // That object is not this document's, so deleting it would leave the
+        // survivor pointing at nothing. The row being removed is still present
+        // and is excluded by id, so its own remote key is still tombstoned.
+        let mut owned_by_self = Vec::with_capacity(keys.len());
+        for key in keys {
+            let taken = tx
+                .query_row(
+                    "SELECT 1 FROM documents
+                     WHERE remote_key = ?1 AND bucket = ?2 AND id != ?3
+                     LIMIT 1",
+                    params![key, scope, id],
+                    |_| Ok(1i32),
+                )
+                .optional()?;
+            if taken.is_none() {
+                owned_by_self.push(key);
+            }
+        }
+        let keys = owned_by_self;
         for key in &keys {
             tombstone_object(&tx, &scope, key, now)?;
         }

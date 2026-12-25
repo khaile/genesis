@@ -1496,6 +1496,74 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_renamed_document_does_not_delete_another_documents_object() {
+        let fixture = fixture();
+        seed(&fixture, "pdfs/a.pdf", sample_pdf("keeper"));
+        seed(&fixture, "pdfs/b.pdf", sample_pdf("doomed"));
+        fixture.library.sync_now().unwrap();
+
+        let entries = fixture.library.entries().unwrap();
+        let keeper = entries
+            .iter()
+            .find(|entry| entry.document.file_name == "a.pdf")
+            .unwrap()
+            .document
+            .clone();
+        let doomed = entries
+            .iter()
+            .find(|entry| entry.document.file_name == "b.pdf")
+            .unwrap()
+            .document
+            .clone();
+        assert_eq!(keeper.remote_key.as_deref(), Some("pdfs/a.pdf"));
+        assert_eq!(doomed.remote_key.as_deref(), Some("pdfs/b.pdf"));
+
+        // The move is only journaled. The bucket rename has not run, and the
+        // wanted key is the other document's object.
+        fixture.library.rename(&doomed.id, "a").unwrap();
+        assert_eq!(
+            fixture.library.core.db.pending_rename(&doomed.id).unwrap(),
+            Some(("pdfs/b.pdf".to_string(), "pdfs/a.pdf".to_string()))
+        );
+
+        fixture.library.remove(&doomed.id).unwrap();
+        let marked = fixture
+            .library
+            .core
+            .db
+            .deleted_objects("s3:test/books")
+            .unwrap();
+        assert!(
+            !marked.contains(&"pdfs/a.pdf".to_string()),
+            "removal tombstoned a key a live document owns: {marked:?}"
+        );
+        assert!(
+            marked.contains(&"pdfs/b.pdf".to_string()),
+            "the removed document's own key should still be deleted: {marked:?}"
+        );
+
+        fixture.library.sync_now().unwrap();
+        let keys = fixture.store.keys();
+        assert!(
+            keys.contains(&"pdfs/a.pdf".to_string()),
+            "the keeper's bucket object was deleted: {keys:?}"
+        );
+        assert!(
+            !keys.contains(&"pdfs/b.pdf".to_string()),
+            "the removed document's object should be gone: {keys:?}"
+        );
+        let keeper_after = document_by_id(&fixture.library, &keeper.id).unwrap();
+        assert_eq!(keeper_after.remote_key.as_deref(), Some("pdfs/a.pdf"));
+        assert!(Path::new(&keeper_after.local_path).exists());
+
+        // A later sync must not clear the key or fail to see the object.
+        fixture.library.sync_now().unwrap();
+        let keeper_later = document_by_id(&fixture.library, &keeper.id).unwrap();
+        assert_eq!(keeper_later.remote_key.as_deref(), Some("pdfs/a.pdf"));
+        assert!(fixture.store.keys().contains(&"pdfs/a.pdf".to_string()));
+    }
+
+    #[test]
     fn rename_retries_when_deleting_the_old_object_fails() {
         let fixture = fixture();
         seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));
