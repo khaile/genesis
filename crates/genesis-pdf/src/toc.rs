@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use hayro::hayro_syntax::{
     Pdf,
-    object::{Dict, Object, ObjectIdentifier, String as PdfString},
+    object::{Array, Dict, MaybeRef, Object, ObjectIdentifier, String as PdfString},
     xref::XRef,
 };
 
@@ -143,26 +143,56 @@ fn named_destination<'a>(name: &str, xref: &'a XRef) -> Option<Object<'a>> {
     }
     let names = catalog.get::<Dict>("Names")?;
     let destinations = names.get::<Dict>("Dests")?;
-    find_in_name_tree(&destinations, name)
+    find_in_name_tree(&destinations, name, xref)
 }
 
-fn find_in_name_tree<'a>(node: &Dict<'a>, target: &str) -> Option<Object<'a>> {
-    if let Some(names) = node.get::<hayro::hayro_syntax::object::Array>("Names") {
-        let mut iter = names.flex_iter();
-        while let Some(key) = iter.next::<PdfString>() {
-            let key = decode_pdf_string(key.as_bytes());
-            let value = iter.next::<Object>();
-            if key == target {
-                return value;
+/// Look up `target` in a `/Names` name tree, starting at `root`.
+///
+/// The tree is searched with an explicit stack rather than by recursing: a
+/// document can chain one node per `/Kids` entry arbitrarily deep, and one
+/// recursive call per node exhausts the stack of the thread opening it
+/// (CR-D-34). Each kid is resolved from the cross-reference table on its own
+/// instead of through the node that lists it, because hayro's resolution
+/// context carries every ancestor object and resolving a kid through its
+/// parent would copy the whole chain at every step. A node already visited is
+/// skipped, so a tree whose `/Kids` link back on itself terminates.
+fn find_in_name_tree<'a>(root: &Dict<'a>, target: &str, xref: &'a XRef) -> Option<Object<'a>> {
+    let mut stack = vec![root.clone()];
+    let mut visited = HashSet::new();
+    while let Some(node) = stack.pop() {
+        if let Some(id) = node.obj_id()
+            && !visited.insert(id)
+        {
+            continue;
+        }
+        if let Some(names) = node.get::<Array>("Names") {
+            let mut iter = names.flex_iter();
+            while let Some(key) = iter.next::<PdfString>() {
+                let key = decode_pdf_string(key.as_bytes());
+                let value = iter.next::<Object>();
+                if key == target {
+                    return value;
+                }
             }
         }
-    }
-    if let Some(kids) = node.get::<hayro::hayro_syntax::object::Array>("Kids") {
-        for kid in kids.iter::<Dict>() {
-            if let Some(found) = find_in_name_tree(&kid, target) {
-                return Some(found);
+        let Some(kids) = node.get::<Array>("Kids") else {
+            continue;
+        };
+        let mut children: Vec<Dict<'a>> = Vec::new();
+        for kid in kids.raw_iter() {
+            match kid {
+                MaybeRef::Ref(reference) => {
+                    if let Some(kid) = xref.get::<Dict>(ObjectIdentifier::from(reference)) {
+                        children.push(kid);
+                    }
+                }
+                MaybeRef::NotRef(Object::Dict(kid)) => children.push(kid),
+                MaybeRef::NotRef(_) => {}
             }
         }
+        // Depth-first, left to right, as the old recursive walk was.
+        children.reverse();
+        stack.extend(children);
     }
     None
 }
@@ -186,18 +216,10 @@ pub(crate) fn decode_pdf_string(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    /// A two-page PDF whose outline has one top-level entry pointing at page 1.
-    fn pdf_with_outline() -> Vec<u8> {
-        let objects = [
-            "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>",
-            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>",
-            "<< /Type /Outlines /First 6 0 R /Last 6 0 R /Count 1 >>",
-            "<< /Title (Chapter One) /Parent 5 0 R /Dest [3 0 R /Fit] >>",
-        ];
+    /// Assemble a PDF with a correct cross-reference table from raw objects.
+    fn build_pdf(objects: &[String]) -> Vec<u8> {
         let mut out = b"%PDF-1.4\n".to_vec();
-        let mut offsets = Vec::new();
+        let mut offsets = Vec::with_capacity(objects.len());
         for (index, object) in objects.iter().enumerate() {
             offsets.push(out.len());
             out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", index + 1, object).as_bytes());
@@ -219,6 +241,46 @@ mod tests {
         out
     }
 
+    /// A two-page PDF whose outline has one top-level entry pointing at page 1.
+    fn pdf_with_outline() -> Vec<u8> {
+        build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_string(),
+            "<< /Type /Outlines /First 6 0 R /Last 6 0 R /Count 1 >>".to_string(),
+            "<< /Title (Chapter One) /Parent 5 0 R /Dest [3 0 R /Fit] >>".to_string(),
+        ])
+    }
+
+    /// A one-page PDF whose outline entry targets the named destination
+    /// `chapter`, served by a `/Names /Dests` name tree that is a chain of
+    /// `chain_len` nodes starting at object 6. Every node but the last has a
+    /// single kid; the last holds the `/Names` entry, unless `cyclic` is set,
+    /// in which case it points back at the first node.
+    fn pdf_with_name_tree(chain_len: usize, cyclic: bool) -> Vec<u8> {
+        let first_node = 6;
+        let last_node = first_node + chain_len - 1;
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R /Names << /Dests 6 0 R >> >>"
+                .to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_string(),
+            "<< /Type /Outlines /First 5 0 R /Last 5 0 R /Count 1 >>".to_string(),
+            "<< /Title (Chapter One) /Parent 4 0 R /Dest (chapter) >>".to_string(),
+        ];
+        for node in first_node..=last_node {
+            if node < last_node {
+                objects.push(format!("<< /Kids [{} 0 R] >>", node + 1));
+            } else if cyclic {
+                objects.push(format!("<< /Kids [{first_node} 0 R] >>"));
+            } else {
+                objects.push("<< /Names [(chapter) [3 0 R /Fit]] >>".to_string());
+            }
+        }
+        build_pdf(&objects)
+    }
+
     #[test]
     fn reads_the_outline_and_resolves_pages() {
         let pdf = Pdf::new(pdf_with_outline()).unwrap();
@@ -235,32 +297,54 @@ mod tests {
 
     #[test]
     fn documents_without_an_outline_return_nothing() {
-        let objects = [
-            "<< /Type /Catalog /Pages 2 0 R >>",
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>",
-        ];
-        let mut out = b"%PDF-1.4\n".to_vec();
-        let mut offsets = Vec::new();
-        for (index, object) in objects.iter().enumerate() {
-            offsets.push(out.len());
-            out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", index + 1, object).as_bytes());
-        }
-        let xref_offset = out.len();
-        out.extend_from_slice(
-            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
-        );
-        for offset in offsets {
-            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-        }
-        out.extend_from_slice(
-            format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
-                objects.len() + 1
-            )
-            .as_bytes(),
-        );
-        let pdf = Pdf::new(out).unwrap();
+        let pdf = Pdf::new(build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_string(),
+        ]))
+        .unwrap();
         assert!(extract_toc(&pdf).is_empty());
+    }
+
+    /// Control for the deep name-tree test: an ordinary `/Names /Dests` tree
+    /// resolves the outline entry to its page.
+    #[test]
+    fn resolves_a_destination_through_a_name_tree() {
+        for chain_len in [1, 2, 3] {
+            let pdf = Pdf::new(pdf_with_name_tree(chain_len, false)).unwrap();
+            let toc = extract_toc(&pdf);
+            assert_eq!(toc.len(), 1, "chain of {chain_len}");
+            assert_eq!(toc[0].page, Some(0), "chain of {chain_len}");
+        }
+    }
+
+    /// CR-D-34: the name-tree walk recursed once per `/Kids` node, so a
+    /// document chaining its name-tree nodes this deep overflowed the stack of
+    /// the thread opening it.
+    #[test]
+    fn resolves_a_destination_at_the_end_of_a_deep_name_tree() {
+        let pdf = Pdf::new(pdf_with_name_tree(100_000, false)).unwrap();
+        let toc = extract_toc(&pdf);
+        assert_eq!(
+            toc,
+            vec![TocEntry {
+                title: "Chapter One".to_string(),
+                page: Some(0),
+                depth: 0,
+            }]
+        );
+    }
+
+    /// A `/Kids` link back to an earlier node ends the lookup instead of
+    /// looping or overflowing the stack.
+    #[test]
+    fn a_cyclic_name_tree_ends_the_lookup_without_a_page() {
+        for chain_len in [1, 3, 10] {
+            let pdf = Pdf::new(pdf_with_name_tree(chain_len, true)).unwrap();
+            let toc = extract_toc(&pdf);
+            assert_eq!(toc.len(), 1, "chain of {chain_len}");
+            assert_eq!(toc[0].title, "Chapter One");
+            assert_eq!(toc[0].page, None, "chain of {chain_len}");
+        }
     }
 }

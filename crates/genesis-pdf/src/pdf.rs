@@ -946,6 +946,60 @@ mod tests {
         (LoadedDoc::load("tiny", &path).unwrap(), dir)
     }
 
+    /// A one-page PDF whose outline entry targets the named destination
+    /// `chapter`, served by a `/Names /Dests` name tree that is a chain of
+    /// `chain_len` nodes (`<< /Kids [next 0 R] >>`) ending in the `/Names`
+    /// entry.
+    fn pdf_with_name_tree(chain_len: usize) -> Vec<u8> {
+        let first_node = 6;
+        let last_node = first_node + chain_len - 1;
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R /Names << /Dests 6 0 R >> >>"
+                .to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_string(),
+            "<< /Type /Outlines /First 5 0 R /Last 5 0 R /Count 1 >>".to_string(),
+            "<< /Title (Chapter One) /Parent 4 0 R /Dest (chapter) >>".to_string(),
+        ];
+        for node in first_node..=last_node {
+            if node < last_node {
+                objects.push(format!("<< /Kids [{} 0 R] >>", node + 1));
+            } else {
+                objects.push("<< /Names [(chapter) [3 0 R /Fit]] >>".to_string());
+            }
+        }
+        build_pdf(&objects)
+    }
+
+    /// CR-D-34: opening a document whose `/Names /Dests` name tree is a deep
+    /// chain of `/Kids` overflowed the worker thread's stack while its outline
+    /// was extracted.
+    #[test]
+    fn opening_a_document_with_a_deep_name_tree_reports_its_outline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deep-name-tree.pdf");
+        std::fs::write(&path, pdf_with_name_tree(100_000)).unwrap();
+
+        let (renderer, mut events) = PdfRenderer::start();
+        renderer.open("deep", path, 1);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        match runtime.block_on(events.next()) {
+            Some(RenderOutcome::Loaded { toc, .. }) => {
+                assert_eq!(toc.len(), 1);
+                assert_eq!(toc[0].title, "Chapter One");
+                assert_eq!(toc[0].page, Some(0));
+            }
+            Some(RenderOutcome::Failed { message, .. }) => {
+                panic!("worker could not load the document: {message}");
+            }
+            Some(_) => panic!("unexpected outcome before the load finished"),
+            None => panic!("worker ended without reporting the load"),
+        }
+    }
+
     #[test]
     fn renders_a_page_at_the_requested_width() {
         let (mut doc, _dir) = loaded_doc();
