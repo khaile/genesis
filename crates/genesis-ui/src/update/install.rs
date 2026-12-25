@@ -4,14 +4,19 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use genesis_core::brand;
+use genesis_core::{brand, lock::FileLock};
+use semver::Version;
 use sha2::{Digest, Sha256};
 
 use super::{Progress, UpdateInfo, http_agent, http_error};
+
+/// How long to wait for a concurrent install to release the update lock.
+const INSTALL_LOCK_WAIT: Duration = Duration::from_secs(120);
 
 /// Name of the macOS application bundle in a release archive.
 #[cfg(target_os = "macos")]
@@ -28,25 +33,24 @@ fn app_executable(bundle: &Path) -> PathBuf {
 #[derive(Clone, Debug)]
 pub(super) struct Relaunch {
     pub(super) executable: PathBuf,
-    /// The `.app` bundle on macOS, launched with `open -n`.
-    pub(super) app_bundle: Option<PathBuf>,
+    /// Version now installed on disk, when it is known. It may be newer than
+    /// the release this process downloaded if another instance installed a
+    /// newer bundle first.
+    pub(super) installed_version: Option<Version>,
 }
 
 impl Relaunch {
     pub(super) fn launch(&self) -> Result<()> {
-        let mut command = match &self.app_bundle {
-            Some(bundle) => {
-                let mut command = Command::new("open");
-                command.arg("-n").arg(bundle);
-                command
-            }
-            None => Command::new(&self.executable),
-        };
-        command
+        // Launch the executable inside the bundle directly instead of going
+        // through `open -n`: a bundle that sets `LSMultipleInstancesProhibited`
+        // refuses a second LaunchServices instance while this process is still
+        // alive. The new process waits for the single-instance lock this one
+        // releases when it quits.
+        Command::new(&self.executable)
+            .arg(genesis_core::lock::WAIT_FOR_INSTANCE_ARG)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        command
+            .stderr(Stdio::null())
             .spawn()
             .with_context(|| format!("could not launch {}", self.executable.display()))?;
         Ok(())
@@ -94,7 +98,7 @@ fn download_and_install(
     let extracted = workspace.path.join("extracted");
     fs::create_dir_all(&extracted)?;
     extract_archive(&archive, &extracted)?;
-    install_payload(&extracted)
+    install_payload(&extracted, &info.version)
 }
 
 fn fetch_text(agent: &ureq::Agent, url: &str) -> Result<String> {
@@ -247,8 +251,73 @@ fn extract_archive(_archive: &Path, _dest: &Path) -> Result<()> {
     bail!("in-place updates are supported on macOS and Linux")
 }
 
+/// Serializes replacing the installed app across processes. The lock file sits
+/// beside the installed app so every instance updating the same location
+/// contends on the same file.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn acquire_install_lock(parent: &Path) -> Result<FileLock> {
+    let path = parent.join(format!(".{}-install.lock", brand::NAME));
+    FileLock::acquire_within(&path, INSTALL_LOCK_WAIT)?.ok_or_else(|| {
+        anyhow!(
+            "another {} instance is already installing an update",
+            brand::DISPLAY_NAME
+        )
+    })
+}
+
+/// The version already installed at a location, when it must be left alone
+/// because it is at least as new as the release being installed. A stale
+/// instance (or one that checked for updates earlier) must never overwrite a
+/// newer bundle that another instance already installed.
+pub(super) fn already_at_least(installed: Option<&Version>, target: &Version) -> Option<Version> {
+    let installed = installed?;
+    (installed >= target).then(|| installed.clone())
+}
+
+/// The string value of `key` in an XML property list, when the key's next
+/// element is a `<string>`.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn plist_string(plist: &str, key: &str) -> Option<String> {
+    let key_tag = format!("<key>{key}</key>");
+    let (_, after) = plist.split_once(&key_tag)?;
+    let rest = after.trim_start().strip_prefix("<string>")?;
+    let (value, _) = rest.split_once("</string>")?;
+    Some(value.trim().to_string())
+}
+
+/// The newest `<release version="…">` recorded in AppStream metadata.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn appdata_version(appdata: &str) -> Option<Version> {
+    appdata
+        .split("<release ")
+        .skip(1)
+        .filter_map(|chunk| {
+            let tag = chunk.split_once('>').map_or(chunk, |(tag, _)| tag);
+            let (_, rest) = tag.split_once("version=\"")?;
+            let (version, _) = rest.split_once('"')?;
+            Version::parse(version.trim_start_matches('v')).ok()
+        })
+        .max()
+}
+
+/// Suffix that keeps per-install temp paths unique across processes and
+/// concurrent calls within the same process.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn unique_suffix() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 #[cfg(target_os = "macos")]
-fn install_payload(extracted: &Path) -> Result<Relaunch> {
+fn install_payload(extracted: &Path, target: &Version) -> Result<Relaunch> {
     let new_app = find_app_bundle(extracted)
         .ok_or_else(|| anyhow!("the update archive did not contain {}", app_bundle_name()))?;
     if !app_executable(&new_app).is_file() {
@@ -262,20 +331,57 @@ fn install_payload(extracted: &Path) -> Result<Relaunch> {
         )
     })?;
     let bundle = bundle_from_exe(&exe)?;
+    let installed = install_app_bundle(&bundle, &new_app, target)?;
+
+    // The release is ad-hoc signed; strip any quarantine left over from a
+    // previous install so the relaunch opens without a Gatekeeper prompt.
+    let mut xattr = Command::new("xattr");
+    xattr.arg("-dr").arg("com.apple.quarantine").arg(&bundle);
+    let _ = xattr.output();
+
+    Ok(Relaunch {
+        executable: app_executable(&bundle),
+        installed_version: Some(installed),
+    })
+}
+
+/// Stage `new_app` beside `bundle` and swap it in, unless `bundle` already
+/// holds `target` or a newer release (another instance may have installed one
+/// while this process was downloading). Returns the version now installed at
+/// `bundle`.
+#[cfg(target_os = "macos")]
+pub(super) fn install_app_bundle(
+    bundle: &Path,
+    new_app: &Path,
+    target: &Version,
+) -> Result<Version> {
     let parent = bundle.parent().ok_or_else(|| {
         anyhow!(
             "could not find the directory containing {}",
             bundle.display()
         )
     })?;
-    let pid = std::process::id();
-    let stage = parent.join(format!(".{}-update-{pid}.app", brand::NAME));
+    let _lock = acquire_install_lock(parent)?;
+
+    let installed = installed_app_version(bundle);
+    if let Some(installed) = already_at_least(installed.as_ref(), target) {
+        tracing::info!(
+            installed = %installed,
+            target = %target,
+            path = %bundle.display(),
+            "an at least as new bundle is already installed; leaving it in place"
+        );
+        return Ok(installed);
+    }
+
+    let id = unique_suffix();
+    let stage = parent.join(format!(".{}-update-{id}.app", brand::NAME));
     if stage.exists() {
         let _ = fs::remove_dir_all(&stage);
     }
 
     let mut copy = Command::new("ditto");
-    copy.arg(&new_app).arg(&stage);
+    copy.arg(new_app).arg(&stage);
     if let Err(error) = run_command(&mut copy) {
         let _ = fs::remove_dir_all(&stage);
         return Err(error).with_context(|| {
@@ -290,7 +396,7 @@ fn install_payload(extracted: &Path) -> Result<Relaunch> {
     // installed path is never missing, even if the process dies mid-update:
     // a crash before the swap leaves the old bundle, and a crash after it
     // leaves the new one.
-    if let Err(error) = swap_app_bundle(&bundle, &stage) {
+    if let Err(error) = swap_app_bundle(bundle, &stage) {
         let _ = fs::remove_dir_all(&stage);
         return Err(error).with_context(|| {
             format!(
@@ -308,16 +414,16 @@ fn install_payload(extracted: &Path) -> Result<Relaunch> {
         );
     }
 
-    // The release is ad-hoc signed; strip any quarantine left over from a
-    // previous install so the relaunch opens without a Gatekeeper prompt.
-    let mut xattr = Command::new("xattr");
-    xattr.arg("-dr").arg("com.apple.quarantine").arg(&bundle);
-    let _ = xattr.output();
+    Ok(target.clone())
+}
 
-    Ok(Relaunch {
-        executable: app_executable(&bundle),
-        app_bundle: Some(bundle),
-    })
+/// The release version recorded in the installed `.app` bundle's Info.plist.
+#[cfg(target_os = "macos")]
+pub(super) fn installed_app_version(bundle: &Path) -> Option<Version> {
+    let plist = fs::read_to_string(bundle.join("Contents").join("Info.plist")).ok()?;
+    let version = plist_string(&plist, "CFBundleShortVersionString")
+        .or_else(|| plist_string(&plist, "CFBundleVersion"))?;
+    Version::parse(version.trim_start_matches('v')).ok()
 }
 
 /// Atomically exchange the installed bundle and a staged update.
@@ -383,7 +489,7 @@ pub(super) fn bundle_from_exe(exe: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn install_payload(extracted: &Path) -> Result<Relaunch> {
+fn install_payload(extracted: &Path, target: &Version) -> Result<Relaunch> {
     let exe = std::env::current_exe().with_context(|| {
         format!(
             "could not locate the running {} binary",
@@ -413,7 +519,23 @@ fn install_payload(extracted: &Path) -> Result<Relaunch> {
     let parent = exe
         .parent()
         .ok_or_else(|| anyhow!("could not find the directory containing {}", exe.display()))?;
-    let stage = parent.join(format!(".{}-update-{}", brand::NAME, std::process::id()));
+    let _lock = acquire_install_lock(parent)?;
+
+    let installed = installed_binary_version(&exe);
+    if let Some(installed) = already_at_least(installed.as_ref(), target) {
+        tracing::info!(
+            installed = %installed,
+            target = %target,
+            path = %exe.display(),
+            "an at least as new binary is already installed; leaving it in place"
+        );
+        return Ok(Relaunch {
+            executable: exe,
+            installed_version: Some(installed),
+        });
+    }
+
+    let stage = parent.join(format!(".{}-update-{}", brand::NAME, unique_suffix()));
     let _ = fs::remove_file(&stage);
     fs::copy(&binary, &stage).with_context(|| {
         format!(
@@ -438,8 +560,17 @@ fn install_payload(extracted: &Path) -> Result<Relaunch> {
     update_desktop_files(&exe, &binary);
     Ok(Relaunch {
         executable: exe,
-        app_bundle: None,
+        installed_version: Some(target.clone()),
     })
+}
+
+/// The release version recorded in the AppStream metadata installed beside
+/// the binary.
+#[cfg(target_os = "linux")]
+fn installed_binary_version(exe: &Path) -> Option<Version> {
+    let prefix = exe.parent()?.parent()?;
+    let appdata = prefix.join(format!("share/metainfo/{}.appdata.xml", brand::APP_ID));
+    appdata_version(&fs::read_to_string(appdata).ok()?)
 }
 
 #[cfg(target_os = "linux")]
@@ -468,7 +599,10 @@ fn update_desktop_files(exe: &Path, new_binary: &Path) {
     };
     let desktop = format!("share/applications/{}.desktop", brand::APP_ID);
     let icon = format!("share/icons/hicolor/256x256/apps/{}.png", brand::NAME);
-    for relative in [desktop, icon] {
+    // The AppStream metadata records the installed version, which the next
+    // update reads to avoid replacing a newer binary with a stale download.
+    let appdata = format!("share/metainfo/{}.appdata.xml", brand::APP_ID);
+    for relative in [desktop, icon, appdata] {
         let source = root.join(&relative);
         if !source.is_file() {
             continue;
@@ -558,6 +692,6 @@ pub(super) fn is_cargo_build(exe: &Path) -> bool {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn install_payload(_extracted: &Path) -> Result<Relaunch> {
+fn install_payload(_extracted: &Path, _target: &Version) -> Result<Relaunch> {
     bail!("in-place updates are supported on macOS and Linux")
 }
