@@ -362,6 +362,12 @@ pub(super) fn install_app_bundle(
         )
     })?;
     let _lock = acquire_install_lock(parent)?;
+    recover_interrupted_install(bundle).with_context(|| {
+        format!(
+            "could not recover an interrupted update at {}",
+            bundle.display()
+        )
+    })?;
 
     let installed = installed_app_version(bundle);
     if let Some(installed) = already_at_least(installed.as_ref(), target) {
@@ -395,21 +401,26 @@ pub(super) fn install_app_bundle(
     // Swap the staged bundle into place in a single atomic step so the
     // installed path is never missing, even if the process dies mid-update:
     // a crash before the swap leaves the old bundle, and a crash after it
-    // leaves the new one.
-    if let Err(error) = swap_app_bundle(bundle, &stage) {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(error).with_context(|| {
-            format!(
-                "could not install the new bundle at {} (do you have permission to update it?)",
-                bundle.display()
-            )
-        });
-    }
-    // The previous bundle now sits at the staging path; remove it.
-    if let Err(error) = fs::remove_dir_all(&stage) {
+    // leaves the new one. Filesystems without `RENAME_SWAP` fall back to a
+    // move-aside sequence whose window is recovered on the next run.
+    let previous = match replace_app_bundle(bundle, &stage, swap_app_bundle) {
+        Ok(previous) => previous,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(error).with_context(|| {
+                format!(
+                    "could not install the new bundle at {} (do you have permission to update it?)",
+                    bundle.display()
+                )
+            });
+        }
+    };
+    // The previous bundle now sits at the staging path (atomic swap) or the
+    // fallback backup path; remove it.
+    if let Err(error) = fs::remove_dir_all(&previous) {
         tracing::warn!(
             %error,
-            path = %stage.display(),
+            path = %previous.display(),
             "could not remove the previous app bundle"
         );
     }
@@ -461,6 +472,173 @@ pub(super) fn swap_app_bundle(bundle: &Path, stage: &Path) -> std::io::Result<()
     } else {
         Err(std::io::Error::last_os_error())
     }
+}
+
+/// Put `stage` in place of `bundle`, preferring the atomic exchange and
+/// falling back to a move-aside sequence when the filesystem cannot swap.
+///
+/// Returns the path that now holds the previous bundle, for the caller to
+/// remove. On error `bundle` still holds the original bundle.
+#[cfg(target_os = "macos")]
+pub(super) fn replace_app_bundle(
+    bundle: &Path,
+    stage: &Path,
+    swap: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    match swap(bundle, stage) {
+        Ok(()) => Ok(stage.to_path_buf()),
+        Err(error) if swap_is_unsupported(&error) => {
+            tracing::warn!(
+                %error,
+                path = %bundle.display(),
+                "atomic bundle swap is unavailable; falling back to a move-aside update"
+            );
+            fallback_swap_app_bundle(bundle, stage)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `error` means `renamex_np(RENAME_SWAP)` is unavailable: `ENOTSUP`
+/// on a filesystem without exchange support, or `EXDEV` when the two paths
+/// are on different volumes.
+#[cfg(target_os = "macos")]
+fn swap_is_unsupported(error: &std::io::Error) -> bool {
+    // <sys/errno.h>.
+    const ENOTSUP: i32 = 45;
+    const EXDEV: i32 = 18;
+    matches!(error.raw_os_error(), Some(code) if code == ENOTSUP || code == EXDEV)
+}
+
+/// Fixed sibling where the fallback sequence parks the previous bundle so
+/// recovery can find it after a crash.
+#[cfg(target_os = "macos")]
+pub(super) fn fallback_backup_path(bundle: &Path) -> PathBuf {
+    bundle.with_file_name(format!(".{}-backup.app", brand::NAME))
+}
+
+/// Fixed sibling where the fallback sequence stages the incoming bundle so
+/// recovery can finish the install after a crash.
+#[cfg(target_os = "macos")]
+pub(super) fn fallback_tmp_path(bundle: &Path) -> PathBuf {
+    bundle.with_file_name(format!(".{}-update-tmp.app", brand::NAME))
+}
+
+/// Undo the effects of a crash inside the fallback move-aside window.
+///
+/// The atomic swap never leaves `bundle` missing, but the fallback used on
+/// filesystems without `RENAME_SWAP` moves `bundle` aside before moving the
+/// staged bundle into place. If the process dies between those two steps, the
+/// installed path is missing and the complete bundles sit at the fixed
+/// fallback paths. Restore the newest one (the staged bundle in `tmp` if it
+/// made it there, otherwise the previous bundle in `backup`), and clear any
+/// leftovers beside an intact bundle.
+///
+/// Run with the install lock held, before reading the installed version.
+#[cfg(target_os = "macos")]
+pub(super) fn recover_interrupted_install(bundle: &Path) -> std::io::Result<()> {
+    let tmp = fallback_tmp_path(bundle);
+    let backup = fallback_backup_path(bundle);
+
+    if bundle.exists() {
+        discard_leftover(&tmp);
+        discard_leftover(&backup);
+        return Ok(());
+    }
+
+    if tmp.exists() {
+        fs::rename(&tmp, bundle)?;
+        tracing::warn!(
+            path = %bundle.display(),
+            "recovered an interrupted update from its staging path"
+        );
+        discard_leftover(&backup);
+    } else if backup.exists() {
+        fs::rename(&backup, bundle)?;
+        tracing::warn!(
+            path = %bundle.display(),
+            "restored the previous app bundle after an interrupted update"
+        );
+    }
+    Ok(())
+}
+
+/// Remove a fallback leftover if it is there, logging instead of failing:
+/// an intact installed bundle is still usable even if cleanup cannot run.
+#[cfg(target_os = "macos")]
+fn discard_leftover(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    if let Err(error) = fs::remove_dir_all(path) {
+        tracing::warn!(
+            %error,
+            path = %path.display(),
+            "could not remove a leftover update bundle"
+        );
+    }
+}
+
+/// Install `stage` over `bundle` when `RENAME_SWAP` is unavailable.
+///
+/// The incoming bundle is first renamed to the fixed `tmp` sibling and the
+/// installed bundle is then moved to the fixed `backup` sibling. The installed
+/// path is absent only between that move and the final rename of `tmp` over
+/// it; nothing can remove that window without an atomic exchange. If the
+/// process dies in the window, `recover_interrupted_install` restores the
+/// newest complete bundle on the next run. If a step fails while this process
+/// is alive, the previous bundle is moved back before returning the error.
+///
+/// Returns the path holding the previous bundle on success.
+#[cfg(target_os = "macos")]
+fn fallback_swap_app_bundle(bundle: &Path, stage: &Path) -> std::io::Result<PathBuf> {
+    fallback_swap_app_bundle_with(bundle, stage, |from, to| fs::rename(from, to))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn fallback_swap_app_bundle_with(
+    bundle: &Path,
+    stage: &Path,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    let tmp = fallback_tmp_path(bundle);
+    let backup = fallback_backup_path(bundle);
+    discard_leftover(&tmp);
+    discard_leftover(&backup);
+
+    // 1. Move the fully staged bundle to a fixed name beside the install path.
+    //    The installed bundle is untouched if this fails.
+    rename(stage, &tmp)?;
+
+    // 2. Move the installed bundle aside. From here until step 3 succeeds the
+    //    installed path is absent; recovery repairs a crash in this window.
+    if let Err(error) = rename(bundle, &backup) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(error);
+    }
+
+    // 3. Move the new bundle into place. On failure, move the original back.
+    if let Err(error) = rename(&tmp, bundle) {
+        match rename(&backup, bundle) {
+            Ok(()) => {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(error);
+            }
+            Err(restore_error) => {
+                // Leave both complete bundles in place so
+                // `recover_interrupted_install` can restore one next run.
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{error}; could not restore {} from {}: {restore_error}",
+                        bundle.display(),
+                        backup.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(backup)
 }
 
 #[cfg(target_os = "macos")]
