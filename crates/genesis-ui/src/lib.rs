@@ -17,5 +17,7 @@ pub mod i18n;
 mod library_view;
 pub mod theme;
 mod update;
+#[cfg(target_os = "macos")]
+pub use update::install_macos_terminate_hook;
 pub use update::{QuitWhen, request_quit};
 pub mod views;
