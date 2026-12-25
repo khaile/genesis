@@ -1309,6 +1309,51 @@ fn a_quit_requested_during_an_install_is_performed_when_the_install_finishes(
     });
 }
 
+/// Closing the last window drops the `GenesisApp` and with it the
+/// `UpdateController` while its detached install task is still running. The
+/// task keeps only a weak entity and the `AsyncApp`, so it must still finish
+/// the install and take the deferred quit.
+#[gpui_kit::test]
+fn a_quit_requested_during_an_install_runs_after_the_controller_is_gone(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let gate = leaked_gate();
+    let (source, answer) = FakeSource::asking_to_quit_during_install("0.2.0", gate);
+    let source = Arc::new(source);
+    let (controller, _) = update_controller_with_gate(cx, &source, gate);
+    let _toasts = record_toasts(&controller, cx);
+
+    // Make the update available first, then start the install synchronously:
+    // `install` takes the quit gate and spawns the detached install task.
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, false, cx)
+    });
+    cx.run_until_parked();
+    controller.update(cx, |controller, cx| controller.install(cx));
+
+    let weak = controller.downgrade();
+    drop(controller);
+    assert!(
+        weak.upgrade().is_none(),
+        "the controller entity must be released with the last window"
+    );
+    cx.run_until_parked();
+
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *answer.lock().unwrap(),
+        Some(QuitWhen::AfterInstall),
+        "the install must still have asked to quit while it ran"
+    );
+    assert!(
+        !gate.install_in_progress(),
+        "the install scope must end even after the controller is dropped"
+    );
+    assert!(
+        !gate.take_deferred_quit(),
+        "the detached install task must still take and perform the deferred quit"
+    );
+}
+
 #[gpui_kit::test]
 fn a_quit_requested_during_a_failed_install_is_still_performed(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
@@ -1372,4 +1417,273 @@ fn a_failed_payload_install_releases_the_quit_gate() {
         "a failed install_payload must release the quit gate"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// CR-D-21: killing the install process at every step must leave a valid app
+// bundle at the installed path (the old one or the new one).
+//
+// The install runs in a child process (this test binary, re-executed for the
+// ignored `cr_d_21_install_child` test). Test-only pause points in `install.rs`
+// (`kill_point`) announce each step and block, and the parent sends SIGKILL
+// there — the same abrupt death macOS `terminate:` causes, but deterministic.
+// The parent then inspects the installed path.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+const CR_D_21_CHILD_TEST: &str = "update::tests::cr_d_21_install_child";
+
+/// Child side of the kill harness. Does nothing unless spawned by the tests
+/// below with a fixture root; runs the real `install_app_bundle` against the
+/// fixture bundle and payload. A configured kill point makes the install pause
+/// until the parent kills this process.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "child process of the CR-D-21 kill-at-every-step test"]
+fn cr_d_21_install_child() {
+    let root = std::env::var_os("GENESIS_CR_D_21_CHILD_ROOT")
+        .expect("GENESIS_CR_D_21_CHILD_ROOT must be set by the CR-D-21 kill harness");
+    let root = PathBuf::from(root);
+    let bundle = root.join("Genesis.app");
+    let new_app = root.join("payload").join("Genesis.app");
+    let target = Version::parse("0.2.0").unwrap();
+    let result = install_app_bundle(&bundle, &new_app, &target);
+    fs::write(root.join("child-result.txt"), format!("{result:?}")).unwrap();
+    assert!(
+        result.is_ok(),
+        "the control install must succeed: {result:?}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstalledApp {
+    Previous,
+    New,
+    Missing,
+}
+
+#[cfg(target_os = "macos")]
+struct KillFixture {
+    root: PathBuf,
+    bundle: PathBuf,
+    kill_dir: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl KillFixture {
+    fn new(tag: &str) -> Self {
+        let root = test_dir(&format!("cr-d-21-kill-{tag}"));
+        let bundle = fake_app_bundle(&root, "Genesis.app", "0.1.17");
+        fake_app_bundle(&root.join("payload"), "Genesis.app", "0.2.0");
+        let kill_dir = root.join("kill");
+        fs::create_dir_all(&kill_dir).unwrap();
+        Self {
+            root,
+            bundle,
+            kill_dir,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cr_d_21_child_command(fixture: &KillFixture) -> std::process::Command {
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", CR_D_21_CHILD_TEST, "--ignored", "--nocapture"])
+        .env("GENESIS_CR_D_21_CHILD_ROOT", &fixture.root)
+        .env("GENESIS_TEST_CR_D_21_KILL_DIR", &fixture.kill_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// Spawn the child install, wait for `point` to be reached, send SIGKILL, and
+/// assert that the process really died from that signal. Returns its stderr
+/// for diagnostics.
+#[cfg(target_os = "macos")]
+fn kill_child_at(fixture: &KillFixture, point: &str, force_fallback: bool) -> String {
+    use std::io::Read as _;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::time::{Duration, Instant};
+
+    let mut command = cr_d_21_child_command(fixture);
+    command.env("GENESIS_TEST_CR_D_21_KILL_AT", point);
+    if force_fallback {
+        command.env("GENESIS_TEST_CR_D_21_FORCE_FALLBACK", "1");
+    }
+    let mut child = command.spawn().expect("spawn the CR-D-21 child install");
+    let marker = fixture.kill_dir.join(format!("reached-{point}"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if marker.exists() {
+            break;
+        }
+        if let Some(status) = child.try_wait().expect("wait on the CR-D-21 child") {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            panic!("the install exited ({status}) before reaching {point}: {stderr}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the install to reach {point}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.kill().expect("send SIGKILL to the CR-D-21 child");
+    let output = child.wait_with_output().expect("collect the killed child");
+    assert_eq!(
+        output.status.signal(),
+        Some(9),
+        "the install must die from SIGKILL at {point}; status={:?}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// What a complete app bundle holds at the installed path, or `Missing` when
+/// nothing is there. Any other contents are a corrupt bundle and fail.
+#[cfg(target_os = "macos")]
+fn installed_app(bundle: &Path) -> InstalledApp {
+    match fs::read(bundle.join("Contents/MacOS/genesis")) {
+        Ok(contents) if contents == b"genesis 0.1.17\n" => InstalledApp::Previous,
+        Ok(contents) if contents == b"genesis 0.2.0\n" => InstalledApp::New,
+        Ok(other) => panic!(
+            "corrupt bundle contents at {}: {:?}",
+            bundle.display(),
+            String::from_utf8_lossy(&other)
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => InstalledApp::Missing,
+        Err(error) => panic!("could not read {}: {error}", bundle.display()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn assert_installed_bundle(bundle: &Path, expected: InstalledApp) {
+    let installed = installed_app(bundle);
+    assert_eq!(
+        installed,
+        expected,
+        "unexpected state at the installed path {}",
+        bundle.display()
+    );
+    assert_ne!(
+        installed,
+        InstalledApp::Missing,
+        "no app bundle at the installed path {}",
+        bundle.display()
+    );
+    let version = installed_app_version(bundle)
+        .unwrap_or_else(|| panic!("{} has no readable Info.plist version", bundle.display()));
+    let wanted = match installed {
+        InstalledApp::Previous => "0.1.17",
+        InstalledApp::New => "0.2.0",
+        InstalledApp::Missing => unreachable!(),
+    };
+    assert_eq!(version, Version::parse(wanted).unwrap());
+    assert!(bundle.join("Contents/MacOS/genesis").is_file());
+}
+
+/// A control run: the same child install with no kill point completes and
+/// replaces the old bundle with the new one. This also proves the harness can
+/// drive the real install to completion.
+#[cfg(target_os = "macos")]
+#[test]
+fn cr_d_21_control_install_without_a_kill_installs_the_new_bundle() {
+    use std::time::{Duration, Instant};
+
+    let fixture = KillFixture::new("control");
+    let mut child = cr_d_21_child_command(&fixture)
+        .spawn()
+        .expect("spawn the CR-D-21 control install");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .expect("wait on the CR-D-21 control install")
+        {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the control install did not finish in time"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "the control install failed: {status}");
+    assert_installed_bundle(&fixture.bundle, InstalledApp::New);
+    assert_eq!(
+        leftover_staging_dirs(&fixture.root),
+        Vec::<String>::new(),
+        "a completed install must not leave staged or backup bundles behind"
+    );
+    let _ = fs::remove_dir_all(&fixture.root);
+}
+
+/// Kill the install at every step of the macOS sequence — staging, the atomic
+/// exchange, and cleanup of the previous bundle. After every kill a complete
+/// bundle must exist at the installed path: the previous bundle before the
+/// exchange, the new one after it, never nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn cr_d_21_killing_the_install_at_every_step_leaves_a_valid_bundle_installed() {
+    for (point, expected) in [
+        ("before-stage", InstalledApp::Previous),
+        ("staged", InstalledApp::Previous),
+        ("before-swap", InstalledApp::Previous),
+        ("after-swap", InstalledApp::New),
+        ("swapped", InstalledApp::New),
+        ("cleaned", InstalledApp::New),
+    ] {
+        let fixture = KillFixture::new(&format!("atomic-{point}"));
+        kill_child_at(&fixture, point, false);
+        assert_installed_bundle(&fixture.bundle, expected);
+        let _ = fs::remove_dir_all(&fixture.root);
+    }
+}
+
+/// Filesystems without `RENAME_SWAP` use the move-aside fallback. Killing
+/// between moving the installed bundle to the backup name and moving the
+/// staged bundle into place leaves the installed path missing; that window
+/// cannot be closed without an atomic exchange. Every other step keeps a
+/// valid bundle at the installed path. This test records the exact state at
+/// each fallback step, including that both complete bundles survive beside the
+/// missing path and that the next install's recovery restores the newer one.
+#[cfg(target_os = "macos")]
+#[test]
+fn cr_d_21_fallback_kill_at_every_step_documents_the_move_aside_window() {
+    for (point, expected) in [
+        ("staged", Some(InstalledApp::Previous)),
+        ("fallback-staged", Some(InstalledApp::Previous)),
+        ("fallback-moved-aside", None),
+        ("fallback-placed", Some(InstalledApp::New)),
+        ("swapped", Some(InstalledApp::New)),
+        ("cleaned", Some(InstalledApp::New)),
+    ] {
+        let fixture = KillFixture::new(&format!("fallback-{point}"));
+        kill_child_at(&fixture, point, true);
+        match expected {
+            Some(expected) => assert_installed_bundle(&fixture.bundle, expected),
+            None => {
+                assert_eq!(
+                    installed_app(&fixture.bundle),
+                    InstalledApp::Missing,
+                    "the fallback window leaves the installed path missing"
+                );
+                // Both complete bundles survive beside the installed path, and
+                // recovery on the next install restores the newest one.
+                assert_bundle_contents(&fallback_tmp_path(&fixture.bundle), b"genesis 0.2.0\n");
+                assert_bundle_contents(&fallback_backup_path(&fixture.bundle), b"genesis 0.1.17\n");
+                recover_interrupted_install(&fixture.bundle).unwrap();
+                assert_bundle_contents(&fixture.bundle, b"genesis 0.2.0\n");
+            }
+        }
+        let _ = fs::remove_dir_all(&fixture.root);
+    }
 }

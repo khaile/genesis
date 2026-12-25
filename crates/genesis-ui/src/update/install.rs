@@ -316,6 +316,34 @@ fn unique_suffix() -> String {
     )
 }
 
+/// Test-only pause point for the child-process SIGKILL harness in `tests.rs`.
+///
+/// The harness runs the install in a child test process with
+/// `GENESIS_TEST_CR_D_21_KILL_AT` naming one of the install steps and
+/// `GENESIS_TEST_CR_D_21_KILL_DIR` pointing at a scratch directory. Reaching
+/// that step writes `reached-<step>` into the directory and blocks so the
+/// parent can kill the process there with SIGKILL. Without those variables —
+/// and in every non-test build — this is a no-op.
+#[cfg(all(target_os = "macos", test))]
+fn kill_point(step: &str) {
+    if std::env::var("GENESIS_TEST_CR_D_21_KILL_AT").as_deref() != Ok(step) {
+        return;
+    }
+    let Some(dir) = std::env::var_os("GENESIS_TEST_CR_D_21_KILL_DIR") else {
+        return;
+    };
+    let marker = Path::new(&dir).join(format!("reached-{step}"));
+    if fs::write(&marker, step).is_err() {
+        return;
+    }
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn kill_point(_step: &str) {}
+
 #[cfg(target_os = "macos")]
 pub(super) fn install_payload(extracted: &Path, target: &Version) -> Result<Relaunch> {
     // Close the quit gate for the whole payload install: a quit requested
@@ -390,6 +418,7 @@ pub(super) fn install_app_bundle(
         let _ = fs::remove_dir_all(&stage);
     }
 
+    kill_point("before-stage");
     let mut copy = Command::new("ditto");
     copy.arg(new_app).arg(&stage);
     if let Err(error) = run_command(&mut copy) {
@@ -401,13 +430,28 @@ pub(super) fn install_app_bundle(
             )
         });
     }
+    kill_point("staged");
 
     // Swap the staged bundle into place in a single atomic step so the
     // installed path is never missing, even if the process dies mid-update:
     // a crash before the swap leaves the old bundle, and a crash after it
     // leaves the new one. Filesystems without `RENAME_SWAP` fall back to a
     // move-aside sequence whose window is recovered on the next run.
-    let previous = match replace_app_bundle(bundle, &stage, swap_app_bundle) {
+    //
+    // The child-process kill harness in `tests.rs` forces that fallback with
+    // `GENESIS_TEST_CR_D_21_FORCE_FALLBACK`; production only falls back when
+    // the filesystem reports the exchange is unsupported.
+    #[cfg(test)]
+    let swap = |bundle: &Path, stage: &Path| {
+        if std::env::var_os("GENESIS_TEST_CR_D_21_FORCE_FALLBACK").is_some() {
+            // ENOTSUP: the error `swap_is_unsupported` maps to the fallback.
+            return Err(std::io::Error::from_raw_os_error(45));
+        }
+        swap_app_bundle(bundle, stage)
+    };
+    #[cfg(not(test))]
+    let swap = swap_app_bundle;
+    let previous = match replace_app_bundle(bundle, &stage, swap) {
         Ok(previous) => previous,
         Err(error) => {
             let _ = fs::remove_dir_all(&stage);
@@ -419,6 +463,7 @@ pub(super) fn install_app_bundle(
             });
         }
     };
+    kill_point("swapped");
     // The previous bundle now sits at the staging path (atomic swap) or the
     // fallback backup path; remove it.
     if let Err(error) = fs::remove_dir_all(&previous) {
@@ -428,6 +473,7 @@ pub(super) fn install_app_bundle(
             "could not remove the previous app bundle"
         );
     }
+    kill_point("cleaned");
 
     Ok(target.clone())
 }
@@ -468,10 +514,12 @@ pub(super) fn swap_app_bundle(bundle: &Path, stage: &Path) -> std::io::Result<()
 
     let from = c_path(bundle)?;
     let to = c_path(stage)?;
+    kill_point("before-swap");
     // SAFETY: `from` and `to` are live NUL-terminated strings for the duration
     // of the call, and `renamex_np` only reads them.
     let status = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_SWAP) };
     if status == 0 {
+        kill_point("after-swap");
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
@@ -613,6 +661,7 @@ pub(super) fn fallback_swap_app_bundle_with(
     // 1. Move the fully staged bundle to a fixed name beside the install path.
     //    The installed bundle is untouched if this fails.
     rename(stage, &tmp)?;
+    kill_point("fallback-staged");
 
     // 2. Move the installed bundle aside. From here until step 3 succeeds the
     //    installed path is absent; recovery repairs a crash in this window.
@@ -620,6 +669,7 @@ pub(super) fn fallback_swap_app_bundle_with(
         let _ = fs::remove_dir_all(&tmp);
         return Err(error);
     }
+    kill_point("fallback-moved-aside");
 
     // 3. Move the new bundle into place. On failure, move the original back.
     if let Err(error) = rename(&tmp, bundle) {
@@ -642,6 +692,7 @@ pub(super) fn fallback_swap_app_bundle_with(
             }
         }
     }
+    kill_point("fallback-placed");
     Ok(backup)
 }
 
