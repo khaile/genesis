@@ -354,6 +354,9 @@ struct FakeSource {
     install_error: Mutex<Option<String>>,
     checks: AtomicUsize,
     installs: AtomicUsize,
+    /// Run at the start of `install`, standing in for the user asking to quit
+    /// while the install runs.
+    during_install: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl FakeSource {
@@ -375,6 +378,23 @@ impl FakeSource {
             ..Self::with_release("0.2.0")
         }
     }
+
+    /// A source whose install asks `gate` to quit while it runs, recording
+    /// the answer the gate gave.
+    fn asking_to_quit_during_install(
+        version: &str,
+        gate: &'static QuitGate,
+    ) -> (Self, Arc<Mutex<Option<QuitWhen>>>) {
+        let answer = Arc::new(Mutex::new(None));
+        let recorded = answer.clone();
+        let source = Self {
+            during_install: Mutex::new(Some(Box::new(move || {
+                *recorded.lock().unwrap() = Some(gate.request_quit());
+            }))),
+            ..Self::with_release(version)
+        };
+        (source, answer)
+    }
 }
 
 impl UpdateSource for FakeSource {
@@ -385,6 +405,9 @@ impl UpdateSource for FakeSource {
 
     fn install(&self, _info: &UpdateInfo, progress: Progress) -> Result<Relaunch> {
         self.installs.fetch_add(1, Ordering::SeqCst);
+        if let Some(during) = self.during_install.lock().unwrap().as_ref() {
+            during();
+        }
         if let Some(error) = self.install_error.lock().unwrap().as_deref() {
             return Err(anyhow!(error.to_string()));
         }
@@ -401,16 +424,29 @@ fn update_controller(
     cx: &mut TestAppContext,
     source: &Arc<FakeSource>,
 ) -> Entity<UpdateController> {
+    // Every controller gets its own gate so parallel tests never share
+    // install state. A test that inspects the gate uses
+    // `update_controller_with_gate` instead.
+    update_controller_with_gate(cx, source, Box::leak(Box::new(QuitGate::new()))).0
+}
+
+fn update_controller_with_gate(
+    cx: &mut TestAppContext,
+    source: &Arc<FakeSource>,
+    gate: &'static QuitGate,
+) -> (Entity<UpdateController>, &'static QuitGate) {
     let source: Arc<dyn UpdateSource> = source.clone();
-    cx.new(move |_| {
-        UpdateController::with_source(
+    let controller = cx.new(move |_| {
+        UpdateController::with_source_and_gate(
             BuildInfo {
                 version: "0.1.0",
                 commit: "test",
             },
             source,
+            gate,
         )
-    })
+    });
+    (controller, gate)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -908,4 +944,222 @@ fn concurrent_installs_never_leave_the_older_bundle_installed() {
         assert_eq!(leftover_staging_dirs(&dir), Vec::<String>::new());
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Quit gate: a quit requested while an update install runs waits until the
+// install finishes (CR-D-21).
+// ---------------------------------------------------------------------------
+
+fn leaked_gate() -> &'static QuitGate {
+    Box::leak(Box::new(QuitGate::new()))
+}
+
+#[test]
+fn a_quit_with_no_install_runs_immediately() {
+    let gate = leaked_gate();
+    assert!(!gate.install_in_progress());
+    assert_eq!(gate.request_quit(), QuitWhen::Now);
+    assert!(
+        !gate.take_deferred_quit(),
+        "an immediate quit leaves nothing deferred"
+    );
+}
+
+#[test]
+fn a_quit_during_an_install_waits_for_the_install_to_end() {
+    let gate = leaked_gate();
+    let guard = gate.guard();
+    assert!(gate.install_in_progress());
+
+    assert_eq!(gate.request_quit(), QuitWhen::AfterInstall);
+    assert!(
+        !gate.take_deferred_quit(),
+        "the quit must not run while the install is still running"
+    );
+
+    drop(guard);
+    assert!(!gate.install_in_progress());
+    assert!(
+        gate.take_deferred_quit(),
+        "the deferred quit runs once the install ends"
+    );
+    assert!(
+        !gate.take_deferred_quit(),
+        "the deferred quit runs only once"
+    );
+}
+
+#[test]
+fn nested_install_scopes_only_reopen_the_gate_when_the_last_one_ends() {
+    let gate = leaked_gate();
+    // The update controller holds one scope around the whole install and
+    // install_payload holds another around the bundle swap.
+    let controller = gate.guard();
+    let payload = gate.guard();
+    assert_eq!(gate.request_quit(), QuitWhen::AfterInstall);
+
+    drop(payload);
+    assert!(
+        gate.install_in_progress(),
+        "the controller's scope is still open"
+    );
+    assert!(!gate.take_deferred_quit());
+
+    drop(controller);
+    assert!(!gate.install_in_progress());
+    assert!(gate.take_deferred_quit());
+}
+
+#[test]
+fn a_failed_install_reopens_the_gate_and_still_quits() {
+    let gate = leaked_gate();
+    let install = || -> Result<(), &'static str> {
+        let _guard = gate.guard();
+        assert_eq!(gate.request_quit(), QuitWhen::AfterInstall);
+        Err("disk full")
+    };
+
+    assert_eq!(install(), Err("disk full"));
+    assert!(
+        !gate.install_in_progress(),
+        "an error must not leave the gate closed"
+    );
+    assert!(
+        gate.take_deferred_quit(),
+        "the deferred quit must still run after a failed install"
+    );
+}
+
+#[test]
+fn a_panicking_install_reopens_the_gate_and_still_quits() {
+    let gate = leaked_gate();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = gate.guard();
+        assert_eq!(gate.request_quit(), QuitWhen::AfterInstall);
+        panic!("install blew up");
+    }));
+
+    assert!(outcome.is_err());
+    assert!(
+        !gate.install_in_progress(),
+        "the guard must release while unwinding"
+    );
+    assert!(
+        gate.take_deferred_quit(),
+        "a pending quit must still run after a panic"
+    );
+}
+
+#[test]
+fn a_quit_after_the_install_ended_runs_immediately_and_consumes_the_request() {
+    let gate = leaked_gate();
+    let guard = gate.guard();
+    assert_eq!(gate.request_quit(), QuitWhen::AfterInstall);
+    drop(guard);
+
+    // The user asks to quit again before the deferred quit is taken: it runs
+    // immediately, and the finished install's end must not quit a second time.
+    assert_eq!(gate.request_quit(), QuitWhen::Now);
+    assert!(!gate.take_deferred_quit());
+}
+
+#[gpui_kit::test]
+fn a_quit_requested_during_an_install_is_performed_when_the_install_finishes(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let gate = leaked_gate();
+    let (source, answer) = FakeSource::asking_to_quit_during_install("0.2.0", gate);
+    let source = Arc::new(source);
+    let (controller, _) = update_controller_with_gate(cx, &source, gate);
+    let _toasts = record_toasts(&controller, cx);
+
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Toast, true, cx)
+    });
+    cx.run_until_parked();
+
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *answer.lock().unwrap(),
+        Some(QuitWhen::AfterInstall),
+        "a quit during the install must be deferred, not carried out"
+    );
+    assert!(
+        !gate.install_in_progress(),
+        "the install scope must end with the install"
+    );
+    assert!(
+        !gate.take_deferred_quit(),
+        "the controller must have taken the deferred quit and performed it"
+    );
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::Ready { .. }));
+    });
+}
+
+#[gpui_kit::test]
+fn a_quit_requested_during_a_failed_install_is_still_performed(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let gate = leaked_gate();
+    let (source, answer) = FakeSource::asking_to_quit_during_install("0.2.0", gate);
+    *source.install_error.lock().unwrap() = Some("disk full".into());
+    let source = Arc::new(source);
+    let (controller, _) = update_controller_with_gate(cx, &source, gate);
+    let _toasts = record_toasts(&controller, cx);
+
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Toast, true, cx)
+    });
+    cx.run_until_parked();
+
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    assert_eq!(*answer.lock().unwrap(), Some(QuitWhen::AfterInstall));
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::Error));
+    });
+    assert!(
+        !gate.install_in_progress(),
+        "a failed install must not leave the gate closed"
+    );
+    assert!(
+        !gate.take_deferred_quit(),
+        "the deferred quit must have been performed after the failure"
+    );
+}
+
+#[gpui_kit::test]
+fn an_install_without_a_quit_request_leaves_nothing_pending(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let gate = leaked_gate();
+    let source = Arc::new(FakeSource::with_release("0.2.0"));
+    let (controller, _) = update_controller_with_gate(cx, &source, gate);
+    let _toasts = record_toasts(&controller, cx);
+
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, true, cx)
+    });
+    cx.run_until_parked();
+
+    assert_eq!(source.installs.load(Ordering::SeqCst), 1);
+    assert!(!gate.install_in_progress());
+    assert!(!gate.take_deferred_quit());
+}
+
+/// The payload install holds its own install scope. When it fails early the
+/// scope must still be released, or every later quit would be deferred.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_failed_payload_install_releases_the_quit_gate() {
+    let dir = test_dir("payload-gate");
+    // An empty directory is not an extracted app archive, so install_payload
+    // fails early (and, on a cargo build, cannot install over itself anyway).
+    let result = install_payload(&dir, &Version::parse("9.9.9").unwrap());
+    assert!(result.is_err());
+    assert!(
+        !QUIT_GATE.install_in_progress(),
+        "a failed install_payload must release the quit gate"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

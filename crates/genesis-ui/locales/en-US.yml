@@ -289,4 +289,5 @@ update:
   restart_failed: "Could not restart: %{error}"
   restart_ready: "An update is installed. Restart to use it."
   restart_now: "Restart now"
+  finishing_before_quit: "Finishing the update before quitting…"
   dismiss: "Dismiss"
