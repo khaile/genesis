@@ -776,13 +776,17 @@ fn relaunch_asks_the_new_process_to_wait_for_the_instance_lock() {
     relaunch.launch().unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !record.exists() && Instant::now() < deadline {
+    let mut recorded = String::new();
+    while Instant::now() < deadline {
+        // The shell's redirect creates the file before printf writes, so wait
+        // for the argument itself rather than for the file to appear.
+        recorded = fs::read_to_string(&record).unwrap_or_default();
+        if recorded == genesis_core::lock::WAIT_FOR_INSTANCE_ARG {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(
-        fs::read_to_string(&record).unwrap(),
-        genesis_core::lock::WAIT_FOR_INSTANCE_ARG
-    );
+    assert_eq!(recorded, genesis_core::lock::WAIT_FOR_INSTANCE_ARG);
     let _ = fs::remove_dir_all(&dir);
 }
 
