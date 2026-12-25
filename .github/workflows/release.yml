@@ -19,6 +19,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Install macOS dependencies
+        uses: ./.github/actions/macos-deps
+
       - name: Install Metal toolchain
         run: |
           if xcodebuild -showComponent MetalToolchain 2>/dev/null | grep -q 'Status: uninstalled'; then

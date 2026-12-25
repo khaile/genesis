@@ -26,7 +26,7 @@ rust-i18n = "4.2.4"
 rusqlite = { version = "0.44.0", default-features = false, features = [
     "bundled",
 ] }
-rust-s3 = { version = "0.39.0", default-features = false, features = [
+rust-s3 = { version = "0.39.1", default-features = false, features = [
     "fail-on-err",
     "tokio-rustls-tls",
 ] }
