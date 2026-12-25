@@ -1,11 +1,11 @@
 //! Downloading, verifying, and installing a release in place.
 
 use std::{
-    fs,
+    fmt, fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -30,6 +30,74 @@ fn app_executable(bundle: &Path) -> PathBuf {
     bundle.join("Contents").join("MacOS").join(brand::NAME)
 }
 
+/// How long `Relaunch::launch` watches a freshly spawned replacement process
+/// for an early exit before assuming that it started successfully.
+const LAUNCH_CHECK_WINDOW: Duration = Duration::from_millis(750);
+
+/// How often the launch check polls the child process.
+const LAUNCH_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Why a relaunch failed before the replacement build was known to be running.
+#[derive(Debug)]
+pub(super) enum LaunchError {
+    /// The replacement executable could not be started at all.
+    Spawn {
+        executable: PathBuf,
+        source: std::io::Error,
+    },
+    /// The replacement process exited with a failure status before taking over.
+    Exited {
+        executable: PathBuf,
+        status: ExitStatus,
+        /// Trimmed standard error captured from the failed process.
+        stderr: String,
+    },
+    /// The replacement process's exit status could not be checked.
+    Wait {
+        executable: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Spawn { executable, source } => {
+                write!(f, "could not launch {}: {source}", executable.display())
+            }
+            Self::Exited {
+                executable,
+                status,
+                stderr,
+            } => {
+                write!(
+                    f,
+                    "{} exited during launch ({status})",
+                    executable.display()
+                )?;
+                if !stderr.is_empty() {
+                    write!(f, ": {stderr}")?;
+                }
+                Ok(())
+            }
+            Self::Wait { executable, source } => write!(
+                f,
+                "could not check whether {} started: {source}",
+                executable.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LaunchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn { source, .. } | Self::Wait { source, .. } => Some(source),
+            Self::Exited { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Relaunch {
     pub(super) executable: PathBuf,
@@ -40,21 +108,97 @@ pub(super) struct Relaunch {
 }
 
 impl Relaunch {
-    pub(super) fn launch(&self) -> Result<()> {
+    pub(super) fn launch(&self) -> Result<(), LaunchError> {
         // Launch the executable inside the bundle directly instead of going
         // through `open -n`: a bundle that sets `LSMultipleInstancesProhibited`
         // refuses a second LaunchServices instance while this process is still
         // alive. The new process waits for the single-instance lock this one
         // releases when it quits.
-        Command::new(&self.executable)
-            .arg(genesis_core::lock::WAIT_FOR_INSTANCE_ARG)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("could not launch {}", self.executable.display()))?;
-        Ok(())
+        //
+        // `Command::output()` cannot be used here: the replacement keeps
+        // running while it waits for that lock, so waiting for it to exit would
+        // deadlock the restart. Spawn it and poll briefly for an early failure.
+        launch_executable(&self.executable)
     }
+}
+
+fn launch_executable(executable: &Path) -> Result<(), LaunchError> {
+    launch_executable_within(executable, LAUNCH_CHECK_WINDOW)
+}
+
+/// Spawn `executable` and return an error if it exits unsuccessfully within
+/// `window`.
+///
+/// `spawn()` only proves the process started, not that the replacement build
+/// can run: a damaged bundle, a binary for another architecture, or a
+/// Gatekeeper block can make it exit immediately. A child still alive after
+/// `window` is assumed to be starting normally (it waits for the single-instance
+/// lock until this process quits). There is no portable "ready" signal to wait
+/// for, so this is a short heuristic rather than a guarantee.
+pub(super) fn launch_executable_within(
+    executable: &Path,
+    window: Duration,
+) -> Result<(), LaunchError> {
+    // Capture stderr in an unnamed temp file rather than a pipe: when the
+    // relaunch succeeds the replacement outlives this process, and closing a
+    // pipe would make its later stderr writes fail. The temp file disappears
+    // once both the child's and our handles close.
+    let mut stderr = tempfile::tempfile().map_err(launch_failure(executable))?;
+    let child_stderr = stderr.try_clone().map_err(launch_failure(executable))?;
+    let mut child = Command::new(executable)
+        .arg(genesis_core::lock::WAIT_FOR_INSTANCE_ARG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(child_stderr))
+        .spawn()
+        .map_err(launch_failure(executable))?;
+    match wait_for_early_exit(&mut child, window) {
+        Ok(None) => Ok(()),
+        Ok(Some(status)) if status.success() => Ok(()),
+        Ok(Some(status)) => Err(LaunchError::Exited {
+            executable: executable.to_path_buf(),
+            status,
+            stderr: read_stderr(&mut stderr),
+        }),
+        Err(source) => Err(LaunchError::Wait {
+            executable: executable.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Map an I/O error from setting up or spawning the replacement to `Spawn`.
+fn launch_failure(executable: &Path) -> impl Fn(std::io::Error) -> LaunchError + '_ {
+    move |source| LaunchError::Spawn {
+        executable: executable.to_path_buf(),
+        source,
+    }
+}
+
+/// Watch the child for up to `window` and return the exit status when it
+/// exits; `None` means it is still running.
+fn wait_for_early_exit(child: &mut Child, window: Duration) -> std::io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + window;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(LAUNCH_POLL_INTERVAL.min(deadline - now));
+    }
+}
+
+/// Trimmed stderr from a failed child, read from its capture file.
+fn read_stderr(file: &mut std::fs::File) -> String {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let _ = file.seek(SeekFrom::Start(0));
+    let mut bytes = Vec::new();
+    let _ = file.read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).trim().to_string()
 }
 
 /// Size ceiling for a downloaded release archive. The checksums file and API

@@ -408,20 +408,34 @@ impl UpdateController {
     }
 
     /// Start the freshly installed build and quit this process.
+    ///
+    /// The app quits only once the launch is confirmed. On failure it stays
+    /// running and offers Restart again, keeping the installed update `Ready`
+    /// so it is not downloaded a second time.
     pub(crate) fn restart(&mut self, cx: &mut Context<Self>) {
+        self.restart_with(cx, |cx| cx.quit());
+    }
+
+    /// `restart` with the quit action injected so tests can observe whether
+    /// the app would quit without tearing down the test harness.
+    fn restart_with(&mut self, cx: &mut Context<Self>, quit: impl FnOnce(&mut Context<Self>)) {
         let UpdateStatus::Ready { relaunch } = &self.status else {
             return;
         };
         let relaunch = relaunch.clone();
         match relaunch.launch() {
-            Ok(()) => cx.quit(),
+            Ok(()) => quit(cx),
             Err(error) => {
-                let message = format!("{error:#}");
+                let message = format!("{error}");
                 tracing::warn!(%message, "update restart failed");
                 cx.emit(UpdateEvent::Toast {
-                    message: t!("update.restart_failed", error = message)
-                        .into_owned()
-                        .into(),
+                    message: t!(
+                        "update.restart_failed",
+                        brand = brand::DISPLAY_NAME,
+                        error = message
+                    )
+                    .into_owned()
+                    .into(),
                     kind: StatusKind::Error,
                     // The build is already on disk. Keep Restart available so
                     // the user can retry without a second download.

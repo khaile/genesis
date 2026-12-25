@@ -407,6 +407,9 @@ use gpui_kit::{AppContext, Entity, TestAppContext};
 struct FakeSource {
     release: Mutex<Option<UpdateInfo>>,
     install_error: Mutex<Option<String>>,
+    /// Executable returned in the installed `Relaunch`; defaults to a path
+    /// that does not exist so a restart fails unless a test provides one.
+    relaunch_executable: Mutex<Option<PathBuf>>,
     checks: AtomicUsize,
     installs: AtomicUsize,
     /// Run at the start of `install`, standing in for the user asking to quit
@@ -430,6 +433,14 @@ impl FakeSource {
     fn failing_install(error: &str) -> Self {
         Self {
             install_error: Mutex::new(Some(error.to_string())),
+            ..Self::with_release("0.2.0")
+        }
+    }
+
+    /// A source whose installed update relaunches the given executable.
+    fn relaunching(executable: PathBuf) -> Self {
+        Self {
+            relaunch_executable: Mutex::new(Some(executable)),
             ..Self::with_release("0.2.0")
         }
     }
@@ -468,8 +479,14 @@ impl UpdateSource for FakeSource {
         }
         let _ = progress.send((50, Some(100)));
         let _ = progress.send((100, Some(100)));
+        let executable = self
+            .relaunch_executable
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/nonexistent/genesis"));
         Ok(Relaunch {
-            executable: PathBuf::from("/nonexistent/genesis"),
+            executable,
             installed_version: None,
         })
     }
@@ -809,9 +826,19 @@ fn appdata_version_reads_the_newest_release() {
 }
 
 #[cfg(unix)]
+fn executable_script(name: &str, body: &str) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = test_dir(name);
+    let script = dir.join("genesis");
+    fs::write(&script, format!("#!/bin/sh\n{body}")).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    (dir, script)
+}
+
+#[cfg(unix)]
 #[test]
 fn relaunch_asks_the_new_process_to_wait_for_the_instance_lock() {
-    use std::os::unix::fs::PermissionsExt as _;
     use std::time::{Duration, Instant};
 
     let dir = test_dir("relaunch");
@@ -822,6 +849,7 @@ fn relaunch_asks_the_new_process_to_wait_for_the_instance_lock() {
         format!("#!/bin/sh\nprintf '%s' \"$*\" > '{}'\n", record.display()),
     )
     .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
     let relaunch = Relaunch {
@@ -837,6 +865,147 @@ fn relaunch_asks_the_new_process_to_wait_for_the_instance_lock() {
     assert_eq!(
         fs::read_to_string(&record).unwrap(),
         genesis_core::lock::WAIT_FOR_INSTANCE_ARG
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn relaunch_that_exits_cleanly_is_a_success() {
+    let (dir, script) = executable_script("relaunch-exit-zero", "exit 0\n");
+    let relaunch = Relaunch {
+        executable: script,
+        installed_version: None,
+    };
+
+    assert!(relaunch.launch().is_ok());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn relaunch_that_exits_with_an_error_reports_status_and_stderr() {
+    let (dir, script) = executable_script(
+        "relaunch-exit-error",
+        "printf '  dyld: missing library  \\n' >&2\nexit 3\n",
+    );
+    let relaunch = Relaunch {
+        executable: script,
+        installed_version: None,
+    };
+
+    let error = relaunch.launch().unwrap_err();
+    match &error {
+        LaunchError::Exited { status, stderr, .. } => {
+            assert_eq!(status.code(), Some(3));
+            assert_eq!(stderr, "dyld: missing library");
+        }
+        other => panic!("expected an early exit error, got {other:?}"),
+    }
+    let message = error.to_string();
+    assert!(message.contains("exit status: 3"), "{message}");
+    assert!(message.contains("dyld: missing library"), "{message}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn relaunch_that_cannot_spawn_reports_a_spawn_error() {
+    let dir = test_dir("relaunch-spawn-error");
+    let relaunch = Relaunch {
+        executable: dir.join("missing-genesis"),
+        installed_version: None,
+    };
+
+    let error = relaunch.launch().unwrap_err();
+    match &error {
+        LaunchError::Spawn { source, .. } => {
+            assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+        }
+        other => panic!("expected a spawn error, got {other:?}"),
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn relaunch_still_running_after_the_check_window_is_assumed_to_have_started() {
+    let (dir, script) = executable_script("relaunch-still-running", "sleep 1\n");
+
+    let result = launch_executable_within(&script, std::time::Duration::from_millis(100));
+    assert!(result.is_ok());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Manual repro of the original bug: after an update is installed, replace
+/// `Contents/MacOS/genesis` inside the installed `Genesis.app` with a
+/// non-executable file or a script that prints an error and exits non-zero,
+/// then click Restart. The old app must stay open with the error toast instead
+/// of quitting.
+#[gpui_kit::test]
+fn failed_restart_does_not_quit_and_offers_a_retry(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let source = Arc::new(FakeSource::with_release("0.2.0"));
+    let controller = update_controller(cx, &source);
+    let toasts = record_toasts(&controller, cx);
+
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, true, cx)
+    });
+    cx.run_until_parked();
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::Ready { .. }));
+    });
+
+    // FakeSource points the relaunch at a nonexistent executable, so launch
+    // fails. The old app must keep running and report the failure.
+    let mut quit_called = false;
+    controller.update(cx, |controller, cx| {
+        controller.restart_with(cx, |_| quit_called = true);
+    });
+    assert!(!quit_called, "a failed relaunch must not quit the app");
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::Ready { .. }));
+    });
+    let toasts = toasts.lock().unwrap();
+    let last = toasts.last().unwrap();
+    assert_eq!(last.kind, StatusKind::Error);
+    assert_eq!(last.action, Some(UpdateAction::Restart));
+    assert!(
+        last.message.contains("Please relaunch manually"),
+        "{}",
+        last.message
+    );
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn successful_restart_quits_and_shows_no_error(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (dir, script) = executable_script("restart-quits", "exit 0\n");
+    let source = Arc::new(FakeSource::relaunching(script));
+    let controller = update_controller(cx, &source);
+    let toasts = record_toasts(&controller, cx);
+
+    controller.update(cx, |controller, cx| {
+        controller.check(CheckNotice::Silent, true, cx)
+    });
+    cx.run_until_parked();
+    controller.update(cx, |controller, _| {
+        assert!(matches!(controller.status, UpdateStatus::Ready { .. }));
+    });
+
+    let mut quit_called = false;
+    controller.update(cx, |controller, cx| {
+        controller.restart_with(cx, |_| quit_called = true);
+    });
+    assert!(quit_called, "a confirmed relaunch must quit the old app");
+    assert!(
+        toasts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|toast| toast.kind != StatusKind::Error),
+        "a successful restart must not show an error toast"
     );
     let _ = fs::remove_dir_all(&dir);
 }

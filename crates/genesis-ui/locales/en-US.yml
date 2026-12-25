@@ -286,7 +286,7 @@ update:
   check_failed: "Could not check for updates: %{error}"
   installed: "Version %{version} is installed. Restart to use it."
   install_failed: "Could not install the update: %{error}"
-  restart_failed: "Could not restart: %{error}"
+  restart_failed: "Could not restart %{brand}: %{error}. Please relaunch manually."
   restart_ready: "An update is installed. Restart to use it."
   restart_now: "Restart now"
   finishing_before_quit: "Finishing the update before quitting…"
