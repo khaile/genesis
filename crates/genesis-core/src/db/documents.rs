@@ -1,5 +1,6 @@
 //! Document, reading-state, and settings queries.
 
+use super::sync::bind_pending_rename;
 use super::{Db, document_from_row, now_unix};
 use anyhow::Result;
 use genesis_types::{Document, LibraryEntry, ReadingState};
@@ -174,6 +175,11 @@ impl Db {
                 existing.local_path = document.local_path.clone();
                 existing.updated_at = updated_at;
             }
+            // A rename recorded before the document had any bucket object must
+            // follow the key that registration just gave it.
+            if let Some(key) = existing.remote_key.as_deref() {
+                bind_pending_rename(&tx, &existing.id, key)?;
+            }
             existing
         } else {
             release_remote_key(
@@ -234,6 +240,11 @@ impl Db {
              WHERE id = ?1",
             params![id, remote_key, bucket, now_unix()],
         )?;
+        // A rename recorded before the document had an object becomes a move
+        // from the key assigned here.
+        if let Some(key) = remote_key {
+            bind_pending_rename(&tx, id, key)?;
+        }
         tx.commit()?;
         Ok(())
     }

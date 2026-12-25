@@ -274,6 +274,173 @@ fn renaming_back_records_the_return_trip() {
 }
 
 #[test]
+fn renaming_before_the_first_upload_remembers_the_desired_key() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "s3:test/books";
+    let mut document = sample_document("abc");
+    document.file_name = "Before.pdf".to_string();
+    document.bucket = Some(scope.to_string());
+    db.upsert_document(&document).unwrap();
+
+    db.rename_document_and_queue("abc", "After", "After.pdf", Some("pdfs/After.pdf"))
+        .unwrap();
+    assert_eq!(
+        db.pending_rename("abc").unwrap(),
+        Some((String::new(), "pdfs/After.pdf".to_string())),
+        "a first upload has no object yet, so the journal remembers only the wanted key"
+    );
+    assert!(
+        db.pending_renames(scope).unwrap().is_empty(),
+        "there is no object to move until the upload records one"
+    );
+
+    // A second rename before the upload commits replaces the target, not the source.
+    db.rename_document_and_queue("abc", "Later", "Later.pdf", Some("pdfs/Later.pdf"))
+        .unwrap();
+    assert_eq!(
+        db.pending_rename("abc").unwrap(),
+        Some((String::new(), "pdfs/Later.pdf".to_string()))
+    );
+
+    // Nothing of ours is in the bucket yet, so removal must not tombstone the wanted name.
+    let removed = db.remove_document_and_mark_deleted("abc").unwrap().unwrap();
+    assert!(removed.keys.is_empty());
+    assert!(db.deleted_objects(scope).unwrap().is_empty());
+}
+
+#[test]
+fn recording_the_first_upload_binds_a_rename_that_landed_during_it() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "s3:test/books";
+    let mut document = sample_document("abc");
+    document.file_name = "Before.pdf".to_string();
+    document.bucket = Some(scope.to_string());
+    db.upsert_document(&document).unwrap();
+    db.rename_document_and_queue("abc", "After", "After.pdf", Some("pdfs/After.pdf"))
+        .unwrap();
+
+    assert!(
+        db.record_upload("abc", scope, "pdfs/Before.pdf", "etag", 99)
+            .unwrap()
+    );
+
+    let document = db.get_document("abc").unwrap().unwrap();
+    assert_eq!(document.file_name, "After.pdf");
+    assert_eq!(document.remote_key.as_deref(), Some("pdfs/Before.pdf"));
+    assert_eq!(
+        db.pending_rename("abc").unwrap(),
+        Some(("pdfs/Before.pdf".to_string(), "pdfs/After.pdf".to_string())),
+        "the upload landed under the old name, so the next move starts from that key"
+    );
+    assert_eq!(
+        db.pending_renames(scope).unwrap(),
+        vec![(
+            "abc".to_string(),
+            "pdfs/Before.pdf".to_string(),
+            "pdfs/After.pdf".to_string()
+        )]
+    );
+}
+
+#[test]
+fn recording_an_upload_at_the_wanted_key_settles_the_intent() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "s3:test/books";
+    let mut document = sample_document("abc");
+    document.file_name = "Before.pdf".to_string();
+    document.bucket = Some(scope.to_string());
+    db.upsert_document(&document).unwrap();
+    db.rename_document_and_queue("abc", "After", "After.pdf", Some("pdfs/After.pdf"))
+        .unwrap();
+
+    assert!(
+        db.record_upload("abc", scope, "pdfs/After.pdf", "etag", 99)
+            .unwrap()
+    );
+
+    let document = db.get_document("abc").unwrap().unwrap();
+    assert_eq!(document.remote_key.as_deref(), Some("pdfs/After.pdf"));
+    assert!(
+        db.pending_rename("abc").unwrap().is_none(),
+        "an upload that already used the new name needs no follow-up move"
+    );
+}
+
+#[test]
+fn assigning_a_remote_key_binds_a_first_upload_rename() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "s3:test/books";
+    let mut document = sample_document("abc");
+    document.file_name = "Before.pdf".to_string();
+    document.bucket = Some(scope.to_string());
+    db.upsert_document(&document).unwrap();
+    db.rename_document_and_queue("abc", "After", "After.pdf", Some("pdfs/After.pdf"))
+        .unwrap();
+
+    // Re-importing the same bytes under their bucket key takes this path.
+    db.set_remote_key("abc", Some("pdfs/Before.pdf"), Some(scope))
+        .unwrap();
+    assert_eq!(
+        db.pending_rename("abc").unwrap(),
+        Some(("pdfs/Before.pdf".to_string(), "pdfs/After.pdf".to_string())),
+        "the key assigned outside record_upload must bind the intent too"
+    );
+
+    let mut other = sample_document("def");
+    other.file_name = "Original.pdf".to_string();
+    other.bucket = Some(scope.to_string());
+    db.upsert_document(&other).unwrap();
+    db.rename_document_and_queue("def", "Wanted", "Wanted.pdf", Some("pdfs/Wanted.pdf"))
+        .unwrap();
+    let mut downloaded = other.clone();
+    downloaded.remote_key = Some("pdfs/Original.pdf".to_string());
+    db.register_remote_document(&downloaded, scope, "pdfs/Original.pdf")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        db.pending_rename("def").unwrap(),
+        Some((
+            "pdfs/Original.pdf".to_string(),
+            "pdfs/Wanted.pdf".to_string()
+        )),
+        "registration from a download must bind the intent to the downloaded key"
+    );
+}
+
+#[test]
+fn renaming_back_before_the_first_upload_lands_on_the_original_name() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "s3:test/books";
+    let mut document = sample_document("abc");
+    document.title = "Before".to_string();
+    document.file_name = "Before.pdf".to_string();
+    document.bucket = Some(scope.to_string());
+    db.upsert_document(&document).unwrap();
+
+    db.rename_document_and_queue("abc", "After", "After.pdf", Some("pdfs/After.pdf"))
+        .unwrap();
+    db.rename_document_and_queue("abc", "Before", "Before.pdf", Some("pdfs/Before.pdf"))
+        .unwrap();
+    assert!(
+        db.record_upload("abc", scope, "pdfs/Before.pdf", "etag", 99)
+            .unwrap()
+    );
+
+    assert!(
+        db.pending_rename("abc").unwrap().is_none(),
+        "an upload under the restored name already matches the intent"
+    );
+    assert_eq!(
+        db.get_document("abc")
+            .unwrap()
+            .unwrap()
+            .remote_key
+            .as_deref(),
+        Some("pdfs/Before.pdf")
+    );
+}
+
+#[test]
 fn bookmarks_toggle_and_cascade() {
     let db = Db::open_in_memory().unwrap();
     db.upsert_document(&sample_document("abc")).unwrap();
