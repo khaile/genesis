@@ -3,6 +3,7 @@
 use super::documents::release_remote_key;
 use super::{Db, RemovedDocument, SyncRecord, document_from_row, now_unix};
 use anyhow::Result;
+use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
 use rusqlite::params;
 use std::path::Path;
@@ -66,9 +67,11 @@ impl Db {
     /// the same transaction. The caller deletes local files and requests the
     /// remote deletions after the commit; a crash leaves retryable markers.
     ///
-    /// A pending rename names the key the document wants, which can already
-    /// belong to another live document. That key is not this document's object,
-    /// so it is left alone.
+    /// Keys the row does not name yet are included too: a pending rename's
+    /// source and target, and the key an in-flight upload is writing. A pending
+    /// rename names the key the document wants, which can already belong to
+    /// another live document. That key is not this document's object, so it is
+    /// left alone.
     pub(crate) fn remove_document_and_mark_deleted(
         &self,
         id: &str,
@@ -100,11 +103,24 @@ impl Db {
             keys.push(old_key);
             keys.push(new_key);
         }
+        let now = now_unix();
+        let scope = document.bucket.clone().unwrap_or_default();
+        let pending_upload = tx
+            .query_row(
+                "SELECT bucket, object_key FROM pending_uploads WHERE document_id = ?1",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        if let Some((upload_bucket, object_key)) = pending_upload {
+            if !upload_bucket.is_empty() && upload_bucket != scope {
+                tombstone_object(&tx, &upload_bucket, &object_key, now)?;
+            }
+            keys.push(object_key);
+        }
         keys.sort();
         keys.dedup();
 
-        let now = now_unix();
-        let scope = document.bucket.clone().unwrap_or_default();
         // A pending rename can name a key another live document already owns.
         // That object is not this document's, so deleting it would leave the
         // survivor pointing at nothing. The row being removed is still present
@@ -126,12 +142,7 @@ impl Db {
         }
         let keys = owned_by_self;
         for key in &keys {
-            tx.execute(
-                "INSERT INTO deleted_objects (bucket, object_key, deleted_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(bucket, object_key) DO UPDATE SET deleted_at = excluded.deleted_at",
-                params![scope, key, now],
-            )?;
+            tombstone_object(&tx, &scope, key, now)?;
         }
         tx.execute("DELETE FROM documents WHERE id = ?1", [id])?;
         tx.commit()?;
@@ -209,7 +220,8 @@ impl Db {
     }
 
     /// Point a document at an uploaded object and record its sync metadata in
-    /// one transaction.
+    /// one transaction. Returns `false` when the document was removed while
+    /// its upload was in flight; nothing is recorded then.
     pub(crate) fn record_upload(
         &self,
         id: &str,
@@ -217,20 +229,28 @@ impl Db {
         object_key: &str,
         etag: &str,
         size_bytes: u64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let local_path: String = tx.query_row(
-            "SELECT local_path FROM documents WHERE id = ?1",
-            [id],
-            |row| row.get(0),
-        )?;
+        let local_path: Option<String> = tx
+            .query_row(
+                "SELECT local_path FROM documents WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(local_path) = local_path else {
+            return Ok(false);
+        };
         release_remote_key(&tx, Some(object_key), Some(scope), id)?;
         let now = now_unix();
-        tx.execute(
+        let updated = tx.execute(
             "UPDATE documents SET remote_key = ?2, updated_at = ?3 WHERE id = ?1",
             params![id, object_key, now],
         )?;
+        if updated == 0 {
+            return Ok(false);
+        }
         tx.execute(
             "INSERT INTO sync_state (bucket, object_key, etag, size_bytes, local_path, synced_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -241,8 +261,50 @@ impl Db {
                 synced_at = excluded.synced_at",
             params![scope, object_key, etag, size_bytes as i64, local_path, now],
         )?;
+        tx.execute("DELETE FROM pending_uploads WHERE document_id = ?1", [id])?;
         tx.commit()?;
+        Ok(true)
+    }
+
+    /// Journal the bucket key an upload is about to write for a document.
+    /// Returns `false` when the document is gone, so the upload must not
+    /// start. A removal that lands while the upload is in flight tombstones
+    /// this key together with the row.
+    pub(crate) fn begin_upload(
+        &self,
+        document_id: &str,
+        scope: &str,
+        object_key: &str,
+    ) -> Result<bool> {
+        let now = now_unix();
+        let inserted = self.lock().execute(
+            "INSERT INTO pending_uploads (document_id, bucket, object_key, started_at)
+             SELECT id, ?2, ?3, ?4 FROM documents WHERE id = ?1 AND remote_key IS NULL
+             ON CONFLICT(document_id) DO UPDATE SET
+                bucket = excluded.bucket,
+                object_key = excluded.object_key,
+                started_at = excluded.started_at",
+            params![document_id, scope, object_key, now],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    /// Forget a pending upload that did not produce a recorded object, so a
+    /// later removal does not tombstone a key the bucket never received.
+    pub(crate) fn cancel_upload(&self, document_id: &str, object_key: &str) -> Result<()> {
+        self.lock().execute(
+            "DELETE FROM pending_uploads WHERE document_id = ?1 AND object_key = ?2",
+            params![document_id, object_key],
+        )?;
         Ok(())
+    }
+
+    /// Remember that `object_key` must be deleted from the bucket. The marker
+    /// survives a failed request so the next sync retries it and never
+    /// re-downloads the object while the deletion is outstanding.
+    pub(crate) fn mark_object_deleted(&self, scope: &str, object_key: &str) -> Result<()> {
+        let conn = self.lock();
+        tombstone_object(&conn, scope, object_key, now_unix())
     }
 
     /// Finish a bucket deletion atomically: drop the retry marker and the sync
@@ -428,9 +490,20 @@ impl Db {
              WHERE d.bucket = ?1
              ORDER BY p.rowid",
         )?;
-        let rows = stmt
-            .query_map([scope], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        let rows = stmt.query_map([scope], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+}
+
+/// Record that one object must not survive in its bucket. The marker outlives
+/// a failed request so the next sync retries the deletion and never
+/// re-downloads the object while it is outstanding.
+fn tombstone_object(conn: &Connection, scope: &str, object_key: &str, now: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO deleted_objects (bucket, object_key, deleted_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(bucket, object_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+        params![scope, object_key, now],
+    )?;
+    Ok(())
 }

@@ -250,6 +250,13 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
                 &document.id[..8.min(document.id.len())],
             ));
         }
+        // Journal the key before streaming so a removal that lands while the
+        // upload is in flight tombstones it with the row.
+        if !core.db.begin_upload(&document.id, &scope, &key)? {
+            // The user removed the document after the listing was read.
+            summary.skipped += 1;
+            continue;
+        }
         // Reserve the name now: parallel uploads must not pick the same one.
         remote_keys.insert(key.clone());
         emit(
@@ -268,11 +275,12 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
             let started = Instant::now();
             let bytes = document.size_bytes;
             match upload_document(&bucket, &key, &document, &db).await {
-                Ok(()) => TransferOutcome::Done {
+                Ok(UploadOutcome::Uploaded) => TransferOutcome::Done {
                     label: format!("Uploaded {}", document.file_name),
                     bytes,
                     elapsed: started.elapsed(),
                 },
+                Ok(UploadOutcome::DocumentRemoved) => TransferOutcome::Skipped,
                 Err(error) => TransferOutcome::Failed(Message::local(
                     "sync.transfer_failed",
                     [
@@ -595,8 +603,27 @@ async fn download_object(
     Ok(Some(document))
 }
 
-async fn upload_document(bucket: &Bucket, key: &str, document: &Document, db: &Db) -> Result<()> {
+/// What an upload ended up doing.
+enum UploadOutcome {
+    /// The object was written and recorded on its document.
+    Uploaded,
+    /// The document was removed while the object was streaming. The object
+    /// is tombstoned (and deleted when the bucket allows) instead of being
+    /// left untracked for the next sync to re-import.
+    DocumentRemoved,
+}
+
+async fn upload_document(
+    bucket: &Bucket,
+    key: &str,
+    document: &Document,
+    db: &Db,
+) -> Result<UploadOutcome> {
     if !file_matches_document(document).await? {
+        let _ = db.cancel_upload(&document.id, key);
+        if db.get_document(&document.id)?.is_none() {
+            return Ok(UploadOutcome::DocumentRemoved);
+        }
         bail!(
             "local file for {} no longer matches its content hash",
             document.file_name
@@ -607,18 +634,38 @@ async fn upload_document(bucket: &Bucket, key: &str, document: &Document, db: &D
         bytes = document.size_bytes,
         "uploading object to the bucket"
     );
-    let meta = bucket
-        .put_file(key, Path::new(&document.local_path))
-        .await?;
+    let meta = match bucket.put_file(key, Path::new(&document.local_path)).await {
+        Ok(meta) => meta,
+        Err(error) => {
+            // No usable object was produced under this key; stop protecting
+            // it for a removal that has not happened.
+            let _ = db.cancel_upload(&document.id, key);
+            if db.get_document(&document.id)?.is_none() {
+                return Ok(UploadOutcome::DocumentRemoved);
+            }
+            return Err(error);
+        }
+    };
     tracing::debug!(key, "object uploaded");
-    db.record_upload(
-        &document.id,
-        &bucket.config().scope_id(),
-        key,
-        &meta.etag,
-        meta.size,
-    )?;
-    Ok(())
+    let scope = bucket.config().scope_id();
+    if db.record_upload(&document.id, &scope, key, &meta.etag, meta.size)? {
+        return Ok(UploadOutcome::Uploaded);
+    }
+    // The document was removed while `put_file` was streaming. The object it
+    // wrote must not outlive the removal: record the deletion marker first so
+    // a crash or a failed request is retried by the next sync and cannot
+    // resurrect the document, then delete the object and settle the marker.
+    db.mark_object_deleted(&scope, key)?;
+    if let Err(error) = bucket.delete(key).await {
+        tracing::warn!(
+            %error,
+            key,
+            "could not delete the upload of a removed document; the next sync retries"
+        );
+    } else {
+        db.complete_object_deletion(&scope, key)?;
+    }
+    Ok(UploadOutcome::DocumentRemoved)
 }
 
 async fn file_matches_document(document: &Document) -> Result<bool> {

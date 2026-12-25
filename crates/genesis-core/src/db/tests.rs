@@ -85,6 +85,71 @@ fn deleted_objects_persist_until_cleared() {
 }
 
 #[test]
+fn removing_a_document_tombstones_its_in_flight_upload_key() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "s3:test/books";
+    let mut document = sample_document("abc");
+    document.bucket = Some(scope.to_string());
+    db.upsert_document(&document).unwrap();
+
+    assert!(db.begin_upload("abc", scope, "pdfs/abc.pdf").unwrap());
+    let removed = db.remove_document_and_mark_deleted("abc").unwrap().unwrap();
+
+    assert_eq!(removed.keys, vec!["pdfs/abc.pdf".to_string()]);
+    assert_eq!(
+        db.deleted_objects(scope).unwrap(),
+        vec!["pdfs/abc.pdf".to_string()]
+    );
+    let pending: i64 = db
+        .lock()
+        .query_row("SELECT COUNT(*) FROM pending_uploads", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(pending, 0, "removal must drop the upload journal row");
+}
+
+#[test]
+fn recording_an_upload_after_the_document_was_removed_changes_nothing() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "s3:test/books";
+    let mut document = sample_document("abc");
+    document.bucket = Some(scope.to_string());
+    db.upsert_document(&document).unwrap();
+    assert!(db.begin_upload("abc", scope, "pdfs/abc.pdf").unwrap());
+    db.remove_document_and_mark_deleted("abc").unwrap();
+
+    assert!(
+        !db.record_upload("abc", scope, "pdfs/abc.pdf", "etag", 1234)
+            .unwrap(),
+        "an upload whose document is gone must not be recorded"
+    );
+    assert!(db.get_document("abc").unwrap().is_none());
+    assert!(db.sync_record(scope, "pdfs/abc.pdf").unwrap().is_none());
+    assert_eq!(
+        db.deleted_objects(scope).unwrap(),
+        vec!["pdfs/abc.pdf".to_string()]
+    );
+    assert!(
+        !db.begin_upload("abc", scope, "pdfs/abc.pdf").unwrap(),
+        "an upload must not start for a removed document"
+    );
+}
+
+#[test]
+fn cancelling_an_upload_leaves_no_tombstone_behind() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "s3:test/books";
+    let mut document = sample_document("abc");
+    document.bucket = Some(scope.to_string());
+    db.upsert_document(&document).unwrap();
+    assert!(db.begin_upload("abc", scope, "pdfs/abc.pdf").unwrap());
+    db.cancel_upload("abc", "pdfs/abc.pdf").unwrap();
+
+    let removed = db.remove_document_and_mark_deleted("abc").unwrap().unwrap();
+    assert!(removed.keys.is_empty());
+    assert!(db.deleted_objects(scope).unwrap().is_empty());
+}
+
+#[test]
 fn removal_does_not_tombstone_a_key_another_live_document_owns() {
     let db = Db::open_in_memory().unwrap();
     let scope = "s3:test/books";

@@ -224,5 +224,20 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    if version < 12 {
+        let tx = conn.transaction()?;
+        // The bucket key an upload is writing before the document row names
+        // it, so a removal that lands mid-upload can tombstone that key too.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pending_uploads (
+                document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                bucket TEXT NOT NULL,
+                object_key TEXT NOT NULL,
+                started_at INTEGER NOT NULL
+            );
+            PRAGMA user_version = 12;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
