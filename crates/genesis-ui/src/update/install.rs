@@ -317,7 +317,11 @@ fn unique_suffix() -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn install_payload(extracted: &Path, target: &Version) -> Result<Relaunch> {
+pub(super) fn install_payload(extracted: &Path, target: &Version) -> Result<Relaunch> {
+    // Close the quit gate for the whole payload install: a quit requested
+    // while the bundle is being replaced waits until the install ends. The
+    // guard is released on success, on error and on panic.
+    let _guard = super::QUIT_GATE.guard();
     let new_app = find_app_bundle(extracted)
         .ok_or_else(|| anyhow!("the update archive did not contain {}", app_bundle_name()))?;
     if !app_executable(&new_app).is_file() {
@@ -667,7 +671,11 @@ pub(super) fn bundle_from_exe(exe: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn install_payload(extracted: &Path, target: &Version) -> Result<Relaunch> {
+pub(super) fn install_payload(extracted: &Path, target: &Version) -> Result<Relaunch> {
+    // Close the quit gate for the whole payload install: a quit requested
+    // while the binary is being replaced waits until the install ends. The
+    // guard is released on success, on error and on panic.
+    let _guard = super::QUIT_GATE.guard();
     let exe = std::env::current_exe().with_context(|| {
         format!(
             "could not locate the running {} binary",
