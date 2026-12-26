@@ -343,6 +343,112 @@ fn recording_the_first_upload_binds_a_rename_that_landed_during_it() {
 }
 
 #[test]
+fn recording_an_upload_clears_a_pending_deletion_of_its_key() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "s3:test/books";
+    let mut document = sample_document("abc");
+    document.file_name = "b.pdf".to_string();
+    document.bucket = Some(scope.to_string());
+    db.upsert_document(&document).unwrap();
+    db.mark_object_deleted(scope, "pdfs/b.pdf").unwrap();
+    db.mark_object_deleted(scope, "pdfs/other.pdf").unwrap();
+    assert!(db.begin_upload("abc", scope, "pdfs/b.pdf").unwrap());
+
+    assert!(
+        db.record_upload("abc", scope, "pdfs/b.pdf", "etag", 1234)
+            .unwrap()
+    );
+
+    assert_eq!(
+        db.deleted_objects(scope).unwrap(),
+        vec!["pdfs/other.pdf".to_string()],
+        "the upload supersedes only the deletion of its own key"
+    );
+    let document = db.get_document("abc").unwrap().unwrap();
+    assert_eq!(document.remote_key.as_deref(), Some("pdfs/b.pdf"));
+    assert!(db.sync_record(scope, "pdfs/b.pdf").unwrap().is_some());
+}
+
+#[test]
+fn finishing_a_rename_clears_a_pending_deletion_of_the_target() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "s3:test/books";
+    let mut document = sample_document("abc");
+    document.remote_key = Some("pdfs/a.pdf".to_string());
+    document.bucket = Some(scope.to_string());
+    db.upsert_document(&document).unwrap();
+    db.rename_document_and_queue("abc", "B", "B.pdf", Some("pdfs/B.pdf"))
+        .unwrap();
+    db.mark_object_deleted(scope, "pdfs/B.pdf").unwrap();
+    db.mark_object_deleted(scope, "pdfs/other.pdf").unwrap();
+
+    db.finish_rename("abc", scope, "pdfs/a.pdf", "pdfs/B.pdf", "etag", 1234)
+        .unwrap();
+
+    assert_eq!(
+        db.deleted_objects(scope).unwrap(),
+        vec!["pdfs/other.pdf".to_string()],
+        "the moved object supersedes only the deletion of its target"
+    );
+    let document = db.get_document("abc").unwrap().unwrap();
+    assert_eq!(document.remote_key.as_deref(), Some("pdfs/B.pdf"));
+    assert!(db.pending_rename("abc").unwrap().is_none());
+    assert!(db.sync_record(scope, "pdfs/B.pdf").unwrap().is_some());
+}
+
+#[test]
+fn a_deletion_marker_is_dropped_once_a_live_document_owns_the_key() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "s3:test/books";
+    let key = "pdfs/B.pdf";
+    let mut doomed = sample_document("doomed");
+    doomed.remote_key = Some(key.to_string());
+    doomed.bucket = Some(scope.to_string());
+    db.upsert_document(&doomed).unwrap();
+    db.remove_document_and_mark_deleted(&doomed.id).unwrap();
+
+    // An owner in another bucket says nothing about this bucket's key.
+    let mut foreign = sample_document("foreign");
+    foreign.remote_key = Some(key.to_string());
+    foreign.bucket = Some("s3:other/books".to_string());
+    db.upsert_document(&foreign).unwrap();
+
+    // No live document owns the key in this bucket yet: keep deleting.
+    assert!(!db.drop_superseded_deletion(scope, key).unwrap());
+    assert_eq!(db.deleted_objects(scope).unwrap(), vec![key.to_string()]);
+
+    // A later document takes the key over and records its object there.
+    let mut replacement = sample_document("replacement");
+    replacement.remote_key = Some(key.to_string());
+    replacement.bucket = Some(scope.to_string());
+    db.upsert_document(&replacement).unwrap();
+    db.record_sync(
+        scope,
+        key,
+        "etag",
+        replacement.size_bytes,
+        Path::new(&replacement.local_path),
+    )
+    .unwrap();
+
+    assert!(db.drop_superseded_deletion(scope, key).unwrap());
+    assert!(db.deleted_objects(scope).unwrap().is_empty());
+    assert!(
+        db.sync_record(scope, key).unwrap().is_some(),
+        "settling a stale marker must keep the live document's sync record"
+    );
+    assert_eq!(
+        db.get_document(&replacement.id)
+            .unwrap()
+            .unwrap()
+            .remote_key
+            .as_deref(),
+        Some(key),
+        "the live document must keep the key"
+    );
+}
+
+#[test]
 fn recording_an_upload_at_the_wanted_key_settles_the_intent() {
     let db = Db::open_in_memory().unwrap();
     let scope = "s3:test/books";

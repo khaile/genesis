@@ -213,6 +213,10 @@ impl Db {
                 synced_at = excluded.synced_at",
             params![scope, new_key, etag, size_bytes as i64, local_path, now],
         )?;
+        // The move put this document's object at `new_key`. A deletion marker
+        // still naming a key that was only a rename target (or whose object is
+        // gone) must not delete the moved object on its next retry.
+        clear_deletion_marker(&tx, scope, new_key)?;
         match pending {
             Some((pending_old, pending_new)) if pending_old == old_key => {
                 if pending_new == new_key {
@@ -280,6 +284,10 @@ impl Db {
         // A rename that landed while the upload was streaming waits in the
         // journal with no source object. The uploaded key is that source now.
         bind_pending_rename(&tx, id, object_key)?;
+        // The fresh upload supersedes any pending deletion of its key: a
+        // stale marker (for a rename target that never had an object, or for
+        // bytes already gone) must not delete the object just written here.
+        clear_deletion_marker(&tx, scope, object_key)?;
         tx.commit()?;
         Ok(true)
     }
@@ -323,6 +331,33 @@ impl Db {
     pub(crate) fn mark_object_deleted(&self, scope: &str, object_key: &str) -> Result<()> {
         let conn = self.lock();
         tombstone_object(&conn, scope, object_key, now_unix())
+    }
+
+    /// Drop the deletion marker for `object_key` when a live document in
+    /// `scope` owns the key now, returning `true` when the deletion is
+    /// superseded and must not touch the bucket.
+    ///
+    /// Removal leaves every key another live document owns alone, so a live
+    /// owner can only appear after the marker was written: the document takes
+    /// the key over and installs its own object there (an upload or a bucket
+    /// rename replaces it). The marker then names an object that is already
+    /// gone; deleting the key would delete the live document's object instead
+    /// and leave it pointing at nothing.
+    pub(crate) fn drop_superseded_deletion(&self, scope: &str, object_key: &str) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let owned: bool = tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM documents WHERE remote_key = ?1 AND bucket = ?2
+             )",
+            params![object_key, scope],
+            |row| row.get(0),
+        )?;
+        if owned {
+            clear_deletion_marker(&tx, scope, object_key)?;
+        }
+        tx.commit()?;
+        Ok(owned)
     }
 
     /// Finish a bucket deletion atomically: drop the retry marker and the sync
@@ -564,6 +599,16 @@ fn tombstone_object(conn: &Connection, scope: &str, object_key: &str, now: i64) 
          VALUES (?1, ?2, ?3)
          ON CONFLICT(bucket, object_key) DO UPDATE SET deleted_at = excluded.deleted_at",
         params![scope, object_key, now],
+    )?;
+    Ok(())
+}
+
+/// Forget a pending deletion for `object_key`: a live document's object now
+/// occupies the key, so the marker's old object is gone or superseded.
+fn clear_deletion_marker(conn: &Connection, scope: &str, object_key: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM deleted_objects WHERE bucket = ?1 AND object_key = ?2",
+        params![scope, object_key],
     )?;
     Ok(())
 }
