@@ -14,6 +14,7 @@ use tokio::{
 };
 
 use crate::{
+    config::BucketConfig,
     db::{Db, Document},
     import::{
         file_matches_content, import_pdf_reference_from_bucket, import_staged_pdf_file_from_bucket,
@@ -388,27 +389,27 @@ fn collect_one(
     }
 }
 
-pub(super) async fn test_connection(core: &Core, events: &EventSink) -> Result<()> {
-    let bucket = core.bucket();
-    bucket
-        .config()
-        .validate()
-        .map_err(|message| anyhow!(message))?;
+/// Probe the bucket described by `config` without changing the live library:
+/// the probe builds its own bucket from the given settings, so testing an
+/// unsaved Settings form cannot swap the bucket or assign bucket scopes.
+pub(super) async fn test_connection(config: &BucketConfig, events: &EventSink) -> Result<()> {
+    config.validate().map_err(|message| anyhow!(message))?;
+    let bucket = Bucket::from_config(config.clone());
     emit(
         events,
         LibraryEvent::Status(Message::local(
             "sync.connecting",
-            [("location", bucket.config().location_label())],
+            [("location", config.location_label())],
         )),
     );
-    let prefix = bucket.config().effective_prefix();
+    let prefix = config.effective_prefix();
     let objects = bucket.list(&prefix).await?;
     emit(
         events,
         LibraryEvent::Tested(Message::local(
             "sync.connected",
             [
-                ("location", bucket.config().location_label()),
+                ("location", config.location_label()),
                 ("count", objects.len().to_string()),
             ],
         )),

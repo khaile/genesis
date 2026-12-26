@@ -157,7 +157,7 @@ pub struct RemovalSummary {
 
 enum Command {
     Sync,
-    Test,
+    Test { config: BucketConfig },
     Rename { document_id: String },
     Delete { scope: String, keys: Vec<String> },
 }
@@ -563,9 +563,12 @@ impl Library {
         let _ = self.commands.send(Command::Sync);
     }
 
-    /// Test the configured bucket connection on the worker.
-    pub fn test_connection(&self) {
-        let _ = self.commands.send(Command::Test);
+    /// Test a bucket connection on the worker using `config` only. The probe
+    /// never touches the live bucket or assigns bucket scopes to existing
+    /// documents: applying settings is `configure`'s job, called from Save
+    /// and Sync.
+    pub fn test_connection(&self, config: BucketConfig) {
+        let _ = self.commands.send(Command::Test { config });
     }
 
     #[cfg(test)]
@@ -656,8 +659,8 @@ async fn handle_command(core: &Core, command: Command, events: &EventSink) {
                 );
             }
         },
-        Command::Test => {
-            if let Err(error) = sync::test_connection(core, events).await {
+        Command::Test { config } => {
+            if let Err(error) = sync::test_connection(&config, events).await {
                 emit(
                     events,
                     LibraryEvent::Problem(Message::local(
@@ -2286,6 +2289,82 @@ mod tests {
         );
         assert_eq!(library.core.db.list_library(Some(&scope)).unwrap().len(), 1);
         assert!(library.core.db.deleted_objects(&scope).unwrap().is_empty());
+    }
+
+    /// Testing a connection probes the given settings without taking them
+    /// over: the live bucket stays as it was and a document imported while no
+    /// bucket is configured is not stamped with the tested bucket's scope.
+    #[test]
+    fn test_connection_probes_given_config_without_taking_over_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let library_dir = dir.path().join("library");
+        let covers_dir = dir.path().join("covers");
+        let mount = dir.path().join("mount-b");
+        for path in [&library_dir, &covers_dir, &mount] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(mount.join("remote.pdf"), sample_pdf("remote")).unwrap();
+
+        let (library, mut events) = Library::open(
+            Db::open_in_memory().unwrap(),
+            LibraryPaths::new(library_dir, covers_dir),
+            BucketConfig::default(),
+        )
+        .unwrap();
+
+        let source = dir.path().join("legacy.pdf");
+        std::fs::write(&source, sample_pdf("legacy")).unwrap();
+        let legacy = library.import_file(&source).unwrap();
+        assert_eq!(legacy.bucket, None, "no bucket is configured yet");
+
+        let candidate = BucketConfig {
+            mount: true,
+            mount_path: mount.display().to_string(),
+            ..Default::default()
+        };
+        library.test_connection(candidate.clone());
+
+        let tested = test_runtime().block_on(async {
+            loop {
+                match events.next().await.expect("the library worker stopped") {
+                    LibraryEvent::Tested(message) => break message,
+                    LibraryEvent::Problem(message) => {
+                        panic!("the connection test failed: {message}")
+                    }
+                    _ => {}
+                }
+            }
+        });
+        assert_eq!(tested.key(), Some("sync.connected"));
+        let rendered = tested.to_string();
+        assert!(
+            rendered.contains(&mount.display().to_string()),
+            "the probe must test the settings it was given: {rendered}"
+        );
+
+        // Nothing about the live library changed: it still has no bucket, the
+        // document imported without one is still unscoped, and a new import
+        // does not land in the tested bucket either.
+        assert_eq!(library.core.bucket().config(), &BucketConfig::default());
+        assert_eq!(
+            library
+                .core
+                .db
+                .get_document(&legacy.id)
+                .unwrap()
+                .unwrap()
+                .bucket,
+            None,
+            "testing bucket B stamped the unscoped document with B's scope"
+        );
+        let after = dir.path().join("after.pdf");
+        std::fs::write(&after, sample_pdf("after")).unwrap();
+        let imported = library.import_file(&after).unwrap();
+        assert_eq!(
+            imported.bucket, None,
+            "an import after testing B was scoped to the tested bucket"
+        );
+        assert_eq!(entry_count(&library), 2);
     }
 
     #[test]

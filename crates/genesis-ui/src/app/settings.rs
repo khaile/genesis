@@ -216,10 +216,10 @@ impl GenesisApp {
             self.theme_preference = saved_theme;
             theme::set_mode(saved_theme.mode(window.appearance()), cx);
         }
-        // Sync now and Test connection point the library at the form's
-        // values while the modal is open; closing without saving returns it
-        // to the settings in effect (stored settings plus environment
-        // overrides).
+        // Sync now points the library at the form's values while the modal is
+        // open; closing without saving returns it to the settings in effect
+        // (stored settings plus environment overrides). Test connection never
+        // applies the form, so it has nothing to undo.
         let saved_bucket = BucketConfig::load(&self.prefs).unwrap_or_default();
         let previewed_bucket =
             self.collect_bucket_config(cx) != saved_bucket || self.bucket_config != saved_bucket;
@@ -481,15 +481,18 @@ impl GenesisApp {
         cx.notify();
     }
 
+    /// Probe the bucket on the Settings form without applying it. The test
+    /// runs against the edited values, while the live bucket and the saved
+    /// preferences keep what was already in effect if the user closes without
+    /// saving.
     pub(crate) fn test_connection(&mut self, cx: &mut Context<Self>) {
         let config = self.collect_bucket_config(cx);
         if let Err(message) = config.validate() {
             self.set_status(self.message_text(&message), StatusKind::Error, cx);
             return;
         }
-        self.library.configure(config);
         self.set_status(t!("status.sync_testing"), StatusKind::Info, cx);
-        self.library.test_connection();
+        self.library.test_connection(config);
     }
 }
 
