@@ -362,8 +362,17 @@ struct ModelEntry {
 ///
 /// Blocks for the duration of the request; run it off the UI thread.
 pub fn list_models(config: &LlmConfig) -> Result<Vec<String>> {
+    list_models_with_timeouts(config, RequestTimeouts::default())
+}
+
+fn list_models_with_timeouts(config: &LlmConfig, timeouts: RequestTimeouts) -> Result<Vec<String>> {
     config.validate_endpoint()?;
-    let mut call = agent().get(&config.models_url());
+    let mut call = agent()
+        .get(&config.models_url())
+        .config()
+        // Non-streaming requests keep an overall deadline.
+        .timeout_global(Some(timeouts.global))
+        .build();
     if !config.api_key.trim().is_empty() {
         call = call.header("Authorization", format!("Bearer {}", config.api_key.trim()));
     }
@@ -404,6 +413,20 @@ pub fn explain_streaming(
     config: &LlmConfig,
     request: ExplainRequest<'_>,
     on_delta: &mut dyn FnMut(&str),
+) -> Result<String> {
+    explain_streaming_with_timeouts(config, request, on_delta, RequestTimeouts::default())
+}
+
+/// [`explain_streaming`] with explicit timeouts, so tests can exercise long
+/// and stalled streams in seconds instead of minutes.
+///
+/// `timeouts.global` is deliberately unused on this path: a stream has no
+/// overall deadline, only the idle [`RequestTimeouts::stream_idle`] timeout.
+fn explain_streaming_with_timeouts(
+    config: &LlmConfig,
+    request: ExplainRequest<'_>,
+    on_delta: &mut dyn FnMut(&str),
+    timeouts: RequestTimeouts,
 ) -> Result<String> {
     config.validate()?;
     let selected = request.passage.trim();
@@ -458,7 +481,7 @@ pub fn explain_streaming(
             .enabled
             .then(|| config.reasoning_settings.effort.as_str()),
     };
-    let answer = post_chat(config, &mut request, on_delta)?;
+    let answer = post_chat(config, &mut request, on_delta, timeouts)?;
 
     let answer = normalize_answer(&answer);
     if answer.is_empty() {
@@ -508,6 +531,36 @@ fn strip_leading_thinking(answer: &str) -> &str {
     }
 }
 
+/// Timeouts for model requests.
+///
+/// Production uses [`Default`]; tests shrink both values so timeout behaviour
+/// can be exercised in a few seconds.
+#[derive(Clone, Copy, Debug)]
+struct RequestTimeouts {
+    /// Overall deadline for a whole non-streaming request. Streaming requests
+    /// deliberately ignore it: a stream is bounded by silence, not elapsed
+    /// time (see [`STREAM_IDLE_TIMEOUT`]).
+    global: Duration,
+    /// Longest silence tolerated on a streamed reply before it counts as
+    /// stalled. The clock restarts on every chunk, so it bounds inactivity
+    /// only, never the total length of the answer.
+    stream_idle: Duration,
+}
+
+impl Default for RequestTimeouts {
+    fn default() -> Self {
+        Self {
+            global: REQUEST_TIMEOUT,
+            stream_idle: STREAM_IDLE_TIMEOUT,
+        }
+    }
+}
+
+/// The HTTP agent shared by every model request.
+///
+/// No deadline is set here: each request opts into the timeout that fits it —
+/// an overall budget for non-streaming calls, an idle per-read timeout for
+/// streams — so no global deadline can leak into a streaming reply.
 fn agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .user_agent(format!(
@@ -519,7 +572,6 @@ fn agent() -> ureq::Agent {
         // the server objected to (for example SubQ's `unsupported_value`).
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(5)))
-        .timeout_global(Some(REQUEST_TIMEOUT))
         .build();
 
     ureq::Agent::new_with_config(config)
@@ -616,13 +668,26 @@ fn post_chat(
     config: &LlmConfig,
     request: &mut ChatRequest<'_>,
     on_delta: &mut dyn FnMut(&str),
+    timeouts: RequestTimeouts,
 ) -> Result<String> {
     loop {
-        let mut call = agent().post(&config.chat_url());
+        let mut call = agent()
+            .post(&config.chat_url())
+            .config()
+            // A streamed answer may legitimately run for many minutes — a
+            // long answer on slow hardware, or a reasoning model — as long as
+            // the model keeps sending tokens. There is deliberately no
+            // overall deadline here: `timeout_per_read` is an idle timeout
+            // that ureq restarts on every transport read, so each chunk
+            // received resets the clock and only a model silent for
+            // `stream_idle` is treated as stalled.
+            .timeout_global(None)
+            .timeout_per_read(Some(timeouts.stream_idle))
+            .build();
         if !config.api_key.trim().is_empty() {
             call = call.header("Authorization", format!("Bearer {}", config.api_key.trim()));
         }
-        let mut response = call.send_json(&*request).map_err(http_error)?;
+        let mut response = call.send_json(&*request).map_err(stream_start_error)?;
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let detail = response.body_mut().read_to_string().unwrap_or_default();
@@ -672,9 +737,7 @@ fn read_event_stream(
     let mut line = String::new();
     loop {
         line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|error| anyhow!("could not read the model's reply: {error}"))?;
+        let read = reader.read_line(&mut line).map_err(stream_read_error)?;
         let at_end = read == 0;
         let text = line.trim_end_matches(['\r', '\n']);
         // A blank line (or the end of the body) dispatches the event.
@@ -726,6 +789,38 @@ fn read_event_stream(
         bail!("the model's reply was cut off before the stream finished ([DONE] was missing)");
     }
     Ok(answer)
+}
+
+/// Explain a failure while reading the event stream.
+///
+/// There is no overall deadline on the streaming path, only the idle
+/// per-read timeout, so a per-read timeout from `read_line` can only mean
+/// the model stopped sending tokens. Name the stall instead of leaving a
+/// generic `timeout: per read` transport error.
+fn stream_read_error(error: std::io::Error) -> anyhow::Error {
+    let timed_out = error.kind() == std::io::ErrorKind::TimedOut
+        || matches!(
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<ureq::Error>()),
+            Some(ureq::Error::Timeout(ureq::Timeout::PerRead))
+        );
+    if timed_out {
+        anyhow!("the model stopped responding: the stream stalled while waiting for the next token")
+    } else {
+        anyhow!("could not read the model's reply: {error}")
+    }
+}
+
+/// A failure while sending the streaming request or waiting for its reply to
+/// start. A per-read timeout here means the model never began replying.
+fn stream_start_error(error: ureq::Error) -> anyhow::Error {
+    match error {
+        ureq::Error::Timeout(ureq::Timeout::PerRead) => {
+            anyhow!("the model stopped responding: the stream stalled before any reply arrived")
+        }
+        other => http_error(other),
+    }
 }
 
 fn http_error(error: ureq::Error) -> anyhow::Error {
