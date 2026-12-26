@@ -187,6 +187,124 @@ fn removal_does_not_tombstone_a_key_another_live_document_owns() {
 }
 
 #[test]
+fn removal_tombstones_every_object_that_holds_the_documents_bytes() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "s3:test/books";
+    let mut paper = sample_document("paper");
+    paper.local_path = "/tmp/paper.pdf".to_string();
+    paper.remote_key = Some("pdfs/paper.pdf".to_string());
+    paper.bucket = Some(scope.to_string());
+    db.upsert_document(&paper).unwrap();
+    let mut keeper = sample_document("keeper");
+    keeper.local_path = "/tmp/keeper.pdf".to_string();
+    keeper.remote_key = Some("pdfs/keeper.pdf".to_string());
+    keeper.bucket = Some(scope.to_string());
+    db.upsert_document(&keeper).unwrap();
+
+    // One document is identified by its content, so a second object with the
+    // same bytes (another device's `paper copy.pdf`) is a sync record for the
+    // same local file. The same file may also live in another bucket.
+    for key in ["pdfs/paper.pdf", "pdfs/paper copy.pdf"] {
+        db.record_sync(scope, key, "etag", 1234, Path::new("/tmp/paper.pdf"))
+            .unwrap();
+    }
+    db.record_sync(
+        scope,
+        "pdfs/keeper.pdf",
+        "etag",
+        99,
+        Path::new("/tmp/keeper.pdf"),
+    )
+    .unwrap();
+    db.record_sync(
+        "s3:other/books",
+        "elsewhere/paper.pdf",
+        "etag",
+        1234,
+        Path::new("/tmp/paper.pdf"),
+    )
+    .unwrap();
+
+    let removed = db
+        .remove_document_and_mark_deleted(&paper.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        removed.keys,
+        vec![
+            "pdfs/paper copy.pdf".to_string(),
+            "pdfs/paper.pdf".to_string()
+        ],
+        "the caller deletes every copy in the document's own bucket"
+    );
+    assert_eq!(
+        db.deleted_objects(scope).unwrap(),
+        vec![
+            "pdfs/paper copy.pdf".to_string(),
+            "pdfs/paper.pdf".to_string()
+        ]
+    );
+    assert_eq!(
+        db.deleted_objects("s3:other/books").unwrap(),
+        vec!["elsewhere/paper.pdf".to_string()],
+        "a copy in another bucket would re-import the document too"
+    );
+    assert!(
+        !db.deleted_objects(scope)
+            .unwrap()
+            .contains(&"pdfs/keeper.pdf".to_string())
+    );
+    assert_eq!(
+        db.get_document(&keeper.id)
+            .unwrap()
+            .unwrap()
+            .remote_key
+            .as_deref(),
+        Some("pdfs/keeper.pdf")
+    );
+}
+
+#[test]
+fn removal_keeps_an_aliased_object_another_live_document_owns() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "s3:test/books";
+    let mut paper = sample_document("paper");
+    paper.local_path = "/tmp/paper.pdf".to_string();
+    paper.remote_key = Some("pdfs/paper.pdf".to_string());
+    paper.bucket = Some(scope.to_string());
+    db.upsert_document(&paper).unwrap();
+    for key in ["pdfs/paper.pdf", "pdfs/alias.pdf"] {
+        db.record_sync(scope, key, "etag", 1234, Path::new("/tmp/paper.pdf"))
+            .unwrap();
+    }
+
+    // The aliased key changed owner after it was recorded for the removed row.
+    let mut keeper = sample_document("keeper");
+    keeper.local_path = "/tmp/keeper.pdf".to_string();
+    keeper.remote_key = Some("pdfs/alias.pdf".to_string());
+    keeper.bucket = Some(scope.to_string());
+    db.upsert_document(&keeper).unwrap();
+
+    let removed = db
+        .remove_document_and_mark_deleted(&paper.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.keys, vec!["pdfs/paper.pdf".to_string()]);
+    assert_eq!(
+        db.deleted_objects(scope).unwrap(),
+        vec!["pdfs/paper.pdf".to_string()]
+    );
+    assert_eq!(
+        db.get_document(&keeper.id)
+            .unwrap()
+            .unwrap()
+            .remote_key
+            .as_deref(),
+        Some("pdfs/alias.pdf")
+    );
+}
+
+#[test]
 fn renaming_updates_the_document_and_tracks_the_bucket_move() {
     let db = Db::open_in_memory().unwrap();
     let mut document = sample_document("abc");
