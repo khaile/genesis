@@ -18,6 +18,21 @@ pub const DEFAULT_SIZE: f32 = 16.0;
 /// How much one click on the size stepper changes the font size.
 pub const SIZE_STEP: f32 = 1.0;
 
+/// Keep `size` inside the supported range, replacing non-finite values with
+/// [`DEFAULT_SIZE`].
+///
+/// Preferences are user-editable, so `ui.font_size` can hold `"NaN"` or
+/// `"inf"`; `f32::parse` accepts both. `f32::clamp` passes NaN straight
+/// through, and a NaN size becomes the window's rem size, turning every
+/// rem-based length in the interface into NaN.
+fn sanitize_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(MIN_SIZE, MAX_SIZE)
+    } else {
+        DEFAULT_SIZE
+    }
+}
+
 /// The interface font chosen in Settings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontConfig {
@@ -49,24 +64,25 @@ impl FontConfig {
         let size = prefs
             .get(KEY_SIZE)?
             .and_then(|value| value.trim().parse::<f32>().ok())
-            .map(|value| value.clamp(MIN_SIZE, MAX_SIZE))
-            .unwrap_or(DEFAULT_SIZE);
+            .map_or(DEFAULT_SIZE, sanitize_size);
         Ok(Self { family, size })
     }
 
-    /// Persist this font choice.
+    /// Persist this font choice. A non-finite size is stored as the default,
+    /// so a poisoned value can never be written back to preferences.
     pub fn save(&self, prefs: &Preferences) -> Result<()> {
         prefs.set(KEY_FAMILY, self.family.as_ref())?;
-        prefs.set(KEY_SIZE, &self.size.to_string())?;
+        prefs.set(KEY_SIZE, &sanitize_size(self.size).to_string())?;
         Ok(())
     }
 
-    /// The size moved by `delta`, kept inside the supported range.
+    /// The size moved by `delta`, kept inside the supported range, and back at
+    /// the default if either side is not a finite number.
     #[must_use]
     pub fn with_size_offset(&self, delta: f32) -> Self {
         Self {
             family: self.family.clone(),
-            size: (self.size + delta).clamp(MIN_SIZE, MAX_SIZE),
+            size: sanitize_size(self.size + delta),
         }
     }
 }
@@ -102,6 +118,40 @@ mod tests {
         assert_eq!(FontConfig::load(&prefs).unwrap().size, MAX_SIZE);
 
         prefs.set(KEY_SIZE, "not a number").unwrap();
+        assert_eq!(FontConfig::load(&prefs).unwrap().size, DEFAULT_SIZE);
+    }
+
+    #[test]
+    fn non_finite_stored_sizes_fall_back_to_the_default() {
+        let prefs = Preferences::open_in_memory().unwrap();
+        for raw in [
+            "NaN",
+            "nan",
+            "inf",
+            "-inf",
+            "infinity",
+            "-infinity",
+            " NaN ",
+        ] {
+            prefs.set(KEY_SIZE, raw).unwrap();
+            let config = FontConfig::load(&prefs).unwrap();
+            assert!(config.size.is_finite(), "stored value {raw:?}");
+            assert_eq!(config.size, DEFAULT_SIZE, "stored value {raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_poisoned_size_cannot_survive_save_or_stepping() {
+        let prefs = Preferences::open_in_memory().unwrap();
+        let poisoned = FontConfig {
+            size: f32::NAN,
+            ..Default::default()
+        };
+        assert_eq!(poisoned.with_size_offset(SIZE_STEP).size, DEFAULT_SIZE);
+        assert_eq!(poisoned.with_size_offset(-SIZE_STEP).size, DEFAULT_SIZE);
+
+        poisoned.save(&prefs).unwrap();
+        assert_eq!(prefs.get(KEY_SIZE).unwrap().as_deref(), Some("16"));
         assert_eq!(FontConfig::load(&prefs).unwrap().size, DEFAULT_SIZE);
     }
 

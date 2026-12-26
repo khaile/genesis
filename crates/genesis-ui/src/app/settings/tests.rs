@@ -353,3 +353,40 @@ fn saving_settings_does_not_copy_environment_overrides(cx: &mut TestAppContext) 
         assert!(app.settings.is_none());
     });
 }
+
+/// CR-D-60: a stored `ui.font_size` of "NaN" parses as a float and used to
+/// pass through `clamp` into the window's rem size, poisoning every length.
+#[gpui_kit::test]
+fn opening_settings_with_a_nan_font_size_uses_the_default(cx: &mut TestAppContext) {
+    let _env = env_lock();
+    cx.executor().allow_parking();
+    let scratch = Scratch::new("nan-font");
+    let stored = stored_mount_config(&scratch);
+    let (app, prefs, mut vcx) = open_app(cx, &scratch, stored);
+
+    prefs.set("ui.font_size", "NaN").unwrap();
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_settings_tab(crate::app::SettingsTab::Appearance, window, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    app.update(&mut vcx, |app, _| {
+        assert_eq!(app.font.size, crate::fonts::DEFAULT_SIZE);
+        assert!(app.font.size.is_finite());
+    });
+
+    // Stepping from the recovered size moves to the next size, not NaN.
+    vcx.update(|_window, cx| {
+        app.update(cx, |app, cx| {
+            app.change_font_size(crate::fonts::SIZE_STEP, cx);
+        });
+    });
+    app.update(&mut vcx, |app, _| {
+        assert_eq!(
+            app.font.size,
+            crate::fonts::DEFAULT_SIZE + crate::fonts::SIZE_STEP
+        );
+    });
+}
