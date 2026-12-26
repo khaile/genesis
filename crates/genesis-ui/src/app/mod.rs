@@ -525,7 +525,8 @@ impl GenesisApp {
             }
         })
         .detach();
-        let (renderer, render_events) = PdfRenderer::start();
+        let (renderer, render_events) =
+            PdfRenderer::start_for_library(library.library_dir().to_path_buf());
         let (llm, llm_events) = LlmWorker::start();
 
         Self::spawn_render_pump(render_events, window, cx);
