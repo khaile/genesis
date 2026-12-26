@@ -80,6 +80,7 @@ const TRAILING_PUNCTUATION: &[char] = &['.', ',', ';', ':', '!', '?', '\'', '"',
 #[must_use]
 pub fn extract_links(pdf: &Pdf, page_index: u32) -> Vec<PageLink> {
     let pages = pdf.pages();
+    let page_count = pages.len();
     let Some(page) = pages.get(page_index as usize) else {
         return Vec::new();
     };
@@ -105,7 +106,7 @@ pub fn extract_links(pdf: &Pdf, page_index: u32) -> Vec<PageLink> {
         let Some(rect) = annot.get::<Rect>(KEY_RECT) else {
             continue;
         };
-        let Some(target) = link_target(&annot, xref, &indices) else {
+        let Some(target) = link_target(&annot, xref, &indices, page_count) else {
             continue;
         };
         // Annotation rectangles are in user space, like glyph positions, so
@@ -146,6 +147,7 @@ fn link_target(
     annot: &Dict<'_>,
     xref: &XRef,
     page_index: &HashMap<ObjectIdentifier, u32>,
+    page_count: usize,
 ) -> Option<LinkTarget> {
     if let Some(action) = annot.get::<Dict>(KEY_ACTION)
         && let Some(kind) = action.get::<Name>(KEY_ACTION_TYPE)
@@ -161,7 +163,8 @@ fn link_target(
             }
             ACTION_GOTO => {
                 if let Some(destination) = action.get::<Object>(KEY_ACTION_DESTINATION)
-                    && let Some(page) = toc::resolve_destination(destination, xref, page_index)
+                    && let Some(page) =
+                        toc::resolve_destination(destination, xref, page_index, page_count)
                 {
                     return Some(LinkTarget::Page(page));
                 }
@@ -170,7 +173,7 @@ fn link_target(
         }
     }
     let destination = annot.get::<Object>(KEY_DESTINATION)?;
-    toc::resolve_destination(destination, xref, page_index).map(LinkTarget::Page)
+    toc::resolve_destination(destination, xref, page_index, page_count).map(LinkTarget::Page)
 }
 
 /// Every link on a page: its annotations, plus URLs printed as plain text that
@@ -389,24 +392,10 @@ fn is_usable_url(text: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// A two-page PDF whose first page links to a URL and to the second page.
-    fn pdf_with_links() -> Vec<u8> {
-        let objects = [
-            "<< /Type /Catalog /Pages 2 0 R >>",
-            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] \
-             /Annots [5 0 R 6 0 R 7 0 R] >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>",
-            "<< /Type /Annot /Subtype /Link /Rect [20 250 120 270] \
-             /A << /S /URI /URI (https://example.com/a) >> >>",
-            "<< /Type /Annot /Subtype /Link /Rect [20 200 120 220] \
-             /Dest [4 0 R /Fit] >>",
-            // Not a link: a text annotation with a URL action must be ignored.
-            "<< /Type /Annot /Subtype /Text /Rect [20 150 120 170] \
-             /A << /S /URI /URI (https://example.com/b) >> >>",
-        ];
+    /// Assemble a PDF with a correct cross-reference table from raw objects.
+    fn build_pdf(objects: &[String]) -> Vec<u8> {
         let mut out = b"%PDF-1.4\n".to_vec();
-        let mut offsets = Vec::new();
+        let mut offsets = Vec::with_capacity(objects.len());
         for (index, object) in objects.iter().enumerate() {
             offsets.push(out.len());
             out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", index + 1, object).as_bytes());
@@ -426,6 +415,54 @@ mod tests {
             .as_bytes(),
         );
         out
+    }
+
+    /// A two-page PDF whose first page links to a URL and to the second page.
+    fn pdf_with_links() -> Vec<u8> {
+        build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] \
+             /Annots [5 0 R 6 0 R 7 0 R] >>"
+                .to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_string(),
+            "<< /Type /Annot /Subtype /Link /Rect [20 250 120 270] \
+             /A << /S /URI /URI (https://example.com/a) >> >>"
+                .to_string(),
+            "<< /Type /Annot /Subtype /Link /Rect [20 200 120 220] \
+             /Dest [4 0 R /Fit] >>"
+                .to_string(),
+            // Not a link: a text annotation with a URL action must be ignored.
+            "<< /Type /Annot /Subtype /Text /Rect [20 150 120 170] \
+             /A << /S /URI /URI (https://example.com/b) >> >>"
+                .to_string(),
+        ])
+    }
+
+    /// A two-page PDF whose first page carries one link annotation with the
+    /// given destination expression: `/Dest ...` or `/A ...` (empty for an
+    /// annotation with no destination at all).
+    fn pdf_with_link_destination(destination: &str) -> Vec<u8> {
+        build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Annots [5 0 R] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_string(),
+            format!("<< /Type /Annot /Subtype /Link /Rect [20 200 120 220] {destination} >>"),
+        ])
+    }
+
+    /// A two-page PDF whose first page has one link annotation pointing at the
+    /// named destination `chapter`, served by the catalog's `/Dests`
+    /// dictionary with the given destination array.
+    fn pdf_with_named_link_destination(destination: &str) -> Vec<u8> {
+        build_pdf(&[
+            format!("<< /Type /Catalog /Pages 2 0 R /Dests << /chapter {destination} >> >>"),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Annots [5 0 R] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_string(),
+            "<< /Type /Annot /Subtype /Link /Rect [20 200 120 220] /Dest /chapter >>".to_string(),
+        ])
     }
 
     #[test]
@@ -453,6 +490,70 @@ mod tests {
         let pdf = Pdf::new(pdf_with_links()).unwrap();
         assert!(extract_links(&pdf, 1).is_empty());
         assert!(extract_links(&pdf, 9).is_empty());
+    }
+
+    /// CR-D-35: a link annotation whose destination is a fractional, negative,
+    /// out-of-range, or wider-than-u32 page number is dropped instead of
+    /// truncating and opening an unrelated page.
+    #[test]
+    fn malformed_numeric_link_destinations_are_ignored() {
+        for destination in [
+            "/Dest [4294967295 /Fit]",
+            "/Dest [4294967296 /Fit]",
+            "/Dest [18446744073709551615 /Fit]",
+            "/Dest [1.5 /Fit]",
+            "/Dest [-0.5 /Fit]",
+            "/Dest [-1 /Fit]",
+            "/Dest [2 /Fit]",
+            "/A << /S /GoTo /D [4294967296 /Fit] >>",
+            "/A << /S /GoTo /D [1.5 /Fit] >>",
+        ] {
+            let pdf = Pdf::new(pdf_with_link_destination(destination)).unwrap();
+            let links = extract_links(&pdf, 0);
+            assert!(links.is_empty(), "{destination}: got {links:?}");
+        }
+    }
+
+    /// A valid numeric link destination still resolves to the page it names.
+    #[test]
+    fn in_range_numeric_link_destinations_resolve_to_their_page() {
+        for (destination, page) in [
+            ("/Dest [0 /Fit]", 0),
+            ("/Dest [1 /Fit]", 1),
+            ("/A << /S /GoTo /D [1 /Fit] >>", 1),
+        ] {
+            let pdf = Pdf::new(pdf_with_link_destination(destination)).unwrap();
+            let links = extract_links(&pdf, 0);
+            assert_eq!(links.len(), 1, "{destination}: got {links:?}");
+            assert_eq!(links[0].target, LinkTarget::Page(page), "{destination}");
+        }
+    }
+
+    /// A named link destination goes through the same validation as an inline
+    /// destination array: valid page numbers navigate, malformed ones do not.
+    #[test]
+    fn named_link_destinations_are_validated_like_inline_ones() {
+        let pdf = Pdf::new(pdf_with_named_link_destination("[1 /Fit]")).unwrap();
+        let links = extract_links(&pdf, 0);
+        assert_eq!(links.len(), 1, "got {links:?}");
+        assert_eq!(links[0].target, LinkTarget::Page(1));
+
+        for destination in ["[4294967295 /Fit]", "[4294967296 /Fit]", "[1.5 /Fit]"] {
+            let pdf = Pdf::new(pdf_with_named_link_destination(destination)).unwrap();
+            let links = extract_links(&pdf, 0);
+            assert!(links.is_empty(), "{destination}: got {links:?}");
+        }
+    }
+
+    /// A link annotation with no destination, an empty destination array, or a
+    /// name that resolves to nothing is ignored without panicking.
+    #[test]
+    fn missing_and_empty_link_destinations_are_ignored() {
+        for destination in ["", "/Dest []", "/Dest /missing", "/A << /S /GoTo /D [] >>"] {
+            let pdf = Pdf::new(pdf_with_link_destination(destination)).unwrap();
+            let links = extract_links(&pdf, 0);
+            assert!(links.is_empty(), "{destination:?}: got {links:?}");
+        }
     }
 
     fn glyph(text: &str, rect: PageRect) -> TextGlyph {
