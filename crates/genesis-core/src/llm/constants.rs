@@ -45,9 +45,19 @@ pub(super) const MAX_PASSAGE_CHARS: usize = 8_000;
 /// window around the selected passage.
 pub(super) const MAX_PAGE_CHARS: usize = 6_000;
 
-/// How long a request may take overall. Local models on modest hardware can
-/// be slow, especially the first run while the model loads.
+/// How long a non-streaming request may take overall. Local models on modest
+/// hardware can be slow, especially the first run while the model loads.
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Longest silence tolerated on a streamed reply before it is treated as
+/// stalled. This is an idle timeout, not a total budget: ureq restarts it on
+/// every transport read, so a reply that keeps producing tokens may run for
+/// as long as it needs. Local CPU inference emits roughly one token per
+/// second, so 180 s leaves 180× headroom over the inter-token gap. It
+/// matches [`REQUEST_TIMEOUT`] so the wait for the first token (model load,
+/// prompt prefill) keeps the allowance the old overall deadline gave it,
+/// without that deadline still applying to the whole answer.
+pub(super) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub(super) const SYSTEM_PROMPT: &str = "You are a reading assistant inside a PDF reader. \
 The user selects a passage from a document and asks you to explain it. \
