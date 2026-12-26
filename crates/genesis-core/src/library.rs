@@ -558,6 +558,16 @@ impl Library {
             .join(format!("{document_id}.png"))
     }
 
+    /// Directory holding the library's content-addressed PDF copies.
+    ///
+    /// Only files published here by the library are immutable; document
+    /// paths outside this directory are mounted bucket objects other
+    /// processes can change.
+    #[must_use]
+    pub fn library_dir(&self) -> &Path {
+        &self.core.paths.library_dir
+    }
+
     /// Start a bucket sync on the worker.
     pub fn sync(&self) {
         let _ = self.commands.send(Command::Sync);
