@@ -418,18 +418,31 @@ pub(super) async fn test_connection(core: &Core, events: &EventSink) -> Result<(
 
 /// Delete one object from the bucket, then forget its retry marker and sync
 /// record together.
+///
+/// A retry marker can outlive the removal that wrote it while a live document
+/// takes its key over (an upload or a rename installs a new object there). The
+/// marker's object is gone then, so deleting the key would destroy the live
+/// document's object: the stale marker is dropped and the bucket left alone.
 pub(super) async fn delete_object(
     bucket: &Bucket,
     db: &Db,
     key: &str,
     events: &EventSink,
 ) -> Result<()> {
+    let scope = bucket.config().scope_id();
+    if db.drop_superseded_deletion(&scope, key)? {
+        tracing::info!(
+            key,
+            "dropping a deletion marker superseded by a live document's object"
+        );
+        return Ok(());
+    }
     emit(
         events,
         LibraryEvent::Status(Message::local("sync.deleting", [("key", key.to_string())])),
     );
     bucket.delete(key).await?;
-    db.complete_object_deletion(&bucket.config().scope_id(), key)?;
+    db.complete_object_deletion(&scope, key)?;
     emit(events, LibraryEvent::Changed);
     emit(
         events,

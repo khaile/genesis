@@ -1797,6 +1797,212 @@ mod tests {
         assert_eq!(entry_count(&fixture.library), 0);
     }
 
+    /// A failed deletion retry can leave a marker for a key that has no object
+    /// yet (a pending rename's target). A later upload may reuse that key; the
+    /// marker must not delete the upload that now owns it.
+    #[test]
+    fn a_stale_deletion_marker_does_not_delete_a_later_upload_that_reused_its_key() {
+        let fixture = fixture();
+        seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));
+        fixture.library.sync_now().unwrap();
+        let document = fixture.library.entries().unwrap()[0].document.clone();
+
+        fixture.library.rename(&document.id, "B").unwrap();
+        fixture.library.remove(&document.id).unwrap();
+        assert_eq!(
+            fixture
+                .library
+                .core
+                .db
+                .deleted_objects("s3:test/books")
+                .unwrap(),
+            vec!["pdfs/B.pdf".to_string(), "pdfs/a.pdf".to_string()]
+        );
+
+        // The retry of the rename target's marker fails transiently, so the
+        // marker survives while a new B.pdf is imported and uploaded there.
+        fixture.store.fail_next_delete("pdfs/B.pdf");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("B.pdf");
+        std::fs::write(&path, sample_pdf("replacement")).unwrap();
+        let replacement = fixture.library.import_file(&path).unwrap();
+
+        let first = fixture.library.sync_now().unwrap();
+        assert_eq!(first.failed, 0);
+        assert_eq!(first.uploaded, 1);
+        let uploaded = document_by_id(&fixture.library, &replacement.id).unwrap();
+        assert_eq!(uploaded.remote_key.as_deref(), Some("pdfs/B.pdf"));
+        assert_eq!(fixture.store.keys(), vec!["pdfs/B.pdf".to_string()]);
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .deleted_objects("s3:test/books")
+                .unwrap()
+                .is_empty(),
+            "the upload must supersede the stale deletion marker"
+        );
+
+        // A later retry must leave the live upload and its sync record alone.
+        let second = fixture.library.sync_now().unwrap();
+        assert_eq!(second.failed, 0);
+        assert_eq!(second.uploaded, 0);
+        assert_eq!(fixture.store.keys(), vec!["pdfs/B.pdf".to_string()]);
+        let after = document_by_id(&fixture.library, &replacement.id).unwrap();
+        assert_eq!(after.remote_key.as_deref(), Some("pdfs/B.pdf"));
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .sync_record("s3:test/books", "pdfs/B.pdf")
+                .unwrap()
+                .is_some(),
+            "settling the marker must keep the live document's sync record"
+        );
+
+        let third = fixture.library.sync_now().unwrap();
+        assert_eq!(third.failed, 0);
+        assert_eq!(third.downloaded, 0);
+        assert_eq!(third.uploaded, 0);
+        assert_eq!(fixture.store.keys(), vec!["pdfs/B.pdf".to_string()]);
+        assert_eq!(entry_count(&fixture.library), 1);
+    }
+
+    /// A stale marker must also leave alone an object that a rename moved onto
+    /// its key after the marker was written.
+    #[test]
+    fn a_stale_deletion_marker_does_not_delete_a_renamed_object_that_reused_its_key() {
+        let fixture = fixture();
+        seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));
+        seed(&fixture, "pdfs/c.pdf", sample_pdf("c"));
+        fixture.library.sync_now().unwrap();
+        let entries = fixture.library.entries().unwrap();
+        let doomed = entries
+            .iter()
+            .find(|entry| entry.document.file_name == "a.pdf")
+            .unwrap()
+            .document
+            .clone();
+        let keeper = entries
+            .iter()
+            .find(|entry| entry.document.file_name == "c.pdf")
+            .unwrap()
+            .document
+            .clone();
+
+        // Removing the renamed document marks the rename target, which has no
+        // object yet; the retry fails transiently and the marker survives.
+        fixture.library.rename(&doomed.id, "B").unwrap();
+        fixture.library.remove(&doomed.id).unwrap();
+        fixture.store.fail_next_delete("pdfs/B.pdf");
+        let first = fixture.library.sync_now().unwrap();
+        assert_eq!(first.failed, 0);
+        assert_eq!(
+            fixture
+                .library
+                .core
+                .db
+                .deleted_objects("s3:test/books")
+                .unwrap(),
+            vec!["pdfs/B.pdf".to_string()],
+            "the failed retry left the marker behind"
+        );
+        assert_eq!(fixture.store.keys(), vec!["pdfs/c.pdf".to_string()]);
+
+        // The other document takes the same target name later.
+        fixture.library.rename(&keeper.id, "B").unwrap();
+        let second = fixture.library.sync_now().unwrap();
+        assert_eq!(second.failed, 0);
+        let moved = document_by_id(&fixture.library, &keeper.id).unwrap();
+        assert_eq!(moved.remote_key.as_deref(), Some("pdfs/B.pdf"));
+        assert_eq!(fixture.store.keys(), vec!["pdfs/B.pdf".to_string()]);
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .deleted_objects("s3:test/books")
+                .unwrap()
+                .is_empty(),
+            "the move must supersede the stale marker"
+        );
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .sync_record("s3:test/books", "pdfs/B.pdf")
+                .unwrap()
+                .is_some(),
+            "settling the marker must keep the live document's sync record"
+        );
+        assert_eq!(entry_count(&fixture.library), 1);
+
+        let third = fixture.library.sync_now().unwrap();
+        assert_eq!(third.failed, 0);
+        assert_eq!(third.downloaded, 0);
+        assert_eq!(fixture.store.keys(), vec!["pdfs/B.pdf".to_string()]);
+    }
+
+    /// A marker can name a key that a live document owns when the marker was
+    /// written while that document was uploading under the same name. Retrying
+    /// it must drop the marker, not delete the document's object.
+    #[test]
+    fn a_deletion_marker_for_a_live_documents_key_is_dropped_without_deleting_its_object() {
+        let fixture = fixture();
+        seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));
+        fixture.library.sync_now().unwrap();
+        let document = fixture.library.entries().unwrap()[0].document.clone();
+        assert_eq!(document.remote_key.as_deref(), Some("pdfs/a.pdf"));
+
+        // Simulate the state left when removal of another document wrote a
+        // marker while this document was taking the key over.
+        fixture
+            .library
+            .core
+            .db
+            .mark_object_deleted("s3:test/books", "pdfs/a.pdf")
+            .unwrap();
+        let summary = fixture.library.sync_now().unwrap();
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.downloaded, 0);
+        assert_eq!(
+            fixture.store.keys(),
+            vec!["pdfs/a.pdf".to_string()],
+            "the retry deleted the live document's object"
+        );
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .deleted_objects("s3:test/books")
+                .unwrap()
+                .is_empty(),
+            "the stale marker must be settled"
+        );
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .sync_record("s3:test/books", "pdfs/a.pdf")
+                .unwrap()
+                .is_some(),
+            "settling the stale marker must keep the live document's sync record"
+        );
+        let after = document_by_id(&fixture.library, &document.id).unwrap();
+        assert_eq!(after.remote_key.as_deref(), Some("pdfs/a.pdf"));
+        assert_eq!(entry_count(&fixture.library), 1);
+
+        let next = fixture.library.sync_now().unwrap();
+        assert_eq!(next.failed, 0);
+        assert_eq!(next.downloaded, 0);
+        assert_eq!(fixture.store.keys(), vec!["pdfs/a.pdf".to_string()]);
+    }
+
     #[test]
     fn removing_a_renamed_document_does_not_delete_another_documents_object() {
         let fixture = fixture();
