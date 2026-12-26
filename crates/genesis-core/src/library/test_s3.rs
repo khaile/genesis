@@ -171,6 +171,11 @@ impl TestS3 {
         Self::block_on(self.bucket().put_file(key, &path)).unwrap();
     }
 
+    /// Remove an object, as another device would from a shared bucket.
+    pub fn remove(&self, key: &str) {
+        Self::block_on(self.bucket().delete(key)).unwrap();
+    }
+
     /// Every object key, sorted.
     pub fn keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = Self::block_on(self.bucket().list(""))
