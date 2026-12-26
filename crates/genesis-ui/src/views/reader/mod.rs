@@ -242,9 +242,11 @@ impl GenesisApp {
                 let target = link.target.clone();
                 let label: SharedString = match &link.target {
                     LinkTarget::Uri(uri) => uri.clone().into(),
-                    LinkTarget::Page(page) => t!("reader.link_page_tooltip", page = page + 1)
-                        .into_owned()
-                        .into(),
+                    LinkTarget::Page(page) => {
+                        t!("reader.link_page_tooltip", page = page.saturating_add(1))
+                            .into_owned()
+                            .into()
+                    }
                 };
                 page_column = page_column.child(
                     div()

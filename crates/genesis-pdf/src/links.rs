@@ -80,6 +80,7 @@ const TRAILING_PUNCTUATION: &[char] = &['.', ',', ';', ':', '!', '?', '\'', '"',
 #[must_use]
 pub fn extract_links(pdf: &Pdf, page_index: u32) -> Vec<PageLink> {
     let pages = pdf.pages();
+    let page_count = pages.len();
     let Some(page) = pages.get(page_index as usize) else {
         return Vec::new();
     };
@@ -105,7 +106,7 @@ pub fn extract_links(pdf: &Pdf, page_index: u32) -> Vec<PageLink> {
         let Some(rect) = annot.get::<Rect>(KEY_RECT) else {
             continue;
         };
-        let Some(target) = link_target(&annot, xref, &indices) else {
+        let Some(target) = link_target(&annot, xref, &indices, page_count) else {
             continue;
         };
         // Annotation rectangles are in user space, like glyph positions, so
@@ -146,6 +147,7 @@ fn link_target(
     annot: &Dict<'_>,
     xref: &XRef,
     page_index: &HashMap<ObjectIdentifier, u32>,
+    page_count: usize,
 ) -> Option<LinkTarget> {
     if let Some(action) = annot.get::<Dict>(KEY_ACTION)
         && let Some(kind) = action.get::<Name>(KEY_ACTION_TYPE)
@@ -161,7 +163,8 @@ fn link_target(
             }
             ACTION_GOTO => {
                 if let Some(destination) = action.get::<Object>(KEY_ACTION_DESTINATION)
-                    && let Some(page) = toc::resolve_destination(destination, xref, page_index)
+                    && let Some(page) =
+                        toc::resolve_destination(destination, xref, page_index, page_count)
                 {
                     return Some(LinkTarget::Page(page));
                 }
@@ -170,7 +173,7 @@ fn link_target(
         }
     }
     let destination = annot.get::<Object>(KEY_DESTINATION)?;
-    toc::resolve_destination(destination, xref, page_index).map(LinkTarget::Page)
+    toc::resolve_destination(destination, xref, page_index, page_count).map(LinkTarget::Page)
 }
 
 /// Every link on a page: its annotations, plus URLs printed as plain text that

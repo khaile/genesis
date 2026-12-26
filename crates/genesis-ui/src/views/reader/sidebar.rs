@@ -247,7 +247,7 @@ impl GenesisApp {
                                 } else {
                                     theme::faint()
                                 })
-                                .child(format!("{}", page + 1))
+                                .child(format!("{}", page.saturating_add(1)))
                         }))
                 }),
         )
