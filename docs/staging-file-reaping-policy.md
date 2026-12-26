@@ -1,6 +1,8 @@
 # CR-D-16 — Staging file lifecycle and orphan-reaping policy
 
-Status: **audit + design note only** (no production code changed).
+Status: **implemented** — `import::reap_orphaned_staging_files` is wired into
+`Library::open` and `sync::sync`; regression tests live in
+`crates/genesis-core/src/library.rs`.
 Implements: `t_38ce46f9`; regression tests: `t_793f1e3e`.
 
 ## 1. Inventory: every staging/temp path in the library code
