@@ -312,8 +312,43 @@ pub(crate) enum ExplainStatus {
     Loading,
     /// The model's explanation.
     Done(String),
+    /// The stream failed after some text had arrived: the partial answer
+    /// stays on screen, marked as incomplete, alongside what went wrong.
+    Incomplete { answer: String, error: String },
     /// What went wrong, ready to show.
     Error(String),
+}
+
+impl ExplainStatus {
+    /// Apply one streamed chunk. Returns whether the display changed; chunks
+    /// arriving after an answer settled are stale and ignored.
+    pub(crate) fn push_delta(&mut self, text: String) -> bool {
+        match self {
+            ExplainStatus::Loading => {
+                *self = ExplainStatus::Done(text);
+                true
+            }
+            ExplainStatus::Done(answer) => {
+                answer.push_str(&text);
+                true
+            }
+            ExplainStatus::Incomplete { .. } | ExplainStatus::Error(_) => false,
+        }
+    }
+
+    /// Settle after a failed stream. Text that already arrived is kept so a
+    /// mid-stream failure does not throw away the part the user has read;
+    /// a failure before any text arrived stays a plain error.
+    pub(crate) fn fail(&mut self, error: String) {
+        let status = std::mem::replace(self, ExplainStatus::Loading);
+        *self = match status {
+            ExplainStatus::Done(answer) if !answer.trim().is_empty() => {
+                ExplainStatus::Incomplete { answer, error }
+            }
+            ExplainStatus::Incomplete { answer, .. } => ExplainStatus::Incomplete { answer, error },
+            _ => ExplainStatus::Error(error),
+        };
+    }
 }
 
 /// A text selection, stored as glyph indices into the page's text layer.
