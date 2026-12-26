@@ -1045,6 +1045,91 @@ mod tests {
         assert_eq!(entry_count(&fixture.library), 1);
     }
 
+    /// Another device can upload the same bytes under its own name, so one
+    /// document is backed by several bucket objects. Removing it must
+    /// tombstone every copy: a leftover object would re-import the removed
+    /// document on the next sync, with its reading state and categories lost.
+    #[test]
+    fn removing_a_document_with_duplicate_bucket_objects_does_not_reimport_it() {
+        let fixture = fixture();
+        let bytes = sample_pdf("paper");
+        seed(&fixture, "pdfs/paper.pdf", bytes.clone());
+        seed(&fixture, "pdfs/other.pdf", sample_pdf("other"));
+        fixture.library.sync_now().unwrap();
+        let document = fixture
+            .library
+            .entries()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.document.remote_key.as_deref() == Some("pdfs/paper.pdf"))
+            .expect("the imported document owns its own key")
+            .document;
+
+        // Another device uploaded the same bytes as `paper copy.pdf`; this
+        // device downloads it onto the existing document.
+        seed(&fixture, "pdfs/paper copy.pdf", bytes);
+        fixture.library.sync_now().unwrap();
+        let scope = fixture.store.config().scope_id();
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .sync_record(&scope, "pdfs/paper copy.pdf")
+                .unwrap()
+                .is_some(),
+            "the duplicate object is recorded against the same document"
+        );
+        assert_eq!(entry_count(&fixture.library), 2);
+
+        fixture
+            .library
+            .save_reading_state(&document.id, 5, 2.0)
+            .unwrap();
+        fixture
+            .library
+            .set_categories(&document.id, &["keep me".to_string()])
+            .unwrap();
+
+        fixture.library.remove(&document.id).unwrap();
+        assert_eq!(entry_count(&fixture.library), 1);
+        let mut marked = fixture.library.core.db.deleted_objects(&scope).unwrap();
+        marked.sort();
+        assert_eq!(
+            marked,
+            vec![
+                "pdfs/paper copy.pdf".to_string(),
+                "pdfs/paper.pdf".to_string(),
+            ],
+            "every object holding the removed document's bytes is tombstoned"
+        );
+
+        fixture.library.sync_now().unwrap();
+        let remaining = fixture.library.entries().unwrap();
+        assert_eq!(
+            remaining.len(),
+            1,
+            "the removed document must not come back from the duplicate object"
+        );
+        assert_eq!(
+            remaining[0].document.remote_key.as_deref(),
+            Some("pdfs/other.pdf")
+        );
+        assert!(
+            document_by_id(&fixture.library, &document.id).is_none(),
+            "the removed document reappeared from the untombstoned copy"
+        );
+        assert_eq!(
+            fixture.store.keys(),
+            vec!["pdfs/other.pdf".to_string()],
+            "only the unrelated object stays in the bucket"
+        );
+        assert!(
+            fixture.library.categories().unwrap().is_empty(),
+            "no category survives the removal"
+        );
+    }
+
     #[test]
     fn rename_keeps_the_pending_move_until_the_bucket_is_consistent() {
         let fixture = fixture();
