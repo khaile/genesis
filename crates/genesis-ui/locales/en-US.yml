@@ -79,6 +79,8 @@ reader:
   underline_remove: "Remove %{color} underline"
   explaining: "Explaining…"
   explain_not_configured: "Set a model in Settings to explain selections."
+  explain_interrupted: "The response was interrupted — this answer may be incomplete."
+  explain_stalled: "The model stopped responding — this answer may be incomplete."
   close_explanation: "Close explanation"
   rendering_page: "Rendering page %{page}…"
   no_page: "No page loaded."
