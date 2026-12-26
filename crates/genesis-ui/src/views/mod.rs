@@ -9,7 +9,7 @@ use gpui_kit::{
     ClickEvent, Context, Div, SharedString,
     assets::IconName,
     component::{
-        Disableable as _, Icon, Sizable as _, button::ButtonVariants as _, progress::Progress,
+        Icon, Sizable as _, button::ButtonVariants as _, progress::Progress, spinner::Spinner,
         status_bar::StatusBar,
     },
     div,
@@ -65,53 +65,133 @@ impl GenesisApp {
     /// The floating toast in the bottom-right corner, if one is showing. It
     /// mirrors the default notification look (type icon, message, card) and is
     /// drawn above every view, so update messages reach the reader and Settings
-    /// too. Actionable toasts carry a button and a close control.
+    /// too. Actionable toasts carry a button and a close control. While an
+    /// update installs, the toast becomes a progress card that shows
+    /// "Downloading…" and "Updating…" together with one progress bar.
     pub(crate) fn toast_layer(&self, cx: &mut Context<Self>) -> Option<Div> {
         let toast = self.toast.as_ref()?;
+        let updating = self.update.read(cx).is_updating();
+        let progress = self.update.read(cx).progress_percent();
+        let action = toast.action;
+
+        let card = div()
+            // Keep clicks inside the toast from reaching controls painted
+            // underneath it (for example the library's next-page button).
+            .occlude()
+            .rounded(px(10.))
+            .border_1()
+            .bg(theme::surface())
+            .shadow_lg();
+        // Bottom-right, just above the status bar, with equal side margins so
+        // the card stays on-screen when the window is narrower than it.
+        let frame = |card: Div| {
+            div()
+                .absolute()
+                .bottom(px(42.))
+                .left(px(14.))
+                .right(px(14.))
+                .flex()
+                .justify_end()
+                .child(card)
+        };
+
+        if updating {
+            let progress_label = match progress {
+                Some(value) => format!("{} {}%", t!("update.downloading"), value.round() as u32),
+                None => t!("update.downloading").into_owned(),
+            };
+            let percent = progress.map(|value| format!("{}%", value.round() as u32));
+            return Some(frame(
+                card.w_full()
+                    .max_w(px(380.))
+                    .border_color(theme::accent_soft(0.35))
+                    .p(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(36.))
+                                    .rounded(px(9.))
+                                    .bg(theme::accent_soft(0.12))
+                                    .child(Spinner::new().small().color(theme::accent().into())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .text_size(theme::rem(12.5))
+                                                    .font_weight(theme::WEIGHT_SEMIBOLD)
+                                                    .child(t!("update.updating")),
+                                            )
+                                            .children(percent.map(|percent| {
+                                                div()
+                                                    .text_size(theme::rem(12.))
+                                                    .font_weight(theme::WEIGHT_SEMIBOLD)
+                                                    .text_color(theme::accent())
+                                                    .child(percent)
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::rem(11.5))
+                                            .line_height(theme::rem(16.))
+                                            .text_color(theme::muted())
+                                            .child(toast.message.clone()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Progress::new("toast-progress")
+                            .value(progress.unwrap_or(0.))
+                            .loading(progress.is_none())
+                            .color(theme::accent())
+                            .small()
+                            .accessibility_label(progress_label),
+                    ),
+            ));
+        }
+
         let (icon, color) = match toast.kind {
             StatusKind::Info => (IconName::Info, theme::muted()),
             StatusKind::Success => (IconName::CircleCheck, theme::success().into()),
             StatusKind::Error => (IconName::CircleX, theme::danger().into()),
         };
-        let action = toast.action;
-        let updating = self.update.read(cx).is_updating();
-        let progress = self.update.read(cx).progress_percent();
-        let progress_label = match progress {
-            Some(value) => format!("{} {}%", t!("update.downloading"), value.round() as u32),
-            None => t!("update.downloading").into_owned(),
-        };
-        // While an update installs, the action slot shows the progress
-        // instead of a button: a loading "Updating… 42%" label, mirroring
-        // the progress bar under the message.
-        let updating_button = updating.then(|| {
-            let label = match progress {
-                Some(value) => format!("{} {}%", t!("update.updating"), value.round() as u32),
-                None => t!("update.updating").into_owned(),
+        let action_button = action.map(|action| {
+            let (icon, label) = match action {
+                // Installing means downloading the new binary and applying
+                // it in place, so the button reads "Update".
+                UpdateAction::Install => (IconName::ArrowDown, t!("update.update_now")),
+                UpdateAction::Restart => (IconName::RefreshCw, t!("update.restart_now")),
             };
-            button("toast-updating")
+
+            button("toast-action")
                 .primary()
-                .loading(true)
-                .disabled(true)
-                .label(label)
-        });
-
-        let action_button = updating_button.or_else(|| {
-            action.map(|action| {
-                let (icon, label) = match action {
-                    // Installing means downloading the new binary and applying
-                    // it in place, so the button reads "Update".
-                    UpdateAction::Install => (IconName::RefreshCw, t!("update.update_now")),
-                    UpdateAction::Restart => (IconName::RefreshCw, t!("update.restart_now")),
-                };
-
-                button("toast-action")
-                    .primary()
-                    .icon(icon)
-                    .label(label.into_owned())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                        this.handle_toast_action(action, cx);
-                    }))
-            })
+                .icon(icon)
+                .label(label.into_owned())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.handle_toast_action(action, cx);
+                }))
         });
         let dismiss = action.map(|_| {
             icon_button("toast-dismiss", IconName::Close, t!("update.dismiss"))
@@ -119,67 +199,35 @@ impl GenesisApp {
                 .small()
                 .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.dismiss_toast(cx)))
         });
-        Some(
-            div()
-                .absolute()
-                // Bottom-right, just above the status bar, so the toast
-                // hugs the corner instead of floating over the content.
-                .bottom(px(34.))
-                .right(px(5.))
-                // Keep clicks inside the toast from reaching controls painted
-                // underneath it (for example the library's next-page button).
-                .occlude()
-                .max_w(px(640.))
+        Some(frame(
+            card.max_w(px(640.))
+                .border_color(theme::border())
+                .p(px(14.))
                 .flex()
                 .items_center()
-                .gap_2()
-                .p(px(12.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(theme::border())
-                .bg(theme::surface())
-                .shadow_lg()
-                .child(Icon::new(icon).small().text_color(color))
+                .gap_3()
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(32.))
+                        .rounded(px(8.))
+                        .bg(color.opacity(0.12))
+                        .child(Icon::new(icon).small().text_color(color)),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(theme::rem(12.5))
-                                .line_height(theme::rem(18.))
-                                .child(toast.message.clone()),
-                        )
-                        .when(updating, |this| {
-                            this.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div().flex_1().child(
-                                            Progress::new("toast-progress")
-                                                .value(progress.unwrap_or(0.))
-                                                .loading(progress.is_none())
-                                                .color(theme::accent())
-                                                .accessibility_label(progress_label.clone()),
-                                        ),
-                                    )
-                                    .children(progress.map(|value| {
-                                        div()
-                                            .text_size(theme::rem(11.))
-                                            .text_color(theme::muted())
-                                            .child(format!("{}%", value.round() as u32))
-                                    })),
-                            )
-                        }),
+                        .text_size(theme::rem(12.5))
+                        .line_height(theme::rem(18.))
+                        .child(toast.message.clone()),
                 )
                 .children(action_button)
                 .children(dismiss),
-        )
+        ))
     }
 
     /// The ghost "← Library" button atop the Reader.

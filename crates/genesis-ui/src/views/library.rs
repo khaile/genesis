@@ -238,6 +238,72 @@ impl GenesisApp {
         gallery
     }
 
+    /// File actions for one document, shared by the gallery cards and list
+    /// rows behind a single ellipsis menu.
+    fn library_actions_menu(
+        &self,
+        document_id: String,
+        belongs_here: bool,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let app = cx.entity();
+        move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            // Categories are local metadata, so any document can be
+            // categorized from here, also one shared from another bucket.
+            let categorize_app = app.clone();
+            let id = document_id.clone();
+            let label = t!("library.categorize").into_owned();
+            menu = menu.item(
+                PopupMenuItem::element(menu_row(IconName::Tag, label.clone(), false))
+                    .accessibility_label(label)
+                    .on_click(move |_, window, cx| {
+                        categorize_app.update(cx, |this, cx| {
+                            this.confirm_categorize_document(id.clone(), window, cx);
+                        });
+                    }),
+            );
+            if belongs_here {
+                let rename_app = app.clone();
+                let id = document_id.clone();
+                let label = t!("library.rename_file").into_owned();
+                menu = menu.item(
+                    PopupMenuItem::element(menu_row(IconName::Pencil, label.clone(), false))
+                        .accessibility_label(label)
+                        .on_click(move |_, window, cx| {
+                            rename_app.update(cx, |this, cx| {
+                                this.confirm_rename_document(id.clone(), window, cx);
+                            });
+                        }),
+                );
+            }
+            let reveal_app = app.clone();
+            let id = document_id.clone();
+            let label = t!("library.show_on_device").into_owned();
+            menu = menu.item(
+                PopupMenuItem::element(menu_row(IconName::LocateFixed, label.clone(), false))
+                    .accessibility_label(label)
+                    .on_click(move |_, _, cx| {
+                        reveal_app.update(cx, |this, cx| this.show_document_on_disk(&id, cx));
+                    }),
+            );
+            if belongs_here {
+                let remove_app = app.clone();
+                let id = document_id.clone();
+                let label = t!("library.remove_from_library").into_owned();
+                menu = menu.item(
+                    PopupMenuItem::element(menu_row(IconName::Trash, label.clone(), true))
+                        .accessibility_label(label)
+                        .on_click(move |_, window, cx| {
+                            remove_app.update(cx, |this, cx| {
+                                this.confirm_remove_document(id.clone(), window, cx);
+                            });
+                        }),
+                );
+            }
+            menu
+        }
+    }
+
     /// A document as a cover card: the cover, its progress, and a menu of
     /// file actions.
     fn library_card(&self, index: usize, card_width: f32, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -256,13 +322,9 @@ impl GenesisApp {
             0.0
         };
         let meta = match (page_count, opened) {
-            (count, true) if count > 0 => t!(
-                "library.meta_page",
-                page = reading.page + 1,
-                count = count,
-                percent = percent.unwrap_or(0)
-            )
-            .into_owned(),
+            (count, true) if count > 0 => {
+                t!("library.page_of", page = reading.page + 1, pages = count).into_owned()
+            }
             (count, _) if count > 0 => crate::i18n::plural("library.meta_pages", count),
             _ => t!("library.meta_not_opened").into_owned(),
         };
@@ -275,66 +337,7 @@ impl GenesisApp {
                 .as_deref()
                 .is_none_or(|bucket| bucket == self.bucket_config.scope_id());
 
-        let app = cx.entity();
-        let rename_id = document.id.clone();
-        let remove_id = document.id.clone();
-        let reveal_id = document.id.clone();
-        let categorize_id = document.id.clone();
-        let menu = move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
-            // Categories are local metadata, so any document can be
-            // categorized from here, also one shared from another bucket.
-            let categorize_app = app.clone();
-            let id = categorize_id.clone();
-            let label = t!("library.categorize").into_owned();
-            menu = menu.item(
-                PopupMenuItem::element(menu_row(IconName::Tag, label.clone(), false))
-                    .accessibility_label(label)
-                    .on_click(move |_, window, cx| {
-                        categorize_app.update(cx, |this, cx| {
-                            this.confirm_categorize_document(id.clone(), window, cx);
-                        });
-                    }),
-            );
-            if belongs_here {
-                let rename_app = app.clone();
-                let id = rename_id.clone();
-                let label = t!("library.rename_file").into_owned();
-                menu = menu.item(
-                    PopupMenuItem::element(menu_row(IconName::Pencil, label.clone(), false))
-                        .accessibility_label(label)
-                        .on_click(move |_, window, cx| {
-                            rename_app.update(cx, |this, cx| {
-                                this.confirm_rename_document(id.clone(), window, cx);
-                            });
-                        }),
-                );
-            }
-            let reveal_app = app.clone();
-            let id = reveal_id.clone();
-            let label = t!("library.show_on_device").into_owned();
-            menu = menu.item(
-                PopupMenuItem::element(menu_row(IconName::LocateFixed, label.clone(), false))
-                    .accessibility_label(label)
-                    .on_click(move |_, _, cx| {
-                        reveal_app.update(cx, |this, cx| this.show_document_on_disk(&id, cx));
-                    }),
-            );
-            if belongs_here {
-                let remove_app = app.clone();
-                let id = remove_id.clone();
-                let label = t!("library.remove_from_library").into_owned();
-                menu = menu.item(
-                    PopupMenuItem::element(menu_row(IconName::Trash, label.clone(), true))
-                        .accessibility_label(label)
-                        .on_click(move |_, window, cx| {
-                            remove_app.update(cx, |this, cx| {
-                                this.confirm_remove_document(id.clone(), window, cx);
-                            });
-                        }),
-                );
-            }
-            menu
-        };
+        let menu = self.library_actions_menu(document.id.clone(), belongs_here, cx);
 
         div()
             .id(document.id.clone())
@@ -399,20 +402,7 @@ impl GenesisApp {
                         .dropdown_menu(menu),
                     ),
             )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(3.))
-                    .rounded_full()
-                    .bg(theme::border())
-                    .child(
-                        div()
-                            .h_full()
-                            .rounded_full()
-                            .w(relative(progress))
-                            .bg(theme::accent()),
-                    ),
-            )
+            .child(reading_progress(progress, percent))
     }
 
     fn library_row(&self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -423,9 +413,6 @@ impl GenesisApp {
         let categories = entry.categories.clone();
         let document_id = document.id.clone();
         let open_id = document.id.clone();
-        let rename_id = document.id.clone();
-        let reveal_id = document.id.clone();
-        let categorize_id = document.id.clone();
         // A document shared with another bucket (same PDF, synced there too)
         // is shown here but belongs to its home bucket; renaming or removing
         // it must happen from that bucket's view. With no bucket configured the
@@ -443,13 +430,9 @@ impl GenesisApp {
             0.0
         };
         let meta = match (page_count, opened) {
-            (count, true) if count > 0 => t!(
-                "library.meta_page",
-                page = reading.page + 1,
-                count = count,
-                percent = percent.unwrap_or(0)
-            )
-            .into_owned(),
+            (count, true) if count > 0 => {
+                t!("library.page_of", page = reading.page + 1, pages = count).into_owned()
+            }
             (count, _) if count > 0 => crate::i18n::plural("library.meta_pages", count),
             _ => t!("library.meta_not_opened").into_owned(),
         };
@@ -534,100 +517,21 @@ impl GenesisApp {
                     .flex()
                     .items_center()
                     .gap_4()
-                    .child(
-                        div()
-                            .w(px(84.))
-                            .h(px(3.))
-                            .rounded_full()
-                            .bg(theme::border())
-                            .child(
-                                div()
-                                    .h_full()
-                                    .rounded_full()
-                                    .w(relative(progress))
-                                    .bg(theme::accent()),
-                            ),
-                    )
-                    .when_some(percent, |this, percent| {
-                        this.child(
-                            div()
-                                .w(px(34.))
-                                .text_right()
-                                .text_size(theme::rem(11.))
-                                .text_color(theme::muted())
-                                .child(format!("{percent}%")),
-                        )
-                    })
-                    .when(belongs_here, |this| {
-                        this.child(
-                            icon_button(
-                                format!("rename-{rename_id}"),
-                                IconName::Pencil,
-                                t!("library.rename_file"),
-                            )
-                            .ghost()
-                            .small()
-                            .on_click(cx.listener(
-                                move |this, _: &ClickEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    this.confirm_rename_document(rename_id.clone(), window, cx);
-                                },
-                            )),
-                        )
-                    })
+                    .child(div().w(px(126.)).child(reading_progress(progress, percent)))
                     .child(
                         icon_button(
-                            format!("categorize-{categorize_id}"),
-                            IconName::Tag,
-                            t!("library.categorize"),
+                            format!("menu-{document_id}"),
+                            IconName::Ellipsis,
+                            t!("library.more_actions"),
                         )
                         .ghost()
                         .small()
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.confirm_categorize_document(categorize_id.clone(), window, cx);
-                            },
+                        .dropdown_menu(self.library_actions_menu(
+                            document.id.clone(),
+                            belongs_here,
+                            cx,
                         )),
-                    )
-                    .child(
-                        icon_button(
-                            format!("reveal-{reveal_id}"),
-                            IconName::LocateFixed,
-                            t!("library.show_on_device"),
-                        )
-                        .ghost()
-                        .small()
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _window, cx| {
-                                cx.stop_propagation();
-                                this.show_document_on_disk(&reveal_id, cx);
-                            },
-                        )),
-                    )
-                    .when(belongs_here, |this| {
-                        let label: SharedString =
-                            t!("library.remove_from_library").into_owned().into();
-                        this.child(
-                            button(format!("remove-{document_id}"))
-                                .tooltip(label.clone())
-                                .accessibility_label(label)
-                                .ghost()
-                                .small()
-                                // Color the icon itself so the ghost hover
-                                // (which recolors the button's text) leaves
-                                // it danger red.
-                                .child(
-                                    Icon::new(IconName::Trash)
-                                        .small()
-                                        .text_color(theme::danger()),
-                                )
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    this.confirm_remove_document(document_id.clone(), window, cx);
-                                })),
-                        )
-                    }),
+                    ),
             )
     }
 
@@ -1112,6 +1016,40 @@ impl GenesisApp {
         self.library_view.set_visible(true);
         cx.notify();
     }
+}
+
+/// Reading progress shared by the gallery cards and list rows: a thin bar with
+/// its percentage on the right.
+fn reading_progress(progress: f32, percent: Option<u32>) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .h(px(3.))
+                .rounded_full()
+                .bg(theme::border())
+                .child(
+                    div()
+                        .h_full()
+                        .rounded_full()
+                        .w(relative(progress))
+                        .bg(theme::accent()),
+                ),
+        )
+        .when_some(percent, |this, percent| {
+            this.child(
+                div()
+                    .w(px(34.))
+                    .text_right()
+                    .text_size(theme::rem(11.))
+                    .text_color(theme::muted())
+                    .child(format!("{percent}%")),
+            )
+        })
 }
 
 /// A card's meta line with its categories after it, kept to one line:
