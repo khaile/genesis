@@ -132,7 +132,8 @@ pub(crate) struct LibraryView {
 impl LibraryView {
     /// Open the view and start the cover worker.
     pub(crate) fn start(library: Library) -> (Self, ThumbnailEvents) {
-        let (service, events) = ThumbnailService::start();
+        let (service, events) =
+            ThumbnailService::start_for_library(library.library_dir().to_path_buf());
         let mut view = Self::with_source(Box::new(LibraryCovers { library, service }));
         view.reload();
         (view, events)
