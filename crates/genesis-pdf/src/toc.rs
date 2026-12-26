@@ -347,4 +347,122 @@ mod tests {
             assert_eq!(toc[0].page, None, "chain of {chain_len}");
         }
     }
+
+    /// A two-page PDF whose outline has one entry carrying `destination`, a
+    /// raw `/Dest ...` or `/A ...` expression (empty for an entry with no
+    /// destination at all).
+    fn pdf_with_outline_entry(destination: &str) -> Vec<u8> {
+        build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_string(),
+            "<< /Type /Outlines /First 6 0 R /Last 6 0 R /Count 1 >>".to_string(),
+            format!("<< /Title (Chapter One) /Parent 5 0 R {destination} >>"),
+        ])
+    }
+
+    /// CR-D-35: a numeric destination that is fractional, negative, beyond the
+    /// page count, or wider than the index type must leave the outline entry
+    /// non-navigable. Truncating (`1.5` -> page 1), wrapping (`4294967296` ->
+    /// page 0) or returning a huge index (`4294967295`, which the UI adds one
+    /// to) all pick a page the document never named.
+    #[test]
+    fn malformed_numeric_outline_destinations_are_not_navigable() {
+        for destination in [
+            "[4294967295 /Fit]",
+            "[4294967296 /Fit]",
+            "[18446744073709551615 /Fit]",
+            "[1.5 /Fit]",
+            "[-0.5 /Fit]",
+            "[-1 /Fit]",
+            "[2 /Fit]",
+        ] {
+            let pdf = Pdf::new(pdf_with_outline_entry(&format!("/Dest {destination}"))).unwrap();
+            let toc = extract_toc(&pdf);
+            assert_eq!(toc.len(), 1, "{destination}");
+            assert_eq!(toc[0].title, "Chapter One", "{destination}");
+            assert_eq!(toc[0].page, None, "{destination}");
+        }
+    }
+
+    /// A valid numeric destination still resolves to the page it names; only
+    /// malformed values are rejected.
+    #[test]
+    fn in_range_numeric_outline_destinations_resolve_to_their_page() {
+        for (destination, page) in [("[0 /Fit]", 0), ("[1 /Fit]", 1)] {
+            let pdf = Pdf::new(pdf_with_outline_entry(&format!("/Dest {destination}"))).unwrap();
+            let toc = extract_toc(&pdf);
+            assert_eq!(toc.len(), 1, "{destination}");
+            assert_eq!(toc[0].page, Some(page), "{destination}");
+        }
+    }
+
+    /// Every route into a destination array runs the same validation: a GoTo
+    /// action, a destination dictionary, and named destinations (by name and
+    /// by string) must not turn malformed numbers into navigable pages.
+    #[test]
+    fn malformed_destinations_in_actions_and_named_destinations_are_not_navigable() {
+        let pdf = Pdf::new(pdf_with_outline_entry(
+            "/A << /S /GoTo /D [4294967296 /Fit] >>",
+        ))
+        .unwrap();
+        let toc = extract_toc(&pdf);
+        assert_eq!(toc.len(), 1);
+        assert_eq!(toc[0].page, None, "GoTo action with a wrapped index");
+
+        let pdf = Pdf::new(pdf_with_outline_entry("/Dest << /D [1.5 /Fit] >>")).unwrap();
+        let toc = extract_toc(&pdf);
+        assert_eq!(toc.len(), 1);
+        assert_eq!(toc[0].page, None, "destination dictionary with a fraction");
+
+        for reference in ["/chapter", "(chapter)"] {
+            let pdf = Pdf::new(build_pdf(&[
+                "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R /Dests 7 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_string(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_string(),
+                "<< /Type /Outlines /First 6 0 R /Last 6 0 R /Count 1 >>".to_string(),
+                format!("<< /Title (Chapter One) /Parent 5 0 R /Dest {reference} >>"),
+                "<< /chapter [4294967295 /Fit] >>".to_string(),
+            ]))
+            .unwrap();
+            let toc = extract_toc(&pdf);
+            assert_eq!(toc.len(), 1, "{reference}");
+            assert_eq!(toc[0].page, None, "{reference}");
+        }
+    }
+
+    /// A valid named destination still resolves; the checks above reject only
+    /// the malformed numbers they name.
+    #[test]
+    fn in_range_named_outline_destinations_resolve_to_their_page() {
+        let pdf = Pdf::new(build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R /Dests 7 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_string(),
+            "<< /Type /Outlines /First 6 0 R /Last 6 0 R /Count 1 >>".to_string(),
+            "<< /Title (Chapter One) /Parent 5 0 R /Dest /chapter >>".to_string(),
+            "<< /chapter [1 /Fit] >>".to_string(),
+        ]))
+        .unwrap();
+        let toc = extract_toc(&pdf);
+        assert_eq!(toc.len(), 1);
+        assert_eq!(toc[0].page, Some(1));
+    }
+
+    /// An entry with no destination, an empty array, a dictionary without
+    /// `/D`, or a name that resolves to nothing stays non-navigable without
+    /// panicking.
+    #[test]
+    fn missing_and_empty_outline_destinations_are_not_navigable() {
+        for destination in ["", "/Dest []", "/Dest << >>", "/Dest /missing"] {
+            let pdf = Pdf::new(pdf_with_outline_entry(destination)).unwrap();
+            let toc = extract_toc(&pdf);
+            assert_eq!(toc.len(), 1, "{destination:?}");
+            assert_eq!(toc[0].title, "Chapter One", "{destination:?}");
+            assert_eq!(toc[0].page, None, "{destination:?}");
+        }
+    }
 }
