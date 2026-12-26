@@ -151,6 +151,9 @@ impl GenesisApp {
 
         let viewport = f32::from(window.bounds().size.width);
         let page_area_width = self.page_area_width(viewport);
+        // The scroll area itself is the window minus the sidebar (without the
+        // page padding); the padded page box below is laid out inside it.
+        let page_viewport_width = self.page_viewport_width(viewport);
         let placeholder_width = if display.width > 0.0 {
             display.width
         } else {
@@ -381,7 +384,11 @@ impl GenesisApp {
         };
 
         let scroll_handle = reader.scroll_handle.clone();
-        let needs_h_scroll = display.width > page_area_width + 0.5;
+        // Compare the padded page box with the scroll viewport: when the
+        // viewport minus the sidebar is below 384px the page area floors at
+        // 320px, so the 384px box overflows even though `display.width`
+        // equals the floored area.
+        let needs_h_scroll = Self::page_needs_h_scroll(page_box_width, page_viewport_width);
         let page_scroll = div()
             .id(scroll_id)
             .flex_1()
@@ -642,4 +649,107 @@ fn highlight_label(color: HighlightColor) -> SharedString {
     }
     .into_owned()
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GenesisApp, PAGE_PADDING_X};
+
+    /// Horizontal page-column geometry the reader renders for a window
+    /// `viewport` px wide, a visible sidebar `sidebar` px wide, and a page at
+    /// `zoom`: (page area, scroll viewport, padded page box, needs h-scroll).
+    fn horizontal_layout(viewport: f32, sidebar: f32, zoom: f32) -> (f32, f32, f32, bool) {
+        let page_area = GenesisApp::page_area_width_for(viewport, sidebar);
+        let page_width = page_area * zoom;
+        let page_viewport = GenesisApp::page_viewport_width_for(viewport, sidebar);
+        let page_box = page_area.max(page_width) + PAGE_PADDING_X * 2.0;
+        let needs_h_scroll = GenesisApp::page_needs_h_scroll(page_box, page_viewport);
+        (page_area, page_viewport, page_box, needs_h_scroll)
+    }
+
+    #[test]
+    fn narrow_window_with_sidebar_needs_horizontal_scroll() {
+        // CR-D-58: a 500px window with the 180px minimum sidebar leaves a
+        // 320px scroll viewport (500 - 180), below the 384px page-box
+        // threshold. The page area floors at 320px, so the padded box is
+        // 384px wide and overflows the viewport by 64px.
+        assert_eq!(
+            horizontal_layout(500.0, 180.0, 1.0),
+            (320.0, 320.0, 384.0, true)
+        );
+
+        // The default 288px sidebar reaches the same threshold at a 672px
+        // window: the 384px box exactly fills the 384px viewport, so nothing
+        // is clipped and no horizontal scrollbar is needed.
+        assert_eq!(
+            horizontal_layout(672.0, 288.0, 1.0),
+            (320.0, 384.0, 384.0, false)
+        );
+
+        // Just below the threshold (383px of scroll viewport) the box
+        // overflows by 1px; just above it (385px) the page area grows with
+        // the viewport and the box fits again.
+        assert!(horizontal_layout(671.0, 288.0, 1.0).3);
+        assert!(!horizontal_layout(673.0, 288.0, 1.0).3);
+        assert!(horizontal_layout(563.0, 180.0, 1.0).3);
+        assert!(!horizontal_layout(565.0, 180.0, 1.0).3);
+
+        // Narrowing the window with the default sidebar: the page fits at
+        // 673px and overflows once the 384px box no longer fits the 383px
+        // viewport. Widening the sidebar at a fixed 600px window crosses from
+        // fit into overflow and never reverses while the sidebar grows.
+        assert!(!horizontal_layout(700.0, 288.0, 1.0).3);
+        assert!(!horizontal_layout(600.0, 180.0, 1.0).3);
+        assert!(horizontal_layout(600.0, 288.0, 1.0).3);
+        let mut overflowed = false;
+        for sidebar in [180.0, 200.0, 240.0, 288.0] {
+            let (_, page_viewport, page_box, needs_h_scroll) =
+                horizontal_layout(600.0, sidebar, 1.0);
+            assert_eq!(needs_h_scroll, page_box > page_viewport + 0.5);
+            assert!(
+                needs_h_scroll || !overflowed,
+                "overflow can't reverse while dragging wider"
+            );
+            overflowed = needs_h_scroll;
+        }
+    }
+
+    #[test]
+    fn horizontal_scroll_tracks_the_actual_page_box() {
+        // At fit zoom on a wide window the padded box matches the viewport.
+        assert_eq!(
+            horizontal_layout(1200.0, 288.0, 1.0),
+            (848.0, 912.0, 912.0, false)
+        );
+
+        // Zooming in widens the page box past the viewport.
+        assert!(horizontal_layout(1200.0, 288.0, 1.5).3);
+
+        // Zooming out never shrinks the box below the floored page area, so
+        // it still fits a wide window...
+        assert_eq!(
+            horizontal_layout(1200.0, 288.0, 0.5),
+            (848.0, 912.0, 912.0, false)
+        );
+        // ...but a narrow window still overflows at any zoom, because the
+        // 384px box is wider than the 320px scroll viewport.
+        assert!(horizontal_layout(500.0, 180.0, 0.5).3);
+
+        // With no sidebar the window itself is the viewport: 384px fits a
+        // 384px window exactly and 383px overflows at the 320px page floor.
+        assert_eq!(
+            horizontal_layout(384.0, 0.0, 1.0),
+            (320.0, 384.0, 384.0, false)
+        );
+        assert!(horizontal_layout(383.0, 0.0, 1.0).3);
+        assert!(!horizontal_layout(500.0, 0.0, 1.0).3);
+    }
+
+    #[test]
+    fn horizontal_scroll_has_a_half_pixel_tolerance() {
+        assert!(!GenesisApp::page_needs_h_scroll(384.0, 384.0));
+        assert!(!GenesisApp::page_needs_h_scroll(384.4, 384.0));
+        assert!(GenesisApp::page_needs_h_scroll(384.6, 384.0));
+        assert!(GenesisApp::page_needs_h_scroll(384.0, 320.0));
+    }
 }
