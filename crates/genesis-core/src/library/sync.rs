@@ -61,6 +61,7 @@ pub(super) async fn sync(core: &Core, events: &EventSink) -> Result<SyncSummary>
     );
     std::fs::create_dir_all(&core.paths.library_dir)
         .with_context(|| format!("creating {}", core.paths.library_dir.display()))?;
+    crate::import::reap_orphaned_staging_files(&core.paths.library_dir);
 
     emit(
         events,
