@@ -77,10 +77,18 @@ impl Db {
     /// remote deletions after the commit; a crash leaves retryable markers.
     ///
     /// Keys the row does not name yet are included too: a pending rename's
-    /// source and target, and the key an in-flight upload is writing. A pending
-    /// rename names the key the document wants, which can already belong to
-    /// another live document. That key is not this document's object, so it is
-    /// left alone.
+    /// source and target, the key an in-flight upload is writing, and every
+    /// object a sync record maps to the document's local file. One document is
+    /// identified by its content, so a copy another device uploaded under a
+    /// different name is one of its objects; leaving that copy behind would
+    /// re-import the removed document on the next sync. A key another live
+    /// document owns (a pending rename can name one, and so can an object
+    /// replaced since it was recorded) is not this document's, so it is left
+    /// alone.
+    ///
+    /// The returned keys are the ones in the document's own bucket, which the
+    /// caller can ask the bucket worker to delete now. Markers in other
+    /// buckets stay queued for the next sync of those buckets.
     pub(crate) fn remove_document_and_mark_deleted(
         &self,
         id: &str,
@@ -100,7 +108,13 @@ impl Db {
             return Ok(None);
         };
 
-        let mut keys: Vec<String> = document.remote_key.clone().into_iter().collect();
+        let now = now_unix();
+        let scope = document.bucket.clone().unwrap_or_default();
+        // Every (bucket scope, object key) that must not survive the removal.
+        let mut targets: Vec<(String, String)> = Vec::new();
+        if let Some(key) = document.remote_key.clone() {
+            targets.push((scope.clone(), key));
+        }
         let pending = tx
             .query_row(
                 "SELECT old_key, new_key FROM pending_renames WHERE document_id = ?1",
@@ -114,12 +128,10 @@ impl Db {
             // even belong to another document), so only an in-flight upload
             // can have a key to tombstone.
             if !old_key.is_empty() {
-                keys.push(old_key);
-                keys.push(new_key);
+                targets.push((scope.clone(), old_key));
+                targets.push((scope.clone(), new_key));
             }
         }
-        let now = now_unix();
-        let scope = document.bucket.clone().unwrap_or_default();
         let pending_upload = tx
             .query_row(
                 "SELECT bucket, object_key FROM pending_uploads WHERE document_id = ?1",
@@ -128,36 +140,53 @@ impl Db {
             )
             .optional()?;
         if let Some((upload_bucket, object_key)) = pending_upload {
-            if !upload_bucket.is_empty() && upload_bucket != scope {
-                tombstone_object(&tx, &upload_bucket, &object_key, now)?;
-            }
-            keys.push(object_key);
+            let upload_bucket = if upload_bucket.is_empty() {
+                scope.clone()
+            } else {
+                upload_bucket
+            };
+            targets.push((upload_bucket, object_key));
         }
-        keys.sort();
-        keys.dedup();
+        // A document's bytes can sit in several bucket objects: a device that
+        // imported the same PDF under its own name uploaded a second copy, and
+        // syncing it records one object per copy against the same local file.
+        // The same file can also be synced to another bucket. Tombstone every
+        // such object, or the next sync re-imports the removed document from
+        // the copy that is still there.
+        let mut alias_query =
+            tx.prepare("SELECT bucket, object_key FROM sync_state WHERE local_path = ?1")?;
+        let aliases = alias_query
+            .query_map([document.local_path.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(alias_query);
+        targets.extend(aliases);
+        targets.sort();
+        targets.dedup();
 
         // A pending rename can name a key another live document already owns.
         // That object is not this document's, so deleting it would leave the
         // survivor pointing at nothing. The row being removed is still present
         // and is excluded by id, so its own remote key is still tombstoned.
-        let mut owned_by_self = Vec::with_capacity(keys.len());
-        for key in keys {
+        let mut keys = Vec::with_capacity(targets.len());
+        for (bucket, key) in targets {
             let taken = tx
                 .query_row(
                     "SELECT 1 FROM documents
                      WHERE remote_key = ?1 AND bucket = ?2 AND id != ?3
                      LIMIT 1",
-                    params![key, scope, id],
+                    params![key, bucket, id],
                     |_| Ok(1i32),
                 )
                 .optional()?;
-            if taken.is_none() {
-                owned_by_self.push(key);
+            if taken.is_some() {
+                continue;
             }
-        }
-        let keys = owned_by_self;
-        for key in &keys {
-            tombstone_object(&tx, &scope, key, now)?;
+            tombstone_object(&tx, &bucket, &key, now)?;
+            if bucket == scope {
+                keys.push(key);
+            }
         }
         tx.execute("DELETE FROM documents WHERE id = ?1", [id])?;
         tx.commit()?;
