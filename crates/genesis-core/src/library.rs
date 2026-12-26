@@ -1085,6 +1085,175 @@ mod tests {
     }
 
     #[test]
+    fn cleared_rename_of_a_missing_object_reuploads_the_local_copy() {
+        let fixture = fixture();
+        seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));
+        fixture.library.sync_now().unwrap();
+        let document = fixture.library.entries().unwrap()[0].document.clone();
+        assert!(Path::new(&document.local_path).is_file());
+
+        // Another device removed the only bucket copy. The local file stays.
+        fixture.store.remove("pdfs/a.pdf");
+        fixture.library.rename(&document.id, "B").unwrap();
+        assert_eq!(
+            fixture
+                .library
+                .core
+                .db
+                .pending_rename(&document.id)
+                .unwrap(),
+            Some(("pdfs/a.pdf".to_string(), "pdfs/B.pdf".to_string()))
+        );
+
+        let summary = fixture.library.sync_now().unwrap();
+        let after = document_by_id(&fixture.library, &document.id).unwrap();
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .pending_rename(&document.id)
+                .unwrap()
+                .is_none(),
+            "there is nothing left to move, so the journal is cleared"
+        );
+        assert_eq!(
+            after.remote_key.as_deref(),
+            Some("pdfs/B.pdf"),
+            "the surviving local copy is uploaded under the new name"
+        );
+        assert_eq!(summary.uploaded, 1);
+        assert_eq!(fixture.store.keys(), vec!["pdfs/B.pdf".to_string()]);
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .sync_record("s3:test/books", "pdfs/a.pdf")
+                .unwrap()
+                .is_none(),
+            "the vanished object's sync record is forgotten with the journal"
+        );
+    }
+
+    #[test]
+    fn rename_of_a_missing_object_keeps_another_documents_key() {
+        let fixture = fixture();
+        seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));
+        seed(&fixture, "pdfs/B.pdf", sample_pdf("other"));
+        fixture.library.sync_now().unwrap();
+        let document = fixture
+            .library
+            .entries()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.document.file_name == "a.pdf")
+            .unwrap()
+            .document;
+        let owner = fixture
+            .library
+            .entries()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.document.file_name == "B.pdf")
+            .unwrap()
+            .document;
+
+        // The source object disappeared while the wanted name belongs to
+        // another live document; the local copy must not take that key over.
+        fixture.store.remove("pdfs/a.pdf");
+        fixture.library.rename(&document.id, "B").unwrap();
+        let summary = fixture.library.sync_now().unwrap();
+
+        let expected = format!("pdfs/B-{}.pdf", &document.id[..8]);
+        let after = document_by_id(&fixture.library, &document.id).unwrap();
+        assert_eq!(after.remote_key.as_deref(), Some(expected.as_str()));
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .pending_rename(&document.id)
+                .unwrap()
+                .is_none()
+        );
+        let owner_after = document_by_id(&fixture.library, &owner.id).unwrap();
+        assert_eq!(owner_after.remote_key.as_deref(), Some("pdfs/B.pdf"));
+        assert_eq!(summary.uploaded, 1);
+        assert_eq!(
+            fixture.store.keys(),
+            vec![expected, "pdfs/B.pdf".to_string()]
+        );
+    }
+
+    #[test]
+    fn rename_retry_adopts_its_own_copy_when_the_source_is_gone() {
+        let fixture = fixture();
+        seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));
+        fixture.library.sync_now().unwrap();
+        let document = fixture.library.entries().unwrap()[0].document.clone();
+
+        // An earlier attempt copied the object and then the source vanished
+        // (here: another device deleted it) before the document was updated.
+        fixture.store.insert("pdfs/B.pdf", sample_pdf("a"));
+        fixture.store.remove("pdfs/a.pdf");
+        fixture.library.rename(&document.id, "B").unwrap();
+        let summary = fixture.library.sync_now().unwrap();
+
+        let after = document_by_id(&fixture.library, &document.id).unwrap();
+        assert_eq!(after.remote_key.as_deref(), Some("pdfs/B.pdf"));
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .pending_rename(&document.id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(summary.uploaded, 0, "the bucket already holds the copy");
+        assert_eq!(fixture.store.keys(), vec!["pdfs/B.pdf".to_string()]);
+    }
+
+    #[test]
+    fn missing_rename_without_a_local_copy_still_releases_the_stale_key() {
+        let fixture = fixture();
+        seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));
+        fixture.library.sync_now().unwrap();
+        let document = fixture.library.entries().unwrap()[0].document.clone();
+
+        // The object is gone from the bucket and the local file is gone too.
+        fixture.store.remove("pdfs/a.pdf");
+        std::fs::remove_file(&document.local_path).unwrap();
+        fixture.library.rename(&document.id, "B").unwrap();
+        let summary = fixture.library.sync_now().unwrap();
+
+        let after = fixture
+            .library
+            .core
+            .db
+            .get_document(&document.id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            after.remote_key.is_none(),
+            "no bucket object exists, so the document must not claim one"
+        );
+        assert!(
+            fixture
+                .library
+                .core
+                .db
+                .pending_rename(&document.id)
+                .unwrap()
+                .is_none(),
+            "the rename that cannot be completed is not retried forever"
+        );
+        assert_eq!(summary.uploaded, 0, "there is no local bytes to upload");
+        assert!(fixture.store.keys().is_empty());
+    }
+
+    #[test]
     fn rename_collision_keeps_both_objects() {
         let fixture = fixture();
         seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));

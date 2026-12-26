@@ -441,6 +441,56 @@ fn renaming_back_before_the_first_upload_lands_on_the_original_name() {
 }
 
 #[test]
+fn abandoning_a_missing_rename_releases_the_document_and_its_sync_record() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "s3:test/books";
+    let mut document = sample_document("abc");
+    document.remote_key = Some("pdfs/a.pdf".to_string());
+    document.bucket = Some(scope.to_string());
+    db.upsert_document(&document).unwrap();
+    db.record_sync(scope, "pdfs/a.pdf", "etag", 10, Path::new("/tmp/abc.pdf"))
+        .unwrap();
+    db.rename_document_and_queue("abc", "B", "B.pdf", Some("pdfs/B.pdf"))
+        .unwrap();
+
+    db.abandon_missing_rename("abc", scope, "pdfs/a.pdf", "pdfs/B.pdf")
+        .unwrap();
+
+    let after = db.get_document("abc").unwrap().unwrap();
+    assert!(
+        after.remote_key.is_none(),
+        "the stale bucket key is released"
+    );
+    assert_eq!(after.file_name, "B.pdf", "the local rename is kept");
+    assert!(db.pending_rename("abc").unwrap().is_none());
+    assert!(db.sync_record(scope, "pdfs/a.pdf").unwrap().is_none());
+}
+
+#[test]
+fn abandoning_a_missing_rename_leaves_a_newer_journal_entry_alone() {
+    let db = Db::open_in_memory().unwrap();
+    let scope = "s3:test/books";
+    let mut document = sample_document("abc");
+    document.remote_key = Some("pdfs/a.pdf".to_string());
+    document.bucket = Some(scope.to_string());
+    db.upsert_document(&document).unwrap();
+    // The user renamed again while the first retry was reading the bucket.
+    db.rename_document_and_queue("abc", "B", "B.pdf", Some("pdfs/B.pdf"))
+        .unwrap();
+    db.rename_document_and_queue("abc", "C", "C.pdf", Some("pdfs/C.pdf"))
+        .unwrap();
+
+    db.abandon_missing_rename("abc", scope, "pdfs/a.pdf", "pdfs/B.pdf")
+        .unwrap();
+
+    assert_eq!(
+        db.pending_rename("abc").unwrap(),
+        Some(("pdfs/a.pdf".to_string(), "pdfs/C.pdf".to_string())),
+        "an older retry must not drop the newer queued move"
+    );
+}
+
+#[test]
 fn bookmarks_toggle_and_cascade() {
     let db = Db::open_in_memory().unwrap();
     db.upsert_document(&sample_document("abc")).unwrap();

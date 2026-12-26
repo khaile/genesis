@@ -491,10 +491,31 @@ pub(super) async fn rename_object(
 
             bucket.delete(old_key).await?;
         }
-    } else if new_meta.is_none() {
-        // Nothing to rename: the object is gone and no copy exists.
-        db.clear_pending_rename(document_id)?;
-        bail!("{old_key} no longer exists in the bucket");
+    } else {
+        // The source object is gone. If the wanted name already holds another
+        // live document's object, taking it over would rebind this document
+        // to that document's bytes; treat the name as a collision and let the
+        // local copy upload under a free name instead.
+        let scope = bucket.config().scope_id();
+        let target_taken = new_meta.is_some()
+            && db
+                .find_document_by_remote_key(&new_key, &scope)?
+                .is_some_and(|owner| owner.id != document_id);
+        if new_meta.is_none() || target_taken {
+            // Nothing of ours is left in the bucket to move. Drop the journal
+            // and the stale bucket key together, so the next sync uploads the
+            // surviving local copy under the document's new name instead of
+            // excluding the document from uploads forever.
+            db.abandon_missing_rename(document_id, &scope, old_key, desired_key)?;
+            let has_local_copy = db
+                .get_document(document_id)?
+                .is_some_and(|document| Path::new(&document.local_path).is_file());
+            emit(events, LibraryEvent::Changed);
+            if has_local_copy {
+                return Ok(());
+            }
+            bail!("{old_key} no longer exists in the bucket and has no local copy");
+        }
     }
 
     let meta = bucket

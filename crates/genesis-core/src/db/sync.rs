@@ -234,6 +234,42 @@ impl Db {
         Ok(())
     }
 
+    /// Settle a rename whose source object vanished and whose target does not
+    /// hold this document's object: drop the journal entry, release the
+    /// document's stale bucket key, and forget the source's sync record, all
+    /// in one transaction. The document keeps its local file, so the next
+    /// sync uploads it under its new name instead of excluding it forever.
+    ///
+    /// Every change is conditioned on the state the caller observed: a move
+    /// queued in the meantime, or a key another operation already changed, is
+    /// left untouched.
+    pub(crate) fn abandon_missing_rename(
+        &self,
+        id: &str,
+        scope: &str,
+        old_key: &str,
+        new_key: &str,
+    ) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE documents SET remote_key = NULL, updated_at = ?4
+             WHERE id = ?1 AND remote_key = ?2 AND bucket = ?3",
+            params![id, old_key, scope, now_unix()],
+        )?;
+        tx.execute(
+            "DELETE FROM pending_renames
+             WHERE document_id = ?1 AND old_key = ?2 AND new_key = ?3",
+            params![id, old_key, new_key],
+        )?;
+        tx.execute(
+            "DELETE FROM sync_state WHERE bucket = ?1 AND object_key = ?2",
+            params![scope, old_key],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Point a document at an uploaded object and record its sync metadata in
     /// one transaction. Returns `false` when the document was removed while
     /// its upload was in flight; nothing is recorded then.
