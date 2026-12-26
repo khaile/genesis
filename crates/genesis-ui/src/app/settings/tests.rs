@@ -1,5 +1,6 @@
-//! Regression tests for CR-D-46: sync and saving must keep transient values
-//! (an unsaved Settings form, environment overrides) out of preferences.
+//! Regression tests for CR-D-46 (sync and saving must keep transient values
+//! out of preferences) and CR-D-45 (Test connection must not apply the form
+//! it probes).
 
 use std::{
     env,
@@ -18,7 +19,7 @@ use gpui_kit::{
     AppContext, Entity, TestAppContext, VisualTestContext, component::input::InputState,
 };
 
-use crate::app::{AppServices, BuildInfo, GenesisApp, SettingsTab};
+use crate::app::{AppServices, BuildInfo, GenesisApp, SettingsTab, StatusKind};
 
 /// Environment variables are process-global; the tests here take this lock so
 /// none of them reads or writes the environment while another mutates it.
@@ -133,6 +134,166 @@ fn open_app(
     let vcx = vcx.clone();
     vcx.run_until_parked();
     (app, prefs, vcx)
+}
+
+/// A minimal one-page PDF; `label` makes each file's bytes (and content id)
+/// unique.
+fn tiny_pdf(label: &str) -> Vec<u8> {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>",
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", index + 1, object).as_bytes());
+    }
+    let xref_offset = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(label.as_bytes());
+    out
+}
+
+/// CR-D-45: Test connection probes the edited Settings form without applying
+/// it. Closing without saving must keep the saved bucket in effect and must
+/// not stamp unscoped documents with the tested bucket's scope, so they stay
+/// visible once the user saves the bucket they actually meant.
+#[gpui_kit::test]
+fn test_connection_does_not_apply_the_unsaved_form(cx: &mut TestAppContext) {
+    let _env = env_lock();
+    cx.executor().allow_parking();
+    let scratch = Scratch::new("test-connection");
+    let mount_a = scratch.root.join("mount-a");
+    let mount_b = scratch.root.join("mount-b");
+    for dir in [&mount_a, &mount_b] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(mount_b.join("remote.pdf"), tiny_pdf("remote")).unwrap();
+    let stored = BucketConfig::default();
+    let (app, prefs, mut vcx) = open_app(cx, &scratch, stored.clone());
+
+    // A local-only document imported before any bucket is configured: the
+    // state `assign_bucket_scopes` exists to migrate.
+    let legacy_pdf = scratch.root.join("legacy.pdf");
+    std::fs::write(&legacy_pdf, tiny_pdf("legacy")).unwrap();
+    let legacy = app.update(&mut vcx, |app, _| {
+        app.library.import_file(&legacy_pdf).unwrap()
+    });
+    assert_eq!(legacy.bucket, None, "no bucket is configured yet");
+
+    // The user enables the mount toggle, points it at bucket B and clicks
+    // Test connection.
+    let mount_b_value = mount_b.display().to_string();
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_settings_tab(SettingsTab::Sync, window, cx);
+            let settings = app.settings.as_mut().unwrap();
+            settings.use_mount = true;
+            settings.mount_path.update(cx, |input, cx| {
+                input.set_value(mount_b_value.clone(), window, cx);
+            });
+        });
+    });
+    vcx.update(|_window, cx| {
+        app.update(cx, |app, cx| app.test_connection(cx));
+    });
+
+    // The probe reports success for the mount folder on the form...
+    let mut tested = false;
+    for _ in 0..200 {
+        vcx.run_until_parked();
+        tested = app.update(&mut vcx, |app, _| {
+            app.status.as_ref().is_some_and(|status| {
+                status.kind == StatusKind::Success && status.text.contains(&mount_b_value)
+            })
+        });
+        if tested {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        tested,
+        "Test connection did not report success for the form's mount folder"
+    );
+
+    // ...without saving or applying the bucket it tested.
+    assert_eq!(
+        BucketConfig::from_preferences(&prefs).unwrap(),
+        stored,
+        "Test connection persisted the unsaved form"
+    );
+    app.update(&mut vcx, |app, _| {
+        assert_eq!(
+            app.bucket_config, stored,
+            "Test connection applied the unsaved form"
+        );
+    });
+
+    // Closing without saving leaves the saved (empty) bucket in effect.
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| app.close_settings(window, cx));
+    });
+    vcx.run_until_parked();
+    app.update(&mut vcx, |app, _| {
+        assert!(app.settings.is_none());
+        assert_eq!(app.bucket_config, stored);
+    });
+    assert_eq!(
+        BucketConfig::from_preferences(&prefs).unwrap(),
+        stored,
+        "closing Settings changed the saved bucket"
+    );
+
+    // Later the user saves the bucket they actually meant, A. The library is
+    // scoped to A; the legacy document must still be part of it.
+    let mount_a_value = mount_a.display().to_string();
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_settings_tab(SettingsTab::Sync, window, cx);
+            let settings = app.settings.as_mut().unwrap();
+            settings.use_mount = true;
+            settings.mount_path.update(cx, |input, cx| {
+                input.set_value(mount_a_value.clone(), window, cx);
+            });
+            app.save_settings(window, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    app.update(&mut vcx, |app, _| {
+        assert!(app.settings.is_none(), "Save closes Settings");
+        assert_eq!(
+            app.bucket_config.scope_id(),
+            format!("mount:{}", mount_a.display()),
+            "the saved bucket A must be in effect"
+        );
+        let visible: Vec<String> = app
+            .library
+            .entries()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.document.id)
+            .collect();
+        assert!(
+            visible.contains(&legacy.id),
+            "the legacy document was stamped with the tested bucket's scope and hidden: {visible:?}"
+        );
+    });
 }
 
 /// A stored, valid mount configuration: no network is needed to sync, and
