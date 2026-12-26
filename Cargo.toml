@@ -21,6 +21,7 @@ icu_locale_core = "2.4.0"
 icu_plurals = "2.4.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 memmap2 = "0.9.12"
+mimalloc = { version = "3.7.3", default-features = false }
 rfd = "0.18.0"
 rust-i18n = "4.2.4"
 rusqlite = { version = "0.44.0", default-features = false, features = [

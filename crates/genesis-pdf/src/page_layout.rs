@@ -8,8 +8,10 @@
 pub const DEFAULT_ASPECT: f32 = 1.32;
 
 /// Target maximum bytes for one rendered tile. Tall pages are split into tiles
-/// so a single page bitmap stays bounded.
-const MAX_TILE_BYTES: usize = 32 * 1024 * 1024;
+/// so a single page bitmap stays bounded. Kept modest because a tile lives
+/// twice (the CPU buffer plus the GPU texture GPUI uploads from it), and only
+/// the tiles intersecting the viewport are rendered.
+const MAX_TILE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Geometry of a page rendered at one width.
 ///
@@ -95,11 +97,11 @@ impl PageLayout {
 }
 
 /// Tile height for a given render width: fewer, taller tiles on narrow pages,
-/// where interpreting the page dominates anyway. Clamped to the `u16` height
-/// supported by the rasterizer.
+/// where interpreting the page dominates anyway, but never taller than the
+/// byte budget allows. Clamped to the `u16` height supported by the rasterizer.
 fn tile_height_for(width: u32) -> u32 {
     let pixels = MAX_TILE_BYTES / 4 / width.max(1) as usize;
-    (pixels as u32).clamp(4800, u16::MAX as u32)
+    (pixels as u32).clamp(1, u16::MAX as u32)
 }
 
 #[cfg(test)]
@@ -124,33 +126,57 @@ mod tests {
 
     #[test]
     fn tall_pages_split_into_contiguous_tiles() {
-        // 3200px wide, fifteen times taller than wide: ten full tiles.
+        // 3200px wide, fifteen times taller than wide: several full tiles.
         let layout = PageLayout::new(3200, 15.0);
-        assert_eq!(layout.tile_count(), 10);
+        let count = layout.tile_count();
+        assert!(count > 1);
 
         let first = layout.tile(0).unwrap();
         assert_eq!(first.top_px, 0.0);
         assert_eq!(first.top, 0.0);
-        assert!((first.bottom - 0.1).abs() < 1e-6);
 
-        let last = layout.tile(9).unwrap();
+        for index in 1..count {
+            let previous = layout.tile(index - 1).unwrap();
+            let tile = layout.tile(index).unwrap();
+            assert!((tile.top_px - previous.bottom_px).abs() < 1e-3);
+            assert!((tile.top - previous.bottom).abs() < 1e-6);
+        }
+
+        let last = layout.tile(count - 1).unwrap();
         assert!(last.top_px > 0.0);
         assert_eq!(last.bottom, 1.0);
-        assert_eq!(layout.tile(10), None);
+        assert_eq!(layout.tile(count), None);
 
-        assert_eq!(layout.spans().count(), 10);
+        assert_eq!(layout.spans().count() as u32, count);
         assert_eq!(layout.spans().last().unwrap().1, 1.0);
     }
 
     #[test]
     fn a_partial_last_tile_ends_at_the_page_bottom() {
-        // Just over ten tiles' worth of height.
-        let layout = PageLayout::new(3200, 15.015);
-        assert_eq!(layout.tile_count(), 11);
-        let last = layout.tile(10).unwrap();
+        // A normal page is taller than one budget-sized tile at this width.
+        let layout = PageLayout::new(3200, 1.5);
+        assert_eq!(layout.tile_count(), 4);
+        let last = layout.tile(3).unwrap();
         assert_eq!(last.bottom, 1.0);
+        assert!(last.top_px > 0.0);
         assert!(last.bottom_px > last.top_px);
-        assert!(last.bottom_px <= 15.015 * 3200.0);
+        assert!(last.bottom_px <= 1.5 * 3200.0);
+    }
+
+    #[test]
+    fn tiles_stay_within_the_byte_budget() {
+        for width in [1u32, 100, 1000, 1747, 2300, 3200] {
+            let layout = PageLayout::new(width, 15.0);
+            for index in 0..layout.tile_count() {
+                let span = layout.tile(index).unwrap();
+                let pixels = (span.bottom_px - span.top_px).ceil().max(1.0) as usize;
+                let bytes = pixels * width as usize * 4;
+                assert!(
+                    bytes <= MAX_TILE_BYTES,
+                    "width {width}: tile {index} would be {bytes} bytes"
+                );
+            }
+        }
     }
 
     #[test]

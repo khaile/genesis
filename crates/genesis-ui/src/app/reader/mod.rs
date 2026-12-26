@@ -57,6 +57,24 @@ fn clamp_sidebar_width(x: f32, viewport: f32) -> f32 {
     x.clamp(SIDEBAR_MIN_WIDTH, max)
 }
 
+/// Return memory the allocators kept cached after the reader's large buffers
+/// were freed.
+fn trim_memory() {
+    // Reclaim any Cocoa/CoreText/Metal driver CPU buffers on macOS.
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut core::ffi::c_void, goal: usize) -> usize;
+        }
+        // A null zone releases the free caches of every malloc zone, and a goal
+        // of zero asks for as much as possible.
+        // SAFETY: `malloc_zone_pressure_relief` accepts a null zone and zero goal.
+        unsafe {
+            malloc_zone_pressure_relief(core::ptr::null_mut(), 0);
+        }
+    }
+}
+
 impl GenesisApp {
     pub(crate) fn open_document(
         &mut self,
@@ -88,6 +106,9 @@ impl GenesisApp {
         let _ = self.library.touch_opened(&document.id);
         let bookmarks = self.library.bookmarks(&document.id).unwrap_or_default();
         let highlights = self.library.highlights(&document.id).unwrap_or_default();
+        // The library is hidden while reading; its cover images would only
+        // hold memory behind the page.
+        self.library_view.set_visible(false);
         self.generation += 1;
         let generation = self.generation;
         self.renderer.open(&document.id, path, generation);
@@ -244,13 +265,18 @@ impl GenesisApp {
         self.persist_progress();
         self.view = View::Library;
         self.reader = None;
-        // Drop any queued page rasterization for the document being closed.
-        self.renderer.viewport("", 0, 0, 1, 0, PageTone::Natural);
+        // Drop the loaded document, its mapped file, and every cached tile
+        // (and let GPUI reclaim their GPU atlas textures). The worker reports
+        // `Closed` once they are dropped, which triggers the allocator trim.
+        self.renderer.close();
         if from_reader {
+            // Reload while hidden so covers are requested only for the page
+            // that will actually be shown (the first page).
             self.library_view.reload_at_first_page();
         } else {
             self.reload_library();
         }
+        self.library_view.set_visible(true);
         self.reader_focus(window, cx);
         cx.notify();
     }

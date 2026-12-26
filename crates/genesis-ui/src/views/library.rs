@@ -1107,7 +1107,9 @@ impl GenesisApp {
     pub(crate) fn go_library(&mut self, cx: &mut Context<Self>) {
         self.view = View::Library;
         self.reader = None;
+        self.renderer.close();
         self.reload_library();
+        self.library_view.set_visible(true);
         cx.notify();
     }
 }
