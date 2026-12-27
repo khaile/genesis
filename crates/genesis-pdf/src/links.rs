@@ -181,10 +181,15 @@ fn link_target(
 #[must_use]
 pub fn page_links(pdf: &Pdf, page_index: u32, glyphs: &[TextGlyph]) -> Vec<PageLink> {
     let mut links = extract_links(pdf, page_index);
+    // Only annotations can suppress a text link. Text links must not test
+    // against each other: tight leading can make two distinct URLs overlap,
+    // and the segments of one wrapped URL can overlap the same way, yet each
+    // is its own clickable region.
+    let annotation_count = links.len();
     for link in text_links(glyphs) {
         // An annotation is the document's own word on what is clickable, so
         // a URL touching one is not added as a second target on top of it.
-        if !links
+        if !links[..annotation_count]
             .iter()
             .any(|existing| overlaps(existing.rect, link.rect))
         {
@@ -672,6 +677,13 @@ mod tests {
             (links[0].rect.top_left_x - links[1].rect.top_left_x).abs() < 0.001,
             "got {links:?}"
         );
+
+        // Delivering the page must keep both segments too: their boxes
+        // overlap at this leading, but they are one wrapped URL rather than
+        // two links that suppress each other.
+        let delivered = page_links(&pdf, 0, &glyphs);
+        assert_eq!(delivered.len(), 2, "got {delivered:?}");
+        assert!(delivered.iter().all(|link| link.target == target));
     }
 
     fn glyph(text: &str, rect: PageRect) -> TextGlyph {
