@@ -11,7 +11,10 @@ pub const DEFAULT_ASPECT: f32 = 1.32;
 /// so a single page bitmap stays bounded. Kept modest because a tile lives
 /// twice (the CPU buffer plus the GPU texture GPUI uploads from it), and only
 /// the tiles intersecting the viewport are rendered.
-const MAX_TILE_BYTES: usize = 16 * 1024 * 1024;
+///
+/// Shared with the worker's `LoadedDoc::render_tile` allocation guard so the
+/// layout and the rendered pixmap can never disagree about the budget.
+pub(crate) const MAX_TILE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Geometry of a page rendered at one width.
 ///
@@ -165,15 +168,38 @@ mod tests {
 
     #[test]
     fn tiles_stay_within_the_byte_budget() {
-        for width in [1u32, 100, 1000, 1747, 2300, 3200] {
-            let layout = PageLayout::new(width, 15.0);
-            for index in 0..layout.tile_count() {
-                let span = layout.tile(index).unwrap();
-                let pixels = (span.bottom_px - span.top_px).ceil().max(1.0) as usize;
-                let bytes = pixels * width as usize * 4;
+        // Cover the 1747/1748 pixel boundary where the old 4800-row floor
+        // started to exceed the budget, and widths above MAX_RENDER_WIDTH.
+        for width in [
+            1u32, 64, 100, 1000, 1746, 1747, 1748, 2300, 3199, 3200, 4000,
+        ] {
+            for aspect in [1.32f32, 1.5, 15.0] {
+                let layout = PageLayout::new(width, aspect);
+                assert_eq!(layout.spans().count() as u32, layout.tile_count());
+                assert_eq!(layout.tile(0).unwrap().top_px, 0.0);
+
+                let mut previous_bottom = 0.0;
+                for index in 0..layout.tile_count() {
+                    let span = layout.tile(index).unwrap();
+                    assert_eq!(
+                        span.top_px, previous_bottom,
+                        "width {width}, aspect {aspect}: tile {index} is not contiguous"
+                    );
+                    let pixels = (span.bottom_px - span.top_px).ceil().max(1.0) as usize;
+                    let bytes = pixels * width as usize * 4;
+                    assert!(
+                        bytes <= MAX_TILE_BYTES,
+                        "width {width}, aspect {aspect}: tile {index} would be {bytes} bytes"
+                    );
+                    previous_bottom = span.bottom_px;
+                }
+
+                let last = layout.tile(layout.tile_count() - 1).unwrap();
+                assert_eq!(last.bottom, 1.0, "width {width}, aspect {aspect}");
                 assert!(
-                    bytes <= MAX_TILE_BYTES,
-                    "width {width}: tile {index} would be {bytes} bytes"
+                    last.bottom_px <= (aspect * width as f32).ceil() + 1.0,
+                    "width {width}, aspect {aspect}: page ends at {}",
+                    last.bottom_px
                 );
             }
         }
