@@ -92,10 +92,11 @@ sudo apt install build-essential clang pkg-config \
 Create a Storage Bucket and an access token with read (or write) access, then
 choose **Generate S3 credentials** from the token's menu. In Genesis, open
 **Settings** (`⌘,`), fill in the namespace, bucket, folder prefix (default
-`pdfs`), access key and secret, then **Save**. **Test connection** and
-**Sync now** (`⌘S`) run with the values on the form without saving them.
-Settings opens as a modal over the page you are on, so you can change
-a setting mid-document and keep your reading position.
+`pdfs`), access key and secret, then **Save**. **Test connection** probes the
+values on the form without applying or saving them; **Sync now** (`⌘S`) runs
+with the values on the form without saving them. Settings opens as a modal
+over the page you are on, so you can change a setting mid-document and keep
+your reading position.
 
 The same Settings dialog also changes the theme, interface font family and
 text size, and the AI assistant's model settings. Everything is stored
