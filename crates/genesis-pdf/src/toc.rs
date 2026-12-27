@@ -12,6 +12,9 @@ pub use genesis_types::TocEntry;
 
 const MAX_DEPTH: u16 = 8;
 const MAX_ENTRIES: usize = 5000;
+/// Most name, string and `/D` hops destination resolution follows before
+/// treating the destination as unresolvable (CR-D-33).
+const MAX_DESTINATION_HOPS: usize = 32;
 
 /// Extract the outline from a parsed PDF. Returns an empty list when the
 /// document has no outline.
@@ -98,37 +101,65 @@ fn walk(
 
 /// Resolve a PDF destination (an array, a name, or a string naming one) to a
 /// zero-based page index.
+///
+/// Resolution walks names, strings, dictionaries and `/D` entries iteratively
+/// while remembering every name and indirect dictionary it has already
+/// followed. A destination can point back at itself, directly or through a
+/// chain of those forms, so a cycle or a chain longer than
+/// [`MAX_DESTINATION_HOPS`] is treated as unresolvable instead of recursing
+/// until the stack overflows (CR-D-33).
 pub(crate) fn resolve_destination(
     destination: Object<'_>,
     xref: &XRef,
     page_index: &HashMap<ObjectIdentifier, u32>,
 ) -> Option<u32> {
-    match destination {
-        Object::Array(destination) => {
-            let first = destination.flex_iter().next::<Object>()?;
-            match first {
-                Object::Dict(page) => page.obj_id().and_then(|id| page_index.get(&id).copied()),
-                Object::Number(number) => {
-                    let index = number.as_i64();
-                    (index >= 0).then_some(index as u32)
-                }
-                _ => None,
+    let mut destination = destination;
+    let mut names = HashSet::new();
+    let mut dicts = HashSet::new();
+    let mut hops = 0;
+    loop {
+        destination = match destination {
+            Object::Array(destination) => {
+                let first = destination.flex_iter().next::<Object>()?;
+                return match first {
+                    Object::Dict(page) => page.obj_id().and_then(|id| page_index.get(&id).copied()),
+                    Object::Number(number) => {
+                        let index = number.as_i64();
+                        (index >= 0).then_some(index as u32)
+                    }
+                    _ => None,
+                };
             }
-        }
-        Object::Name(name) => {
-            let destination = named_destination(name.as_str(), xref)?;
-            resolve_destination(destination, xref, page_index)
-        }
-        Object::String(name) => {
-            let name = decode_pdf_string(name.as_bytes());
-            let destination = named_destination(&name, xref)?;
-            resolve_destination(destination, xref, page_index)
-        }
-        Object::Dict(destination) => {
-            let destination = destination.get::<Object>("D")?;
-            resolve_destination(destination, xref, page_index)
-        }
-        _ => None,
+            Object::Name(name) => {
+                let name = name.as_str().to_owned();
+                hops += 1;
+                if hops > MAX_DESTINATION_HOPS || !names.insert(name.clone()) {
+                    return None;
+                }
+                named_destination(&name, xref)?
+            }
+            Object::String(name) => {
+                let name = decode_pdf_string(name.as_bytes());
+                hops += 1;
+                if hops > MAX_DESTINATION_HOPS || !names.insert(name.clone()) {
+                    return None;
+                }
+                named_destination(&name, xref)?
+            }
+            Object::Dict(destination) => {
+                hops += 1;
+                if hops > MAX_DESTINATION_HOPS {
+                    return None;
+                }
+                if let Some(id) = destination.obj_id()
+                    && !dicts.insert(id)
+                {
+                    return None;
+                }
+                destination.get::<Object>("D")?
+            }
+            _ => return None,
+        };
     }
 }
 
