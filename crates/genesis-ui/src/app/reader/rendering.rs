@@ -25,15 +25,51 @@ fn rgb8(color: Rgba) -> [u8; 3] {
 }
 
 impl GenesisApp {
+    /// Width of the horizontal scroll viewport that holds the page: the
+    /// window viewport minus the sidebar when it is shown.
+    pub(crate) fn page_viewport_width_for(viewport: f32, sidebar_width: f32) -> f32 {
+        (viewport - sidebar_width).max(0.0)
+    }
+
+    /// Width available to the page column: the page scroll viewport minus
+    /// the horizontal page padding, floored at [`READER_MIN_WIDTH`] so a
+    /// narrow window keeps a readable page and scrolls horizontally instead
+    /// of shrinking the page further.
+    pub(crate) fn page_area_width_for(viewport: f32, sidebar_width: f32) -> f32 {
+        (Self::page_viewport_width_for(viewport, sidebar_width) - READER_PADDING)
+            .max(READER_MIN_WIDTH)
+    }
+
+    /// Whether a padded page box overflows the horizontal scroll viewport.
+    ///
+    /// Compare the actual rendered box against the scroll viewport (the
+    /// window minus the sidebar), not `display.width` against the floored
+    /// `page_area_width`: below the 384px threshold the box overflows even at
+    /// fit zoom. The half-pixel tolerance keeps an exact fit from attaching a
+    /// scrollbar.
+    pub(crate) fn page_needs_h_scroll(page_box_width: f32, page_viewport_width: f32) -> bool {
+        page_box_width > page_viewport_width + 0.5
+    }
+
     /// Width available to the page column: the viewport minus the page
     /// padding and the sidebar when it is shown.
     pub(crate) fn page_area_width(&self, viewport: f32) -> f32 {
-        let sidebar_width = self
-            .reader
+        Self::page_area_width_for(viewport, self.visible_sidebar_width())
+    }
+
+    /// Width of the scroll area that holds the page: the viewport minus the
+    /// sidebar when it is shown. The padded page box can be wider than this
+    /// on narrow windows, which is when horizontal scrolling is needed.
+    pub(crate) fn page_viewport_width(&self, viewport: f32) -> f32 {
+        Self::page_viewport_width_for(viewport, self.visible_sidebar_width())
+    }
+
+    /// Width of the reader sidebar when it takes space from the page column.
+    fn visible_sidebar_width(&self) -> f32 {
+        self.reader
             .as_ref()
             .filter(|reader| reader.show_sidebar)
-            .map_or(0.0, |reader| reader.sidebar_width);
-        (viewport - READER_PADDING - sidebar_width).max(READER_MIN_WIDTH)
+            .map_or(0.0, |reader| reader.sidebar_width)
     }
 
     /// Re-render the open page after a theme change: rasterized tiles carry

@@ -159,7 +159,7 @@ fn mock_server_with_status(
 fn mock_server_sequence(
     responses: Vec<(&'static str, &'static str, &'static str)>,
 ) -> (String, std::thread::JoinHandle<Vec<String>>) {
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -167,30 +167,7 @@ fn mock_server_sequence(
         let mut requests = Vec::new();
         for (status, content_type, response_body) in responses {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                let read = stream.read(&mut chunk).unwrap();
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..read]);
-                let text = String::from_utf8_lossy(&request);
-                let Some(headers_end) = text.find("\r\n\r\n") else {
-                    continue;
-                };
-                let length = text[..headers_end]
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .map(|value| value.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                if request.len() >= headers_end + 4 + length {
-                    break;
-                }
-            }
+            let request = read_request(&mut stream);
             write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -198,9 +175,79 @@ fn mock_server_sequence(
                     response_body
                 )
                 .unwrap();
-            requests.push(String::from_utf8_lossy(&request).into_owned());
+            requests.push(request);
         }
         requests
+    });
+    (format!("http://{address}/v1"), handle)
+}
+
+/// Read one HTTP request (headers and its `Content-Length` body) from `stream`.
+fn read_request(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read as _;
+
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = stream.read(&mut chunk).unwrap();
+        if read == 0 {
+            break;
+        }
+        request.extend_from_slice(&chunk[..read]);
+        let text = String::from_utf8_lossy(&request);
+        let Some(headers_end) = text.find("\r\n\r\n") else {
+            continue;
+        };
+        let length = text[..headers_end]
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|value| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        if request.len() >= headers_end + 4 + length {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&request).into_owned()
+}
+
+/// Serve one request with `content_type`, calling `body` once the headers are
+/// out so it can write the response at its own pace. The response ends when
+/// `body` returns (the connection closes).
+fn mock_paced_server(
+    status: &'static str,
+    content_type: &'static str,
+    body: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::Write as _;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_request(&mut stream);
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        stream.flush().unwrap();
+        body(&mut stream);
+    });
+    (format!("http://{address}/v1"), handle)
+}
+
+/// Accept one request and then stay silent: the response head never arrives
+/// before the connection is closed.
+fn mock_silent_server(duration: Duration) -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_request(&mut stream);
+        std::thread::sleep(duration);
     });
     (format!("http://{address}/v1"), handle)
 }
@@ -604,5 +651,366 @@ fn a_rejected_parameter_is_dropped_and_the_request_retried() {
     assert!(
         requests[1].contains("top_k"),
         "other parameters are still attempted"
+    );
+}
+
+/// A stream that keeps producing tokens must not be cut off by an overall
+/// deadline: only silence should abort it. `global` is shorter than the total
+/// stream, so reintroducing a global deadline on the streaming path makes
+/// this fail within a second instead of after 180 s.
+#[test]
+fn a_progressing_stream_is_not_cut_off_by_an_overall_deadline() {
+    let (endpoint, server) = mock_paced_server("200 OK", "text/event-stream", |stream| {
+        use std::io::Write as _;
+
+        for i in 0..10 {
+            let event =
+                format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"t{i} \"}}}}]}}\n\n");
+            if stream.write_all(event.as_bytes()).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let _ = stream.write_all(b"data: [DONE]\n\n");
+        let _ = stream.flush();
+    });
+    let config = LlmConfig {
+        endpoint,
+        model: "test-model".into(),
+        ..Default::default()
+    };
+    let timeouts = RequestTimeouts {
+        // Shorter than the ~2.2 s stream: an overall deadline would fire.
+        global: Duration::from_secs(1),
+        // Comfortably above the 200 ms gap between tokens.
+        stream_idle: Duration::from_millis(700),
+    };
+    let mut streamed = String::new();
+    let answer = explain_streaming_with_timeouts(
+        &config,
+        ExplainRequest {
+            document_title: "",
+            passage: "Hello there",
+            passage_offset: 0,
+            page_text: "",
+        },
+        &CancelToken::new(),
+        &mut |delta| streamed.push_str(delta),
+        timeouts,
+    )
+    .unwrap();
+    let expected: String = (0..10).map(|i| format!("t{i} ")).collect();
+    assert_eq!(answer, expected.trim_end());
+    assert_eq!(streamed, expected);
+    server.join().unwrap();
+}
+
+/// A stream that goes silent for longer than the idle timeout still fails,
+/// with an error that names the stall instead of a generic transport error.
+#[test]
+fn a_silent_stream_fails_with_a_stall_error() {
+    let (endpoint, server) = mock_paced_server("200 OK", "text/event-stream", |stream| {
+        use std::io::Write as _;
+
+        let _ =
+            stream.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"It means \"}}]}\n\n");
+        let _ = stream.flush();
+        // Go silent for much longer than the idle timeout; the client should
+        // give up long before this write is attempted.
+        std::thread::sleep(Duration::from_millis(1500));
+        let _ = stream.write_all(b"data: [DONE]\n\n");
+        let _ = stream.flush();
+    });
+    let config = LlmConfig {
+        endpoint,
+        model: "test-model".into(),
+        ..Default::default()
+    };
+    let timeouts = RequestTimeouts {
+        global: REQUEST_TIMEOUT,
+        stream_idle: Duration::from_millis(500),
+    };
+    let mut streamed = String::new();
+    let error = explain_streaming_with_timeouts(
+        &config,
+        ExplainRequest {
+            document_title: "",
+            passage: "Hello there",
+            passage_offset: 0,
+            page_text: "",
+        },
+        &CancelToken::new(),
+        &mut |delta| streamed.push_str(delta),
+        timeouts,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("stream stalled"),
+        "expected the stall to be named; error was: {error}"
+    );
+    assert!(
+        error.contains("stopped responding"),
+        "the error should say the model stopped responding; error was: {error}"
+    );
+    assert_eq!(streamed, "It means ");
+    server.join().unwrap();
+}
+
+#[test]
+fn a_read_timeout_is_reported_as_a_stalled_stream() {
+    let timed_out = std::io::Error::other(ureq::Error::Timeout(ureq::Timeout::PerRead));
+    let error = stream_read_error(timed_out).to_string();
+    assert!(error.contains("stream stalled"), "error was: {error}");
+
+    // Only the idle per-read timeout means a stall; an overall deadline (which
+    // the streaming path must never configure) reports as a plain timeout.
+    let global = std::io::Error::other(ureq::Error::Timeout(ureq::Timeout::Global));
+    let error = stream_read_error(global).to_string();
+    assert!(
+        error.contains("could not read the model's reply"),
+        "a global timeout is not a stall; error was: {error}"
+    );
+
+    let broken = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed");
+    let error = stream_read_error(broken).to_string();
+    assert!(
+        error.contains("could not read the model's reply"),
+        "other read failures keep the existing message; error was: {error}"
+    );
+}
+
+/// Non-streaming requests keep their overall deadline: a slow model list is
+/// still cut off at `global`, exactly as before.
+#[test]
+fn a_non_streaming_request_keeps_its_overall_deadline() {
+    let (endpoint, server) = mock_paced_server("200 OK", "application/json", |stream| {
+        use std::io::Write as _;
+
+        std::thread::sleep(Duration::from_millis(1200));
+        let _ = stream.write_all(br#"{"data":[{"id":"slow-model"}]}"#);
+        let _ = stream.flush();
+    });
+    let config = LlmConfig {
+        endpoint,
+        ..Default::default()
+    };
+    let timeouts = RequestTimeouts {
+        global: Duration::from_millis(400),
+        stream_idle: Duration::from_secs(10),
+    };
+    let error = list_models_with_timeouts(&config, timeouts)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("timeout"),
+        "the overall deadline should still fire for a non-streaming request; error was: {error}"
+    );
+    server.join().unwrap();
+}
+
+/// A server that accepts the streaming request but never sends the response
+/// head is a stalled stream too: the idle timeout still fires, and the error
+/// names the stall instead of a generic transport failure.
+#[test]
+fn a_stream_that_never_starts_fails_with_a_stall_error() {
+    let (endpoint, server) = mock_silent_server(Duration::from_millis(1500));
+    let config = LlmConfig {
+        endpoint,
+        model: "test-model".into(),
+        ..Default::default()
+    };
+    let timeouts = RequestTimeouts {
+        global: REQUEST_TIMEOUT,
+        stream_idle: Duration::from_millis(500),
+    };
+    let error = explain_streaming_with_timeouts(
+        &config,
+        ExplainRequest {
+            document_title: "",
+            passage: "Hello there",
+            passage_offset: 0,
+            page_text: "",
+        },
+        &CancelToken::new(),
+        &mut |_| {},
+        timeouts,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("stream stalled"),
+        "expected the stall to be named; error was: {error}"
+    );
+    assert!(
+        error.contains("before any reply arrived"),
+        "the error should say the reply never started; error was: {error}"
+    );
+    server.join().unwrap();
+}
+
+/// Cancelling a stream must stop it at once, even while tokens are still
+/// arriving: the connection is shut down, so the blocked read returns instead
+/// of waiting for the next chunk (or the idle timeout).
+#[test]
+fn a_cancelled_stream_stops_promptly() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = stop.clone();
+    let (endpoint, server) = mock_paced_server("200 OK", "text/event-stream", move |stream| {
+        use std::io::Write as _;
+
+        // Would stream for ~10 s if left alone.
+        for i in 0..100 {
+            if server_stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let event =
+                format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"t{i} \"}}}}]}}\n\n");
+            if stream.write_all(event.as_bytes()).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let config = LlmConfig {
+        endpoint,
+        model: "test-model".into(),
+        ..Default::default()
+    };
+    let cancel = CancelToken::new();
+    let (delta_tx, delta_rx) = std::sync::mpsc::channel::<()>();
+    let worker = {
+        let cancel = cancel.clone();
+        let config = config.clone();
+        std::thread::spawn(move || {
+            explain_streaming_cancellable(
+                &config,
+                ExplainRequest {
+                    document_title: "",
+                    passage: "Hello there",
+                    passage_offset: 0,
+                    page_text: "",
+                },
+                &cancel,
+                &mut |_| {
+                    let _ = delta_tx.send(());
+                },
+            )
+        })
+    };
+
+    // Wait until the answer is actually streaming, then cancel mid-stream.
+    delta_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the first token should arrive");
+    let cancelled_at = std::time::Instant::now();
+    cancel.cancel();
+    let error = worker.join().unwrap().unwrap_err().to_string();
+    let elapsed = cancelled_at.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+
+    assert!(error.contains("cancelled"), "error was: {error}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cancelling should stop the stream at once; it took {elapsed:?}"
+    );
+    assert!(cancel.is_cancelled());
+}
+
+/// Cancelling while the model has not started answering yet (loading the
+/// model, prompt prefill) must also end the request at once: the read is
+/// blocked waiting for the response head, which never arrives.
+#[test]
+fn a_cancelled_request_that_never_got_a_reply_stops_promptly() {
+    // A server that reads the request, reports it, and then stays silent.
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_request(&mut stream);
+        let _ = accepted_tx.send(());
+        // Hold the connection open, silent, until the test is done.
+        let _ = done_rx.recv_timeout(Duration::from_secs(10));
+    });
+    let config = LlmConfig {
+        endpoint: format!("http://{address}/v1"),
+        model: "test-model".into(),
+        ..Default::default()
+    };
+    let cancel = CancelToken::new();
+    let worker = {
+        let cancel = cancel.clone();
+        let config = config.clone();
+        std::thread::spawn(move || {
+            explain_streaming_cancellable(
+                &config,
+                ExplainRequest {
+                    document_title: "",
+                    passage: "Hello there",
+                    passage_offset: 0,
+                    page_text: "",
+                },
+                &cancel,
+                &mut |_| {},
+            )
+        })
+    };
+
+    accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the request should reach the server");
+    let cancelled_at = std::time::Instant::now();
+    cancel.cancel();
+    let error = worker.join().unwrap().unwrap_err().to_string();
+    let elapsed = cancelled_at.elapsed();
+    done_tx.send(()).unwrap();
+    server.join().unwrap();
+
+    assert!(error.contains("cancelled"), "error was: {error}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cancelling should wake the blocked reply wait; it took {elapsed:?}"
+    );
+}
+
+/// A request whose token was cancelled before it started does not reach the
+/// network at all.
+#[test]
+fn an_already_cancelled_request_never_connects() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = LlmConfig {
+        endpoint: format!("http://{address}/v1"),
+        model: "test-model".into(),
+        ..Default::default()
+    };
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let error = explain_streaming_cancellable(
+        &config,
+        ExplainRequest {
+            document_title: "",
+            passage: "Hello there",
+            passage_offset: 0,
+            page_text: "",
+        },
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("cancelled"), "error was: {error}");
+    assert!(
+        listener.accept().is_err(),
+        "a cancelled request must not connect to the model server"
     );
 }

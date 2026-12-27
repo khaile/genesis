@@ -5,6 +5,8 @@
 //! (`http://localhost:1234/v1`), llama.cpp (`http://localhost:9931/v1`) and
 //! vLLM. Nothing leaves the machine except the request to that endpoint.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crate::{brand, preferences::Preferences};
@@ -362,8 +364,17 @@ struct ModelEntry {
 ///
 /// Blocks for the duration of the request; run it off the UI thread.
 pub fn list_models(config: &LlmConfig) -> Result<Vec<String>> {
+    list_models_with_timeouts(config, RequestTimeouts::default())
+}
+
+fn list_models_with_timeouts(config: &LlmConfig, timeouts: RequestTimeouts) -> Result<Vec<String>> {
     config.validate_endpoint()?;
-    let mut call = agent().get(&config.models_url());
+    let mut call = agent()
+        .get(&config.models_url())
+        .config()
+        // Non-streaming requests keep an overall deadline.
+        .timeout_global(Some(timeouts.global))
+        .build();
     if !config.api_key.trim().is_empty() {
         call = call.header("Authorization", format!("Bearer {}", config.api_key.trim()));
     }
@@ -376,6 +387,95 @@ pub fn list_models(config: &LlmConfig) -> Result<Vec<String>> {
         .map_err(|error| anyhow!("could not read the model list: {error}"))?;
 
     Ok(reply.data.into_iter().map(|model| model.id).collect())
+}
+
+/// Stops an in-flight explanation.
+///
+/// Hand one clone to [`explain_streaming_cancellable`] and keep another to
+/// call [`cancel`](Self::cancel) from the UI. The request stops at once —
+/// even while it is blocked waiting for the model's first token — because
+/// its connection is shut down to wake the blocked read. Cancellation is
+/// one-way and shared between clones.
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    state: Arc<CancelState>,
+}
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    /// The agent serving the attached request, while one is in flight. Its
+    /// connections are shut down to wake a blocked read when cancelled.
+    agent: Mutex<Option<ureq::Agent>>,
+}
+
+impl CancelToken {
+    /// A token that has not been cancelled.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stop the attached request. Safe to call from any thread, any number of
+    /// times; does nothing once the request finished or was already cancelled.
+    pub fn cancel(&self) {
+        self.state.cancelled.store(true, Ordering::SeqCst);
+        let agent = self.lock_agent().take();
+        if let Some(agent) = agent {
+            agent.shutdown();
+        }
+    }
+
+    /// Whether cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.state.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn lock_agent(&self) -> MutexGuard<'_, Option<ureq::Agent>> {
+        // The lock is only held to swap the agent in and out, so it cannot be
+        // poisoned in practice; recover the slot rather than panicking inside
+        // a cancellation path.
+        self.state
+            .agent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Point the token at the agent serving a request attempt, so a later
+    /// [`cancel`](Self::cancel) shuts its connection down. Returns `None` when
+    /// the token was already cancelled — the agent is shut down at once, so
+    /// the attempt cannot reach the network.
+    fn attach(&self, agent: &ureq::Agent) -> Option<Attachment<'_>> {
+        let mut slot = self.lock_agent();
+        if self.is_cancelled() {
+            drop(slot);
+            agent.clone().shutdown();
+            return None;
+        }
+        *slot = Some(agent.clone());
+        Some(Attachment(self))
+    }
+
+    /// Forget the attached attempt's agent: it finished (or failed) on its own.
+    fn detach(&self) {
+        let _ = self.lock_agent().take();
+    }
+}
+
+/// Ties a request attempt's connection to its [`CancelToken`]; detaches on
+/// drop so a finished request is no longer shut down by a late cancel.
+struct Attachment<'a>(&'a CancelToken);
+
+impl Drop for Attachment<'_> {
+    fn drop(&mut self) {
+        self.0.detach();
+    }
+}
+
+/// The error a cancelled explanation returns.
+fn explanation_cancelled() -> anyhow::Error {
+    anyhow!("the explanation was cancelled")
 }
 
 /// A passage to explain, with the page it was selected from.
@@ -405,6 +505,52 @@ pub fn explain_streaming(
     request: ExplainRequest<'_>,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<String> {
+    explain_streaming_with_timeouts(
+        config,
+        request,
+        &CancelToken::new(),
+        on_delta,
+        RequestTimeouts::default(),
+    )
+}
+
+/// Like [`explain_streaming`], but stops promptly when `cancel` is triggered.
+///
+/// Cancelling shuts the request's connection down, so a stream blocked on the
+/// network — waiting for the first token or for the next one — ends at once
+/// instead of running to completion or the idle timeout. A cancelled call
+/// returns an error; `on_delta` may already have received the pieces that
+/// arrived before the cancellation took effect.
+pub fn explain_streaming_cancellable(
+    config: &LlmConfig,
+    request: ExplainRequest<'_>,
+    cancel: &CancelToken,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<String> {
+    explain_streaming_with_timeouts(
+        config,
+        request,
+        cancel,
+        on_delta,
+        RequestTimeouts::default(),
+    )
+}
+
+/// [`explain_streaming`] with explicit timeouts, so tests can exercise long
+/// and stalled streams in seconds instead of minutes.
+///
+/// `timeouts.global` is deliberately unused on this path: a stream has no
+/// overall deadline, only the idle [`RequestTimeouts::stream_idle`] timeout.
+fn explain_streaming_with_timeouts(
+    config: &LlmConfig,
+    request: ExplainRequest<'_>,
+    cancel: &CancelToken,
+    on_delta: &mut dyn FnMut(&str),
+    timeouts: RequestTimeouts,
+) -> Result<String> {
+    if cancel.is_cancelled() {
+        return Err(explanation_cancelled());
+    }
     config.validate()?;
     let selected = request.passage.trim();
     let passage = truncate(selected, MAX_PASSAGE_CHARS);
@@ -458,7 +604,7 @@ pub fn explain_streaming(
             .enabled
             .then(|| config.reasoning_settings.effort.as_str()),
     };
-    let answer = post_chat(config, &mut request, on_delta)?;
+    let answer = post_chat(config, &mut request, cancel, on_delta, timeouts)?;
 
     let answer = normalize_answer(&answer);
     if answer.is_empty() {
@@ -508,6 +654,36 @@ fn strip_leading_thinking(answer: &str) -> &str {
     }
 }
 
+/// Timeouts for model requests.
+///
+/// Production uses [`Default`]; tests shrink both values so timeout behaviour
+/// can be exercised in a few seconds.
+#[derive(Clone, Copy, Debug)]
+struct RequestTimeouts {
+    /// Overall deadline for a whole non-streaming request. Streaming requests
+    /// deliberately ignore it: a stream is bounded by silence, not elapsed
+    /// time (see [`STREAM_IDLE_TIMEOUT`]).
+    global: Duration,
+    /// Longest silence tolerated on a streamed reply before it counts as
+    /// stalled. The clock restarts on every chunk, so it bounds inactivity
+    /// only, never the total length of the answer.
+    stream_idle: Duration,
+}
+
+impl Default for RequestTimeouts {
+    fn default() -> Self {
+        Self {
+            global: REQUEST_TIMEOUT,
+            stream_idle: STREAM_IDLE_TIMEOUT,
+        }
+    }
+}
+
+/// The HTTP agent shared by every model request.
+///
+/// No deadline is set here: each request opts into the timeout that fits it —
+/// an overall budget for non-streaming calls, an idle per-read timeout for
+/// streams — so no global deadline can leak into a streaming reply.
 fn agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .user_agent(format!(
@@ -519,7 +695,6 @@ fn agent() -> ureq::Agent {
         // the server objected to (for example SubQ's `unsupported_value`).
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(5)))
-        .timeout_global(Some(REQUEST_TIMEOUT))
         .build();
 
     ureq::Agent::new_with_config(config)
@@ -612,17 +787,49 @@ impl ChatRequest<'_> {
 /// A server that rejects an optional parameter it does not know (a strict
 /// OpenAI-compatible API, say) gets one retry per rejected parameter, without
 /// it, so llama.cpp-only knobs never break a plain server.
+///
+/// Triggering `cancel` shuts the attempt's connection down, which wakes a read
+/// blocked on the network at once; the call then returns an error.
 fn post_chat(
     config: &LlmConfig,
     request: &mut ChatRequest<'_>,
+    cancel: &CancelToken,
     on_delta: &mut dyn FnMut(&str),
+    timeouts: RequestTimeouts,
 ) -> Result<String> {
     loop {
-        let mut call = agent().post(&config.chat_url());
+        if cancel.is_cancelled() {
+            return Err(explanation_cancelled());
+        }
+        let agent = agent();
+        // From here on a cancel shuts this connection down, so a request
+        // blocked waiting for the reply ends instead of running to completion.
+        let Some(_attachment) = cancel.attach(&agent) else {
+            return Err(explanation_cancelled());
+        };
+        let mut call = agent
+            .post(&config.chat_url())
+            .config()
+            // A streamed answer may legitimately run for many minutes — a
+            // long answer on slow hardware, or a reasoning model — as long as
+            // the model keeps sending tokens. There is deliberately no
+            // overall deadline here: `timeout_per_read` is an idle timeout
+            // that ureq restarts on every transport read, so each chunk
+            // received resets the clock and only a model silent for
+            // `stream_idle` is treated as stalled.
+            .timeout_global(None)
+            .timeout_per_read(Some(timeouts.stream_idle))
+            .build();
         if !config.api_key.trim().is_empty() {
             call = call.header("Authorization", format!("Bearer {}", config.api_key.trim()));
         }
-        let mut response = call.send_json(&*request).map_err(http_error)?;
+        let mut response = call.send_json(&*request).map_err(|error| {
+            if cancel.is_cancelled() {
+                explanation_cancelled()
+            } else {
+                stream_start_error(error)
+            }
+        })?;
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let detail = response.body_mut().read_to_string().unwrap_or_default();
@@ -642,13 +849,16 @@ fn post_chat(
             .is_some_and(|value| value.starts_with("text/event-stream"));
         if streams {
             let reader = std::io::BufReader::new(response.body_mut().as_reader());
-            return read_event_stream(reader, on_delta);
+            return read_event_stream(reader, on_delta, cancel);
         }
 
-        let reply: ChatResponse = response
-            .body_mut()
-            .read_json()
-            .map_err(|error| anyhow!("could not read the model's reply: {error}"))?;
+        let reply: ChatResponse = response.body_mut().read_json().map_err(|error| {
+            if cancel.is_cancelled() {
+                explanation_cancelled()
+            } else {
+                anyhow!("could not read the model's reply: {error}")
+            }
+        })?;
         return Ok(reply
             .choices
             .into_iter()
@@ -663,6 +873,7 @@ fn post_chat(
 fn read_event_stream(
     mut reader: impl std::io::BufRead,
     on_delta: &mut dyn FnMut(&str),
+    cancel: &CancelToken,
 ) -> Result<String> {
     let mut answer = String::new();
     let mut completed = false;
@@ -671,10 +882,17 @@ fn read_event_stream(
     let mut data = String::new();
     let mut line = String::new();
     loop {
+        if cancel.is_cancelled() {
+            return Err(explanation_cancelled());
+        }
         line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|error| anyhow!("could not read the model's reply: {error}"))?;
+        let read = reader.read_line(&mut line).map_err(|error| {
+            if cancel.is_cancelled() {
+                explanation_cancelled()
+            } else {
+                stream_read_error(error)
+            }
+        })?;
         let at_end = read == 0;
         let text = line.trim_end_matches(['\r', '\n']);
         // A blank line (or the end of the body) dispatches the event.
@@ -722,10 +940,45 @@ fn read_event_stream(
         // Other fields (`event:`, `id:`, `retry:`) and `:` comments carry
         // nothing a chat chunk needs.
     }
+    if cancel.is_cancelled() {
+        return Err(explanation_cancelled());
+    }
     if !completed {
         bail!("the model's reply was cut off before the stream finished ([DONE] was missing)");
     }
     Ok(answer)
+}
+
+/// Explain a failure while reading the event stream.
+///
+/// There is no overall deadline on the streaming path, only the idle
+/// per-read timeout, so a per-read timeout from `read_line` can only mean
+/// the model stopped sending tokens. Name the stall instead of leaving a
+/// generic `timeout: per read` transport error.
+fn stream_read_error(error: std::io::Error) -> anyhow::Error {
+    let timed_out = error.kind() == std::io::ErrorKind::TimedOut
+        || matches!(
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<ureq::Error>()),
+            Some(ureq::Error::Timeout(ureq::Timeout::PerRead))
+        );
+    if timed_out {
+        anyhow!("the model stopped responding: the stream stalled while waiting for the next token")
+    } else {
+        anyhow!("could not read the model's reply: {error}")
+    }
+}
+
+/// A failure while sending the streaming request or waiting for its reply to
+/// start. A per-read timeout here means the model never began replying.
+fn stream_start_error(error: ureq::Error) -> anyhow::Error {
+    match error {
+        ureq::Error::Timeout(ureq::Timeout::PerRead) => {
+            anyhow!("the model stopped responding: the stream stalled before any reply arrived")
+        }
+        other => http_error(other),
+    }
 }
 
 fn http_error(error: ureq::Error) -> anyhow::Error {

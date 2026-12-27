@@ -8,12 +8,26 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, anyhow};
 use sha2::{Digest, Sha256};
 
 use crate::db::{Db, Document, now_unix};
+
+/// Where a PDF file lives, deciding whether it is safe to memory-map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileOrigin {
+    /// A content-addressed copy inside the library directory. The library
+    /// publishes these with a rename and never rewrites or truncates them in
+    /// place, so a mapping of one stays valid while it is held.
+    Library,
+    /// A file outside the library — a mounted bucket object registered in
+    /// place — that the mount client or another process can truncate or
+    /// rewrite at any time.
+    External,
+}
 
 /// Size of the buffer used to hash or copy a PDF without holding it in memory.
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
@@ -54,6 +68,174 @@ pub(crate) fn staging_pdf_path(library_dir: &Path) -> PathBuf {
         std::process::id(),
         NEXT_STAGING.fetch_add(1, Ordering::Relaxed)
     ))
+}
+
+/// Prefix of the staging names created by [`staging_pdf_path`].
+const STAGING_PREFIX: &str = ".import.";
+/// Suffix of the staging names created by [`staging_pdf_path`].
+const STAGING_SUFFIX: &str = ".pdf.part";
+/// No staging file is deleted while younger than this, whatever its pid says.
+const STAGING_MIN_AGE: Duration = Duration::from_secs(60 * 60);
+/// PID-reuse backstop: a staging file at least this old is reaped even if its
+/// embedded pid is currently alive (except our own pid).
+const STAGING_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Delete staging files left behind by crashed imports or downloads.
+///
+/// The sweep is best-effort and lock-free: it performs one non-recursive
+/// `read_dir` of `library_dir`, never returns an error, and never panics. Only
+/// regular files named exactly `.import.<pid>.<seq>.pdf.part` are candidates;
+/// every other entry is left untouched. A candidate is deleted only when its
+/// embedded pid is not our own, its modification time is at least
+/// [`STAGING_MIN_AGE`] old, and either the embedded pid is no longer running or
+/// the file has reached [`STAGING_MAX_AGE`]. The age floor keeps a live writer
+/// safe even against a kill-vs-unlink race: the impact of that residual race is
+/// limited to one failed, retryable transfer at commit rename, never a corrupt
+/// or partially published library PDF.
+pub(crate) fn reap_orphaned_staging_files(library_dir: &Path) {
+    let entries = match std::fs::read_dir(library_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(
+                path = %library_dir.display(),
+                %error,
+                "could not scan library directory for orphaned staging files"
+            );
+            return;
+        }
+    };
+    let now = SystemTime::now();
+    let own_pid = std::process::id();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(%error, "could not inspect a library directory entry");
+                }
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(pid) = parse_staging_pdf_name(name) else {
+            if name.starts_with(STAGING_PREFIX) {
+                tracing::debug!(name, "skipping unrecognized staging file name");
+            }
+            continue;
+        };
+        if pid == own_pid {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(file_type) if file_type.is_file() => {}
+            Ok(_) => continue,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        path = %entry.path().display(),
+                        %error,
+                        "could not inspect a staging file"
+                    );
+                }
+                continue;
+            }
+        }
+        let modified = match entry.metadata().and_then(|metadata| metadata.modified()) {
+            Ok(modified) => modified,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        path = %entry.path().display(),
+                        %error,
+                        "could not read a staging file's modification time"
+                    );
+                }
+                continue;
+            }
+        };
+        // A future or skew-affected timestamp has age zero: keep the file.
+        let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
+        if age < STAGING_MIN_AGE {
+            continue;
+        }
+        if age < STAGING_MAX_AGE && pid_is_alive(pid) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => tracing::debug!(
+                path = %entry.path().display(),
+                "reaped orphaned staging file"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                path = %entry.path().display(),
+                %error,
+                "could not remove orphaned staging file"
+            ),
+        }
+    }
+}
+
+/// Extract the creating pid from `.import.<pid>.<seq>.pdf.part`, rejecting any
+/// name that does not match that exact shape.
+fn parse_staging_pdf_name(name: &str) -> Option<u32> {
+    let middle = name
+        .strip_prefix(STAGING_PREFIX)?
+        .strip_suffix(STAGING_SUFFIX)?;
+    let mut parts = middle.split('.');
+    let pid_part = parts.next()?;
+    let seq_part = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !is_ascii_digits(pid_part) || !is_ascii_digits(seq_part) {
+        return None;
+    }
+    let pid: u32 = pid_part.parse().ok()?;
+    // `kill(0, 0)` and `kill(negative, 0)` probe process groups, so a malformed
+    // pid must never reach the liveness check.
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    seq_part.parse::<u64>().ok()?;
+    Some(pid)
+}
+
+fn is_ascii_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Whether `pid` refers to a live process on this host.
+///
+/// Conservative: any answer other than `ESRCH` (including permission errors or
+/// a non-Unix target, where liveness cannot be checked) counts as alive, so
+/// only the age ceiling can reap the file.
+#[cfg(unix)]
+fn pid_is_alive(pid: u32) -> bool {
+    // The parser guarantees `1 <= pid <= i32::MAX`, so this conversion cannot
+    // yield 0 or a negative process-group id.
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    if pid <= 0 {
+        return true;
+    }
+    // SAFETY: `kill(pid, 0)` only checks whether the process exists and never
+    // delivers a signal. The pid was range-checked above.
+    let result = unsafe { libc::kill(pid, 0) };
+    if result == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// Non-Unix targets have no dependency-free liveness probe here; degrade to
+/// the age ceiling so a live import is never deleted.
+#[cfg(not(unix))]
+fn pid_is_alive(_pid: u32) -> bool {
+    true
 }
 
 /// Store PDF bytes in the library and register the document in the database.
@@ -108,6 +290,7 @@ pub(crate) fn import_staged_pdf_file_from_bucket(
         file_name,
         Some(remote_key.to_string()),
         Some(bucket.to_string()),
+        FileOrigin::Library,
     );
     let registered = db.register_remote_document(&document, bucket, remote_key);
     if matches!(&registered, Ok(None)) && created_target && db.get_document(&id)?.is_none() {
@@ -133,6 +316,7 @@ pub(crate) fn import_pdf_reference_from_bucket(
         file_name,
         Some(remote_key.to_string()),
         Some(bucket.to_string()),
+        FileOrigin::External,
     );
     db.register_remote_document(&document, bucket, remote_key)
 }
@@ -172,6 +356,7 @@ fn register_document(
         file_name,
         remote_key,
         bucket.map(str::to_string),
+        FileOrigin::Library,
     );
     db.upsert_document(&document)?;
     Ok(document)
@@ -184,6 +369,7 @@ fn document_for_file(
     file_name: &str,
     remote_key: Option<String>,
     bucket: Option<String>,
+    origin: FileOrigin,
 ) -> Document {
     let now = now_unix();
     Document {
@@ -192,7 +378,7 @@ fn document_for_file(
         file_name: file_name.to_string(),
         local_path: local_path.to_string_lossy().to_string(),
         size_bytes,
-        page_count: page_count_of(local_path),
+        page_count: page_count_of(local_path, origin),
         remote_key,
         bucket,
         created_at: now,
@@ -349,15 +535,28 @@ fn sha256_file(path: &Path) -> Result<(String, u64)> {
     Ok((hex_digest(&hasher.finalize()), size))
 }
 
-/// Inspect a PDF's page count through a read-only memory map, so importing a
-/// large book never loads its bytes into memory.
-fn page_count_of(path: &Path) -> Option<u32> {
-    let file = File::open(path).ok()?;
-    // SAFETY: the mapping is read-only and dropped before this function
-    // returns. Library PDFs are immutable content-addressed files; mounted
-    // bucket files are only inspected, never rewritten in place.
-    let bytes = unsafe { memmap2::Mmap::map(&file).ok()? };
-    let pdf = hayro::hayro_syntax::Pdf::new(Arc::new(bytes)).ok()?;
+/// Inspect a PDF's page count.
+///
+/// Immutable library copies are inspected through a read-only memory map, so
+/// importing a large book never loads its bytes into memory. A mounted bucket
+/// object is read into memory instead: the mount client can truncate or
+/// rewrite it at any time, and reading through a stale mapping past the new
+/// end of file raises `SIGBUS`.
+fn page_count_of(path: &Path, origin: FileOrigin) -> Option<u32> {
+    let pdf = match origin {
+        FileOrigin::Library => {
+            let file = File::open(path).ok()?;
+            // SAFETY: only content-addressed library files are mapped. The
+            // library publishes them by rename and never changes them in
+            // place, and the mapping is dropped before this function returns.
+            let bytes = unsafe { memmap2::Mmap::map(&file).ok()? };
+            hayro::hayro_syntax::Pdf::new(Arc::new(bytes)).ok()?
+        }
+        FileOrigin::External => {
+            let bytes = std::fs::read(path).ok()?;
+            hayro::hayro_syntax::Pdf::new(bytes).ok()?
+        }
+    };
     Some(pdf.pages().len() as u32)
 }
 
@@ -511,6 +710,8 @@ mod tests {
         assert_eq!(document.local_path, path.to_string_lossy());
         assert_eq!(document.remote_key.as_deref(), Some("book.pdf"));
         assert_eq!(document.bucket.as_deref(), Some("mount:/mnt"));
+        assert_eq!(document.size_bytes, bytes.len() as u64);
+        assert_eq!(document.page_count, Some(1));
         assert_eq!(db.list_library(None).unwrap().len(), 1);
     }
 

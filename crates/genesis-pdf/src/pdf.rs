@@ -246,13 +246,37 @@ impl PdfRenderer {
     /// Start the rendering thread and return the command handle plus the event
     /// stream. Rendering happens on a dedicated thread because [`Pdf`] is not
     /// `Send` and because rasterization is CPU-heavy.
+    ///
+    /// Opened documents are read into memory. Use
+    /// [`PdfRenderer::start_for_library`] to memory-map the library's own
+    /// immutable files instead.
     #[must_use]
     pub fn start() -> (Self, PdfEvents) {
+        Self::start_with_library(None)
+    }
+
+    /// Start the rendering thread for a library whose PDFs live directly in
+    /// `library_dir`.
+    ///
+    /// A document whose file is the library's content-addressed copy
+    /// (`<library_dir>/<doc_id>.pdf`) is memory-mapped, so the OS can page it
+    /// in and out instead of the process keeping the whole PDF resident. Any
+    /// other file — a mounted bucket object registered in place at
+    /// `<mount>/<key>` — is read into memory instead: the mount client or
+    /// another process can truncate or rewrite it at any time, and reading a
+    /// stale mapping past the new end of file raises `SIGBUS`, which takes
+    /// down the whole process.
+    #[must_use]
+    pub fn start_for_library(library_dir: PathBuf) -> (Self, PdfEvents) {
+        Self::start_with_library(Some(library_dir))
+    }
+
+    fn start_with_library(library_dir: Option<PathBuf>) -> (Self, PdfEvents) {
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = async_mpsc::unbounded_channel();
         std::thread::Builder::new()
             .name("genesis-pdf".to_string())
-            .spawn(move || worker_loop(command_rx, event_tx))
+            .spawn(move || worker_loop(command_rx, event_tx, library_dir))
             .expect("failed to spawn PDF rendering thread");
         (Self { tx: command_tx }, PdfEvents { rx: event_rx })
     }
@@ -343,6 +367,7 @@ impl PdfEvents {
 fn worker_loop(
     commands: mpsc::Receiver<Command>,
     events: async_mpsc::UnboundedSender<RenderOutcome>,
+    library_dir: Option<PathBuf>,
 ) {
     let mut current: Option<LoadedDoc> = None;
     // The tiles the UI last asked for. Renders queued before a scroll or page
@@ -367,7 +392,10 @@ fn worker_loop(
                     continue;
                 }
                 current = None;
-                match LoadedDoc::load(&doc_id, &path) {
+                let immutable = library_dir
+                    .as_deref()
+                    .is_some_and(|dir| is_library_file(dir, &doc_id, &path));
+                match LoadedDoc::load(&doc_id, &path, immutable) {
                     Ok(doc) => {
                         let _ = events.send(RenderOutcome::Loaded {
                             doc_id,
@@ -579,16 +607,64 @@ fn render_image_from_rgba_buffer(
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
-/// Memory-map a PDF file.
+/// Whether `path` is the library's immutable, content-addressed copy of
+/// `doc_id`: `<library_dir>/<doc_id>.pdf`.
 ///
-/// Library files are immutable, content-addressed blobs, so the mapping stays
-/// valid for as long as it is held; the OS can page it out instead of the
-/// process keeping the whole file resident.
-pub(crate) fn map_pdf(path: &Path) -> std::io::Result<memmap2::Mmap> {
-    let file = std::fs::File::open(path)?;
-    // SAFETY: the file is never rewritten or truncated while open, and a
-    // deleted file keeps its inode alive through the open descriptor.
-    unsafe { memmap2::Mmap::map(&file) }
+/// The library writes such files under a staging name and publishes them with
+/// a rename, and never rewrites or truncates them in place, so a mapping of
+/// one stays valid for as long as it is held (a removed or replaced file keeps
+/// its old inode alive through the open descriptor). Everything else the
+/// worker can open — a mounted bucket object registered in place at
+/// `<mount>/<key>` — is owned by the mount client or another process, which
+/// can truncate or rewrite it at any time.
+pub(crate) fn is_library_file(library_dir: &Path, doc_id: &str, path: &Path) -> bool {
+    path.parent() == Some(library_dir)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".pdf"))
+            == Some(doc_id)
+}
+
+/// The bytes backing an open PDF file.
+///
+/// Immutable library copies are memory-mapped, so the OS pages them in and out
+/// instead of the process keeping the whole file resident. Files outside the
+/// library are copied into memory: a mapped file that another process
+/// truncates raises `SIGBUS` on the next access past the new end of file, and
+/// a signal cannot be caught by `catch_unwind` — it kills the whole process.
+pub(crate) enum PdfBytes {
+    Mapped(memmap2::Mmap),
+    Owned(Vec<u8>),
+}
+
+impl AsRef<[u8]> for PdfBytes {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Mapped(mapped) => mapped,
+            Self::Owned(owned) => owned,
+        }
+    }
+}
+
+/// Read a PDF's bytes, memory-mapping the file only when it is known to be
+/// immutable. Callers must pass `immutable = true` only for library copies
+/// (see [`is_library_file`]).
+pub(crate) fn read_pdf(path: &Path, immutable: bool) -> std::io::Result<PdfBytes> {
+    if immutable {
+        let file = std::fs::File::open(path)?;
+        // SAFETY: only content-addressed library files are mapped. The library
+        // publishes them by rename and never changes them in place, so the
+        // bytes stay valid for as long as the map — and the document that
+        // holds it — is alive.
+        unsafe { memmap2::Mmap::map(&file) }.map(PdfBytes::Mapped)
+    } else {
+        // Copy the bytes out of the file instead of mapping it. A mounted
+        // bucket object can be truncated or rewritten by the mount client at
+        // any moment; reading through a mapping of a shortened file would
+        // raise SIGBUS.
+        std::fs::read(path).map(PdfBytes::Owned)
+    }
 }
 
 /// Cache key of a rendered page tile: page, render width, tile index, and the
@@ -634,9 +710,9 @@ struct CachedTile {
 type RenderedTile = (PageTile, Arc<Vec<TextGlyph>>, Arc<Vec<PageLink>>);
 
 impl LoadedDoc {
-    fn load(doc_id: &str, path: &Path) -> Result<Self, String> {
-        let bytes =
-            map_pdf(path).map_err(|err| format!("could not read {}: {err}", path.display()))?;
+    fn load(doc_id: &str, path: &Path, immutable: bool) -> Result<Self, String> {
+        let bytes = read_pdf(path, immutable)
+            .map_err(|err| format!("could not read {}: {err}", path.display()))?;
         let pdf = Pdf::new(Arc::new(bytes)).map_err(|err| format!("could not parse PDF: {err}"))?;
         let toc = extract_toc(&pdf);
         Ok(Self {
@@ -991,7 +1067,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tiny.pdf");
         std::fs::write(&path, tiny_pdf()).unwrap();
-        (LoadedDoc::load("tiny", &path).unwrap(), dir)
+        (LoadedDoc::load("tiny", &path, true).unwrap(), dir)
     }
 
     /// A one-page PDF whose outline entry targets the named destination
@@ -1138,7 +1214,7 @@ mod tests {
         let path = dir.path().join("many.pdf");
         let page_count = TEXT_CACHE_PAGES + 4;
         std::fs::write(&path, pdf_with_pages(page_count)).unwrap();
-        let mut doc = LoadedDoc::load("many", &path).unwrap();
+        let mut doc = LoadedDoc::load("many", &path, true).unwrap();
 
         // Visit pages 0 through 6, leaving pages 3..=6 cached.
         let newest = (TEXT_CACHE_PAGES + 3) as u32;
@@ -1216,7 +1292,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("two.pdf");
         std::fs::write(&path, pdf_with_pages(2)).unwrap();
-        let mut doc = LoadedDoc::load("two", &path).unwrap();
+        let mut doc = LoadedDoc::load("two", &path, true).unwrap();
 
         // Seed tiles on two pages and several indices of the current page
         // with tiny images; only the retained range plus its margin survives.
@@ -1296,6 +1372,80 @@ mod tests {
             }
             Some(_) => panic!("a closed document should not render"),
             None => panic!("worker ended without reporting the failure"),
+        }
+    }
+
+    #[test]
+    fn only_the_librarys_own_copy_is_safe_to_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let library_dir = dir.path().join("library");
+        let mount_dir = dir.path().join("mount");
+        std::fs::create_dir_all(&library_dir).unwrap();
+        std::fs::create_dir_all(&mount_dir).unwrap();
+
+        assert!(is_library_file(
+            &library_dir,
+            "abc123",
+            &library_dir.join("abc123.pdf")
+        ));
+        // A mounted bucket object registered in place, an unrelated library
+        // file, another document's copy, and a nested file are all external.
+        assert!(!is_library_file(
+            &library_dir,
+            "abc123",
+            &mount_dir.join("abc123.pdf")
+        ));
+        assert!(!is_library_file(
+            &library_dir,
+            "abc123",
+            &mount_dir.join("book.pdf")
+        ));
+        assert!(!is_library_file(
+            &library_dir,
+            "abc123",
+            &library_dir.join("book.pdf")
+        ));
+        assert!(!is_library_file(
+            &library_dir,
+            "abc123",
+            &library_dir.join("nested").join("abc123.pdf")
+        ));
+    }
+
+    #[test]
+    fn external_files_are_copied_while_library_copies_are_mapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.pdf");
+        let bytes = tiny_pdf();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let copied = read_pdf(&path, false).unwrap();
+        assert!(matches!(copied, PdfBytes::Owned(_)));
+        assert_eq!(copied.as_ref(), bytes.as_slice());
+
+        let mapped = read_pdf(&path, true).unwrap();
+        assert!(matches!(mapped, PdfBytes::Mapped(_)));
+        assert_eq!(mapped.as_ref(), bytes.as_slice());
+    }
+
+    #[test]
+    fn a_copied_document_survives_the_file_being_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mounted-book.pdf");
+        std::fs::write(&path, tiny_pdf()).unwrap();
+
+        // The worker opens a mounted object as a private copy; truncating the
+        // file underneath it must not invalidate the open document.
+        let mut doc = LoadedDoc::load("mounted-book", &path, false).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+
+        if let Err(error) = doc.render_tile(0, 100, 0, PageTone::Natural) {
+            panic!("the private copy should still render: {error}");
         }
     }
 

@@ -45,14 +45,29 @@ pub struct ThumbnailEvents {
 }
 
 impl ThumbnailService {
-    /// Start the thumbnail thread.
+    /// Start the thumbnail thread. Covers are rendered from a private copy of
+    /// each PDF; use [`ThumbnailService::start_for_library`] to memory-map the
+    /// library's own immutable files instead.
     #[must_use]
     pub fn start() -> (Self, ThumbnailEvents) {
+        Self::start_with_library(None)
+    }
+
+    /// Start the thumbnail thread for a library whose PDFs live directly in
+    /// `library_dir`: content-addressed library copies are memory-mapped, and
+    /// any other file — a mounted bucket object that the mount client can
+    /// truncate or rewrite underneath the worker — is read into memory.
+    #[must_use]
+    pub fn start_for_library(library_dir: PathBuf) -> (Self, ThumbnailEvents) {
+        Self::start_with_library(Some(library_dir))
+    }
+
+    fn start_with_library(library_dir: Option<PathBuf>) -> (Self, ThumbnailEvents) {
         let (request_tx, request_rx) = mpsc::channel();
         let (event_tx, event_rx) = async_mpsc::unbounded_channel();
         std::thread::Builder::new()
             .name("genesis-thumbnails".to_string())
-            .spawn(move || worker(request_rx, event_tx))
+            .spawn(move || worker(request_rx, event_tx, library_dir))
             .expect("failed to spawn the thumbnail thread");
         (Self { tx: request_tx }, ThumbnailEvents { rx: event_rx })
     }
@@ -74,15 +89,22 @@ impl ThumbnailEvents {
     }
 }
 
-fn worker(requests: mpsc::Receiver<Request>, events: async_mpsc::UnboundedSender<Thumbnail>) {
+fn worker(
+    requests: mpsc::Receiver<Request>,
+    events: async_mpsc::UnboundedSender<Thumbnail>,
+    library_dir: Option<PathBuf>,
+) {
     while let Ok(Request::Load {
         document_id,
         path,
         cache_path,
     }) = requests.recv()
     {
+        let immutable = library_dir
+            .as_deref()
+            .is_some_and(|dir| crate::pdf::is_library_file(dir, &document_id, &path));
         tracing::debug!(%document_id, path = %path.display(), "rendering cover thumbnail");
-        match load_thumbnail(&path, &cache_path) {
+        match load_thumbnail(&path, &cache_path, immutable) {
             Ok(image) => {
                 tracing::debug!(%document_id, "cover thumbnail ready");
                 let _ = events.send(Thumbnail { document_id, image });
@@ -94,7 +116,7 @@ fn worker(requests: mpsc::Receiver<Request>, events: async_mpsc::UnboundedSender
     }
 }
 
-fn load_thumbnail(path: &Path, cache_path: &Path) -> Result<Arc<RenderImage>> {
+fn load_thumbnail(path: &Path, cache_path: &Path, immutable: bool) -> Result<Arc<RenderImage>> {
     if cache_path.exists()
         && let Ok(cached) = load_cached(cache_path)
     {
@@ -107,7 +129,8 @@ fn load_thumbnail(path: &Path, cache_path: &Path) -> Result<Arc<RenderImage>> {
         }
     }
 
-    let bytes = crate::pdf::map_pdf(path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes = crate::pdf::read_pdf(path, immutable)
+        .with_context(|| format!("reading {}", path.display()))?;
     let pdf = Pdf::new(Arc::new(bytes)).map_err(|error| anyhow!("parsing PDF: {error}"))?;
     let pages = pdf.pages();
     let page = pages
