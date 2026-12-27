@@ -40,7 +40,8 @@ pub(crate) struct CategoryPicker {
     /// Stored colors by name, including names no document uses any more, so a
     /// re-created category shows the color it will keep after saving.
     colors: HashMap<String, u32>,
-    /// Comma-separated names not picked from a suggestion, applied on save.
+    /// Comma-separated names not picked from a suggestion, committed by Enter
+    /// or applied on save.
     input: Entity<InputState>,
 }
 
@@ -74,31 +75,67 @@ impl CategoryPicker {
         merge_categories(&self.selected, &self.input.read(cx).value())
     }
 
-    /// Enter in the field: add the best match for the typed text, or the text
-    /// itself as a new category. An empty field does nothing.
-    fn accept_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.input.read(cx).value().trim().to_string();
-        if query.is_empty() {
+    /// Enter in the field: commit the typed names as chips and clear the
+    /// field. Comma-separated text splits into the same categories Save would
+    /// persist; a single name keeps the suggestion shortcut (its best existing
+    /// match, or itself when new). Enter on an empty field does nothing.
+    pub(crate) fn accept_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.input.read(cx).value().to_string();
+        let typed = value.trim();
+        if typed.is_empty() {
             return;
         }
-        let selected_already = self
+
+        let mut names = split_typed_categories(&self.selected, typed);
+        if !typed.contains(',') {
+            // One typed name: prefer the best unselected suggestion, as
+            // clicking it would, and fall back to creating the typed name.
+            names = names
+                .into_iter()
+                .map(|name| {
+                    visible_categories(&self.categories, &self.selected, &name)
+                        .into_iter()
+                        .find(|(_, is_selected)| !is_selected)
+                        .map_or(name, |(category, _)| category)
+                })
+                .collect();
+        }
+        for name in &names {
+            self.select(name);
+        }
+        // Always clear the accepted text, even when every name was already a
+        // selected chip, so the next Enter sees an empty field instead of
+        // re-committing stale text.
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// Add a category to the selected chips without toggling it off, creating
+    /// it in the library list when the name is new. A name already known in a
+    /// different case keeps the known spelling so the saved names match the
+    /// chips shown.
+    fn select(&mut self, category: &str) {
+        if self
             .selected
             .iter()
-            .any(|name| name.eq_ignore_ascii_case(&query));
-        if selected_already {
-            // Already applied: just clear the field and stay open, instead of
-            // closing the dialog as if Enter meant save.
-            self.input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            cx.notify();
+            .any(|name| same_category(name, category))
+        {
             return;
         }
-        let best = visible_categories(&self.categories, &self.selected, &query)
-            .into_iter()
-            .find(|(_, is_selected)| !is_selected)
-            .map(|(category, _)| category)
-            .unwrap_or(query);
-        self.toggle(&best, window, cx);
+        let name = match self
+            .categories
+            .iter()
+            .find(|known| same_category(known, category))
+        {
+            Some(known) => known.clone(),
+            None => {
+                self.categories.push(category.to_string());
+                self.categories.sort_by_key(|known| known.to_lowercase());
+                category.to_string()
+            }
+        };
+        self.selected.push(name);
     }
 
     /// Enter in the field commits the typed text as a chip and stops there.
@@ -117,21 +154,13 @@ impl CategoryPicker {
         match self
             .selected
             .iter()
-            .position(|name| name.eq_ignore_ascii_case(category))
+            .position(|name| same_category(name, category))
         {
             Some(index) => {
                 self.selected.remove(index);
             }
             None => {
-                if !self
-                    .categories
-                    .iter()
-                    .any(|known| known.eq_ignore_ascii_case(category))
-                {
-                    self.categories.push(category.to_string());
-                    self.categories.sort_by_key(|known| known.to_lowercase());
-                }
-                self.selected.push(category.to_string());
+                self.select(category);
                 self.input
                     .update(cx, |input, cx| input.set_value("", window, cx));
             }
@@ -144,7 +173,7 @@ impl CategoryPicker {
     fn hue(&self, name: &str) -> u32 {
         self.colors
             .iter()
-            .find(|(category, _)| category.eq_ignore_ascii_case(name))
+            .find(|(category, _)| same_category(category, name))
             .map_or_else(|| default_category_hue(name), |(_, hue)| *hue)
     }
 
@@ -155,7 +184,7 @@ impl CategoryPicker {
             let is_selected = self
                 .selected
                 .iter()
-                .any(|name| name.eq_ignore_ascii_case(category));
+                .any(|name| same_category(name, category));
             chips = chips.child(self.chip_button(category, is_selected, cx));
         }
         chips
@@ -256,9 +285,7 @@ fn visible_categories(
     categories
         .iter()
         .filter_map(|category| {
-            let is_selected = selected
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(category));
+            let is_selected = selected.iter().any(|name| same_category(name, category));
             let matches = query.is_empty() || category.to_lowercase().contains(&query);
             (is_selected || matches).then(|| (category.clone(), is_selected))
         })
@@ -269,24 +296,47 @@ fn visible_categories(
 /// existing name equals it (names compare case-insensitively).
 fn creates_category(categories: &[String], query: &str) -> bool {
     let query = query.trim();
-    !query.is_empty()
-        && !categories
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(query))
+    !query.is_empty() && !categories.iter().any(|name| same_category(name, query))
 }
 
-/// Combine toggled categories with the comma-separated typed names, trimming
-/// and skipping empty pieces. Duplicates are left to the library, which
-/// normalizes case-insensitive repeats when it stores them.
+/// Whether two category names are the same category. Matches the library's
+/// normalization (Unicode lowercase), so one document never holds two chips
+/// that differ only in case.
+fn same_category(left: &str, right: &str) -> bool {
+    left.to_lowercase() == right.to_lowercase()
+}
+
+/// The category names a comma-separated typed string contributes: trim each
+/// token, drop empty ones, and skip names that already exist in `existing` or
+/// were already seen earlier in `typed` (case-insensitively). `existing` is
+/// left untouched; new names keep the order they were typed in.
+///
+/// Both Enter (to commit chips) and Save (to build the persisted list) use
+/// this so the two gestures can never split input differently.
+fn split_typed_categories(existing: &[String], typed: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for token in typed
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        let duplicate = existing
+            .iter()
+            .chain(names.iter())
+            .any(|known| same_category(known, token));
+        if !duplicate {
+            names.push(token.to_string());
+        }
+    }
+    names
+}
+
+/// Combine toggled categories with the comma-separated typed names: the chips
+/// already present keep their order, and the typed names add the normalized
+/// names Save would persist after Enter.
 fn merge_categories(selected: &[String], typed: &str) -> Vec<String> {
     let mut categories = selected.to_vec();
-    categories.extend(
-        typed
-            .split(',')
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_string),
-    );
+    categories.extend(split_typed_categories(selected, typed));
     categories
 }
 
@@ -332,10 +382,99 @@ impl Render for CategoryPicker {
 
 #[cfg(test)]
 mod tests {
-    use super::{creates_category, merge_categories, visible_categories};
+    use std::collections::HashMap;
+
+    use genesis_core::{
+        config::BucketConfig,
+        db::Db,
+        library::{Library, LibraryPaths},
+    };
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+
+    use super::{
+        CategoryPicker, creates_category, merge_categories, split_typed_categories,
+        visible_categories,
+    };
 
     fn names(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// A minimal single-page PDF the import path accepts.
+    fn tiny_pdf(label: &str) -> Vec<u8> {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>",
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", index + 1, object).as_bytes());
+        }
+        let xref_offset = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(label.as_bytes());
+        out
+    }
+
+    /// Build a picker in a headless window with the component globals ready.
+    fn open_picker(
+        cx: &mut TestAppContext,
+        categories: Vec<String>,
+        selected: Vec<String>,
+    ) -> (Entity<CategoryPicker>, &mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        cx.update(crate::theme::init);
+        cx.add_window_view(|window, cx| {
+            CategoryPicker::new(categories, selected, HashMap::new(), window, cx)
+        })
+    }
+
+    /// Type `value` into the picker's field and press Enter.
+    fn type_and_press_enter(
+        picker: &Entity<CategoryPicker>,
+        value: &str,
+        vcx: &mut VisualTestContext,
+    ) {
+        vcx.update(|window, cx| {
+            picker.update(cx, |picker, cx| {
+                picker
+                    .input
+                    .update(cx, |input, cx| input.set_value(value, window, cx));
+                picker.accept_typed(window, cx);
+            });
+        });
+    }
+
+    /// (field text, every chip, selected chips, categories Save persists).
+    fn picker_state(
+        picker: &Entity<CategoryPicker>,
+        vcx: &mut VisualTestContext,
+    ) -> (String, Vec<String>, Vec<String>, Vec<String>) {
+        vcx.update(|_window, cx| {
+            picker.read_with(cx, |picker, cx| {
+                (
+                    picker.input.read(cx).value().to_string(),
+                    picker.categories.clone(),
+                    picker.selected.clone(),
+                    picker.categories_to_save(cx),
+                )
+            })
+        })
     }
 
     #[test]
@@ -349,6 +488,16 @@ mod tests {
             merge_categories(&[], "   "),
             Vec::<String>::new(),
             "empty pieces are dropped"
+        );
+        assert_eq!(
+            split_typed_categories(&selected, "physics, Math, PHYSICS, math"),
+            names(&["Math"]),
+            "names already selected or repeated are dropped ignoring case"
+        );
+        assert_eq!(
+            merge_categories(&names(&["Statistics", "Physics"]), "Math, statistics, Math"),
+            names(&["Statistics", "Physics", "Math"]),
+            "existing chips keep their order and new names keep their typed order"
         );
     }
 
@@ -385,5 +534,184 @@ mod tests {
             "matches ignore case"
         );
         assert!(creates_category(&categories, "Machine Learning"));
+    }
+
+    /// CR-D-57: Enter must commit comma-separated names as separate chips,
+    /// clearing the field, instead of storing one "Physics, Math" chip.
+    #[gpui_kit::test]
+    fn enter_splits_comma_separated_names_into_two_chips(cx: &mut TestAppContext) {
+        let (picker, vcx) = open_picker(cx, Vec::new(), Vec::new());
+        type_and_press_enter(&picker, "Physics, Math", vcx);
+
+        let (field, categories, selected, to_save) = picker_state(&picker, vcx);
+        assert_eq!(field, "", "Enter clears the accepted text");
+        assert_eq!(
+            categories,
+            names(&["Math", "Physics"]),
+            "both names become chips"
+        );
+        assert_eq!(
+            selected,
+            names(&["Physics", "Math"]),
+            "both chips are selected in typed order"
+        );
+        assert_eq!(
+            to_save,
+            names(&["Physics", "Math"]),
+            "Save persists exactly the two chips shown"
+        );
+    }
+
+    /// Existing chips keep their order and a typed repeat of one is skipped
+    /// rather than duplicated or toggled off; the known spelling wins.
+    #[gpui_kit::test]
+    fn enter_keeps_existing_chips_and_skips_repeats(cx: &mut TestAppContext) {
+        let (picker, vcx) = open_picker(
+            cx,
+            names(&["Physics", "Statistics"]),
+            names(&["Statistics"]),
+        );
+        type_and_press_enter(&picker, "physics, Math, statistics, Math", vcx);
+
+        let (field, categories, selected, to_save) = picker_state(&picker, vcx);
+        assert_eq!(field, "");
+        assert_eq!(
+            selected,
+            names(&["Statistics", "Physics", "Math"]),
+            "the existing chip stays first and typed order follows"
+        );
+        assert_eq!(categories, names(&["Math", "Physics", "Statistics"]));
+        assert_eq!(to_save, names(&["Statistics", "Physics", "Math"]));
+    }
+
+    /// CR-D-57: Enter on an empty field does nothing — no empty chip, no
+    /// re-commit of the text already cleared, and nothing to save but the
+    /// chips that are already there.
+    #[gpui_kit::test]
+    fn enter_on_an_empty_field_is_a_no_op(cx: &mut TestAppContext) {
+        let (picker, vcx) = open_picker(cx, names(&["Physics"]), names(&["Physics"]));
+        type_and_press_enter(&picker, "", vcx);
+
+        let (field, categories, selected, to_save) = picker_state(&picker, vcx);
+        assert_eq!(field, "");
+        assert_eq!(categories, names(&["Physics"]));
+        assert_eq!(selected, names(&["Physics"]));
+        assert_eq!(to_save, names(&["Physics"]));
+
+        // The real bug sequence: Enter commits the two names and clears the
+        // field; pressing Enter again must not re-commit anything.
+        let (picker, vcx) = open_picker(cx, Vec::new(), Vec::new());
+        type_and_press_enter(&picker, "Physics, Math", vcx);
+        type_and_press_enter(&picker, "", vcx);
+        let (field, categories, selected, to_save) = picker_state(&picker, vcx);
+        assert_eq!(field, "");
+        assert_eq!(categories, names(&["Math", "Physics"]));
+        assert_eq!(selected, names(&["Physics", "Math"]));
+        assert_eq!(to_save, names(&["Physics", "Math"]));
+    }
+
+    /// Single-name input keeps the suggestion shortcut and already-selected
+    /// chips keep their previous behavior.
+    #[gpui_kit::test]
+    fn single_name_enter_still_picks_a_suggestion_or_creates_a_chip(cx: &mut TestAppContext) {
+        let (picker, vcx) = open_picker(cx, names(&["Physics"]), Vec::new());
+
+        type_and_press_enter(&picker, "Phy", vcx);
+        let (field, _, selected, _) = picker_state(&picker, vcx);
+        assert_eq!(field, "");
+        assert_eq!(selected, names(&["Physics"]), "the best match is selected");
+
+        type_and_press_enter(&picker, "physics", vcx);
+        let (field, _, selected, _) = picker_state(&picker, vcx);
+        assert_eq!(field, "");
+        assert_eq!(
+            selected,
+            names(&["Physics"]),
+            "an already selected chip is not duplicated or toggled off"
+        );
+
+        type_and_press_enter(&picker, "Math", vcx);
+        let (_, categories, selected, _) = picker_state(&picker, vcx);
+        assert_eq!(selected, names(&["Physics", "Math"]));
+        assert_eq!(categories, names(&["Math", "Physics"]));
+    }
+
+    /// The Save-only path and Enter-then-Save produce the same categories.
+    #[gpui_kit::test]
+    fn save_only_and_enter_then_save_agree(cx: &mut TestAppContext) {
+        let save_only = {
+            let (picker, vcx) = open_picker(cx, names(&["Physics"]), names(&["Physics"]));
+            vcx.update(|window, cx| {
+                picker.update(cx, |picker, cx| {
+                    picker
+                        .input
+                        .update(cx, |input, cx| input.set_value("Physics, Math", window, cx));
+                    picker.categories_to_save(cx)
+                })
+            })
+        };
+        assert_eq!(save_only, names(&["Physics", "Math"]));
+
+        let (picker, vcx) = open_picker(cx, names(&["Physics"]), names(&["Physics"]));
+        type_and_press_enter(&picker, "Physics, Math", vcx);
+        let after_enter = picker_state(&picker, vcx).3;
+        assert_eq!(
+            after_enter, save_only,
+            "Save after the Enter path matches the Save-only path"
+        );
+    }
+
+    /// CR-D-57: a document saved after the Enter path stores two separate
+    /// categories, the same ones the Save-only path persists.
+    #[gpui_kit::test]
+    fn saving_after_enter_persists_two_separate_categories(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("library")).unwrap();
+        std::fs::create_dir_all(dir.path().join("covers")).unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let (library, _events) = Library::open(
+            db.clone(),
+            LibraryPaths::new(dir.path().join("library"), dir.path().join("covers")),
+            BucketConfig::default(),
+        )
+        .unwrap();
+        let book_path = dir.path().join("book.pdf");
+        std::fs::write(&book_path, tiny_pdf("book")).unwrap();
+        let book = library.import_file(&book_path).unwrap();
+
+        let entered = {
+            let (picker, vcx) = open_picker(cx, library.categories().unwrap(), Vec::new());
+            type_and_press_enter(&picker, "Physics, Math", vcx);
+            picker_state(&picker, vcx).3
+        };
+        let saved = library.set_categories(&book.id, &entered).unwrap();
+        assert_eq!(saved, names(&["Physics", "Math"]));
+        assert_eq!(
+            db.document_categories(&book.id).unwrap(),
+            names(&["Math", "Physics"]),
+            "the document stores two separate categories after the Enter path"
+        );
+
+        // The Save-only path on a second document stores the same categories.
+        let second_path = dir.path().join("second.pdf");
+        std::fs::write(&second_path, tiny_pdf("second")).unwrap();
+        let second = library.import_file(&second_path).unwrap();
+        let save_only = {
+            let (picker, vcx) = open_picker(cx, library.categories().unwrap(), Vec::new());
+            vcx.update(|window, cx| {
+                picker.update(cx, |picker, cx| {
+                    picker
+                        .input
+                        .update(cx, |input, cx| input.set_value("Physics, Math", window, cx));
+                    picker.categories_to_save(cx)
+                })
+            })
+        };
+        library.set_categories(&second.id, &save_only).unwrap();
+        assert_eq!(
+            db.document_categories(&second.id).unwrap(),
+            db.document_categories(&book.id).unwrap(),
+            "Enter-then-Save and Save-only persist the same categories"
+        );
     }
 }

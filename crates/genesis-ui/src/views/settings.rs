@@ -88,6 +88,7 @@ impl GenesisApp {
             font_family,
             theme_preference,
             auto_update,
+            font_size,
             tab,
         ) = match self.settings.as_ref() {
             Some(settings) => (
@@ -102,6 +103,7 @@ impl GenesisApp {
                 settings.font_family.clone(),
                 settings.theme_preference,
                 settings.auto_update,
+                settings.font.size,
                 settings.tab,
             ),
             None => return div().into_any_element(),
@@ -134,7 +136,6 @@ impl GenesisApp {
             ),
             None => return div().into_any_element(),
         };
-        let font_size = self.font.size;
         let syncing = self.sync_running;
 
         // One button per theme choice, the current one filled in.
