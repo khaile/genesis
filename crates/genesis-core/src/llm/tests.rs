@@ -695,6 +695,7 @@ fn a_progressing_stream_is_not_cut_off_by_an_overall_deadline() {
             passage_offset: 0,
             page_text: "",
         },
+        &CancelToken::new(),
         &mut |delta| streamed.push_str(delta),
         timeouts,
     )
@@ -739,6 +740,7 @@ fn a_silent_stream_fails_with_a_stall_error() {
             passage_offset: 0,
             page_text: "",
         },
+        &CancelToken::new(),
         &mut |delta| streamed.push_str(delta),
         timeouts,
     )
@@ -831,6 +833,7 @@ fn a_stream_that_never_starts_fails_with_a_stall_error() {
             passage_offset: 0,
             page_text: "",
         },
+        &CancelToken::new(),
         &mut |_| {},
         timeouts,
     )
@@ -845,4 +848,169 @@ fn a_stream_that_never_starts_fails_with_a_stall_error() {
         "the error should say the reply never started; error was: {error}"
     );
     server.join().unwrap();
+}
+
+/// Cancelling a stream must stop it at once, even while tokens are still
+/// arriving: the connection is shut down, so the blocked read returns instead
+/// of waiting for the next chunk (or the idle timeout).
+#[test]
+fn a_cancelled_stream_stops_promptly() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = stop.clone();
+    let (endpoint, server) = mock_paced_server("200 OK", "text/event-stream", move |stream| {
+        use std::io::Write as _;
+
+        // Would stream for ~10 s if left alone.
+        for i in 0..100 {
+            if server_stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let event =
+                format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"t{i} \"}}}}]}}\n\n");
+            if stream.write_all(event.as_bytes()).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let config = LlmConfig {
+        endpoint,
+        model: "test-model".into(),
+        ..Default::default()
+    };
+    let cancel = CancelToken::new();
+    let (delta_tx, delta_rx) = std::sync::mpsc::channel::<()>();
+    let worker = {
+        let cancel = cancel.clone();
+        let config = config.clone();
+        std::thread::spawn(move || {
+            explain_streaming_cancellable(
+                &config,
+                ExplainRequest {
+                    document_title: "",
+                    passage: "Hello there",
+                    passage_offset: 0,
+                    page_text: "",
+                },
+                &cancel,
+                &mut |_| {
+                    let _ = delta_tx.send(());
+                },
+            )
+        })
+    };
+
+    // Wait until the answer is actually streaming, then cancel mid-stream.
+    delta_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the first token should arrive");
+    let cancelled_at = std::time::Instant::now();
+    cancel.cancel();
+    let error = worker.join().unwrap().unwrap_err().to_string();
+    let elapsed = cancelled_at.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+
+    assert!(error.contains("cancelled"), "error was: {error}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cancelling should stop the stream at once; it took {elapsed:?}"
+    );
+    assert!(cancel.is_cancelled());
+}
+
+/// Cancelling while the model has not started answering yet (loading the
+/// model, prompt prefill) must also end the request at once: the read is
+/// blocked waiting for the response head, which never arrives.
+#[test]
+fn a_cancelled_request_that_never_got_a_reply_stops_promptly() {
+    // A server that reads the request, reports it, and then stays silent.
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_request(&mut stream);
+        let _ = accepted_tx.send(());
+        // Hold the connection open, silent, until the test is done.
+        let _ = done_rx.recv_timeout(Duration::from_secs(10));
+    });
+    let config = LlmConfig {
+        endpoint: format!("http://{address}/v1"),
+        model: "test-model".into(),
+        ..Default::default()
+    };
+    let cancel = CancelToken::new();
+    let worker = {
+        let cancel = cancel.clone();
+        let config = config.clone();
+        std::thread::spawn(move || {
+            explain_streaming_cancellable(
+                &config,
+                ExplainRequest {
+                    document_title: "",
+                    passage: "Hello there",
+                    passage_offset: 0,
+                    page_text: "",
+                },
+                &cancel,
+                &mut |_| {},
+            )
+        })
+    };
+
+    accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the request should reach the server");
+    let cancelled_at = std::time::Instant::now();
+    cancel.cancel();
+    let error = worker.join().unwrap().unwrap_err().to_string();
+    let elapsed = cancelled_at.elapsed();
+    done_tx.send(()).unwrap();
+    server.join().unwrap();
+
+    assert!(error.contains("cancelled"), "error was: {error}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cancelling should wake the blocked reply wait; it took {elapsed:?}"
+    );
+}
+
+/// A request whose token was cancelled before it started does not reach the
+/// network at all.
+#[test]
+fn an_already_cancelled_request_never_connects() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = LlmConfig {
+        endpoint: format!("http://{address}/v1"),
+        model: "test-model".into(),
+        ..Default::default()
+    };
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let error = explain_streaming_cancellable(
+        &config,
+        ExplainRequest {
+            document_title: "",
+            passage: "Hello there",
+            passage_offset: 0,
+            page_text: "",
+        },
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("cancelled"), "error was: {error}");
+    assert!(
+        listener.accept().is_err(),
+        "a cancelled request must not connect to the model server"
+    );
 }
