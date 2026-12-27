@@ -2,8 +2,8 @@
 
 use super::llm::TestJob;
 use super::{
-    GenesisApp, ModelAdvancedSettings, ModelReasoningSettings, SettingsState, SettingsTab,
-    StatusKind,
+    AppliedSettings, GenesisApp, ModelAdvancedSettings, ModelReasoningSettings, SettingsState,
+    SettingsTab, StatusKind,
 };
 use crate::appearance::ThemePreference;
 use crate::fonts::FontConfig;
@@ -31,11 +31,34 @@ impl GenesisApp {
 
     /// Increase or decrease the interface font size, previewing immediately.
     pub(crate) fn change_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
-        let font = self.font.with_size_offset(delta);
-        if font.size != self.font.size {
-            self.font = font;
-            self.apply_font(cx);
+        let current = self
+            .settings
+            .as_ref()
+            .map_or_else(|| self.font.clone(), |settings| settings.font.clone());
+        let font = current.with_size_offset(delta);
+        if font.size != current.size {
+            self.preview_font(font, cx);
         }
+    }
+
+    /// Show the form's font edit on the running UI now, keeping the draft in
+    /// `SettingsState::font` so a failed save can revert the applied font
+    /// without losing the user's choice.
+    fn preview_font(&mut self, font: FontConfig, cx: &mut Context<Self>) {
+        if let Some(settings) = self.settings.as_mut() {
+            settings.font = font.clone();
+        }
+        self.font = font;
+        self.apply_font(cx);
+    }
+
+    /// Record a font family picked in the Settings form and preview it.
+    fn preview_font_family(&mut self, family: SharedString, cx: &mut Context<Self>) {
+        let current = self
+            .settings
+            .as_ref()
+            .map_or_else(|| self.font.clone(), |settings| settings.font.clone());
+        self.preview_font(FontConfig { family, ..current }, cx);
     }
 
     /// Preview a theme choice immediately, before it is saved.
@@ -92,8 +115,7 @@ impl GenesisApp {
             &font_family,
             |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
                 if let SelectEvent::Confirm(Some(family)) = event {
-                    this.font.family = family.clone();
-                    this.apply_font(cx);
+                    this.preview_font_family(family.clone(), cx);
                 }
             },
         );
@@ -133,6 +155,7 @@ impl GenesisApp {
             }),
             auto_sync: config.auto_sync,
             use_mount: config.mount,
+            font: self.font.clone(),
             font_family,
             _font_family_subscription,
             theme_preference: self.theme_preference,
@@ -207,31 +230,56 @@ impl GenesisApp {
         if self.settings.is_none() {
             return;
         }
-        let saved = FontConfig::load(&self.prefs).unwrap_or_default();
-        if saved != self.font {
-            self.font = saved;
-            self.apply_font(cx);
-        }
-        let saved_theme = ThemePreference::load(&self.prefs);
-        if saved_theme != self.theme_preference {
-            self.theme_preference = saved_theme;
-            theme::set_mode(saved_theme.mode(window.appearance()), cx);
-        }
-        // Sync now points the library at the form's values while the modal is
-        // open; closing without saving returns it to the settings in effect
-        // (stored settings plus environment overrides). Test connection never
-        // applies the form, so it has nothing to undo.
-        let saved_bucket = BucketConfig::load(&self.prefs).unwrap_or_default();
-        let previewed_bucket =
-            self.collect_bucket_config(cx) != saved_bucket || self.bucket_config != saved_bucket;
-        self.bucket_config = saved_bucket.clone();
-        if previewed_bucket {
-            self.library.configure(saved_bucket);
-            self.reload_library();
-        }
-        self.refresh_page_tone(window, cx);
+        // Closing discards unsaved edits: put back exactly what is in the
+        // store, never a previewed value or anything a failed save left
+        // half-applied.
+        self.reload_persisted_settings(window, cx);
         self.settings = None;
         self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Make the running app match the persisted store.
+    ///
+    /// Reads the same values [`GenesisApp::new`] loads at startup — bucket
+    /// connection (with environment overrides), interface font, theme, and
+    /// auto-update — and publishes them: the font and theme go back onto the
+    /// theme, the bucket back onto the library, and the page tone is refreshed.
+    /// The Settings form is deliberately left alone: a failed save keeps the
+    /// user's edits there for a retry. Assistant settings are not cached — each
+    /// explanation or connection test reads `LlmConfig` from preferences — so
+    /// they already follow the store.
+    pub(crate) fn reload_persisted_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = AppliedSettings::load(&self.prefs);
+        // Sync points the library at the form's values while the modal is
+        // open; restoring the stored bucket returns it to the settings in
+        // effect (stored settings plus environment overrides).
+        let bucket_previewed = self.collect_bucket_config(cx) != saved.bucket_config
+            || self.bucket_config != saved.bucket_config;
+        self.bucket_config = saved.bucket_config.clone();
+        if bucket_previewed {
+            self.library.configure(saved.bucket_config);
+            self.reload_library();
+        }
+
+        let font_changed = saved.font != self.font;
+        self.font = saved.font;
+        let theme_changed = saved.theme_preference != self.theme_preference;
+        self.theme_preference = saved.theme_preference;
+        if theme_changed {
+            theme::set_mode(saved.theme_preference.mode(window.appearance()), cx);
+        }
+        if font_changed || theme_changed {
+            // Loading a mode's theme can replace the fonts; put the saved ones
+            // back after the mode switch.
+            self.apply_font(cx);
+        }
+        self.auto_update = saved.auto_update;
+        self.refresh_page_tone(window, cx);
         cx.notify();
     }
 
@@ -363,30 +411,38 @@ impl GenesisApp {
             .as_ref()
             .map(|settings| settings.auto_update)
             .unwrap_or(self.auto_update);
+        // Persist the form's edits, not the applied preview fields: a failed
+        // save puts the applied font/theme back without losing what the user
+        // chose in the form.
+        let font = self
+            .settings
+            .as_ref()
+            .map_or_else(|| self.font.clone(), |settings| settings.font.clone());
+        let theme_preference = self
+            .settings
+            .as_ref()
+            .map_or(self.theme_preference, |settings| settings.theme_preference);
         let result = save_settings_values(
             &self.prefs,
             &config,
-            &self.font,
-            self.theme_preference,
+            &font,
+            theme_preference,
             &llm,
             auto_update,
         );
         match result {
             Ok(()) => {
-                // Environment overrides still apply at runtime after a save.
-                self.bucket_config = BucketConfig::load(&self.prefs).unwrap_or(config);
-                self.font = FontConfig::load(&self.prefs).unwrap_or_default();
-                self.auto_update = auto_update;
-                if auto_update {
+                // Every write landed: publish the committed store to the
+                // running app (environment overrides still apply at runtime).
+                // This also undoes any Settings preview and reloads the library
+                // when the bucket scope changed.
+                self.reload_persisted_settings(window, cx);
+                if self.auto_update {
                     // A fresh check so an update is picked up right away
                     // (no-op while one is already running).
                     self.update
                         .update(cx, |update, cx| update.check(CheckNotice::Silent, true, cx));
                 }
-                self.library.configure(self.bucket_config.clone());
-                // The bucket scope may have changed: re-read the database and
-                // rebuild the library list (rows, covers, page).
-                self.reload_library();
                 // Close the modal back onto the page underneath (reader or
                 // library). The saved assistant settings apply to the next
                 // explanation, which re-reads them from preferences.
@@ -397,6 +453,11 @@ impl GenesisApp {
                 Ok(())
             }
             Err(error) => {
+                // Undo any Settings preview (font, theme, synced bucket) so the
+                // running app matches what the store actually committed. The
+                // form keeps the user's unsaved edits so they can fix the
+                // problem and retry.
+                self.reload_persisted_settings(window, cx);
                 let message: SharedString =
                     t!("status.settings_save_failed", error = error.to_string())
                         .into_owned()
