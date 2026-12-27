@@ -294,6 +294,26 @@ impl GenesisApp {
                     self.jump_to_page(page, window, cx);
                 }
             }
+            RenderOutcome::SearchFailed {
+                doc_id,
+                generation,
+                search_id,
+                message,
+            } => {
+                tracing::debug!(%doc_id, generation, search_id, %message, "PDF search failed");
+                // Settle the find indicator for the request that failed, so a
+                // stale failure cannot stop a newer search. The reader itself
+                // stays as it was: a failed search says nothing new about the
+                // document or its page.
+                if let Some(reader) = self.reader.as_mut()
+                    && reader.document.id == doc_id
+                    && reader.generation == generation
+                    && let Some(find) = reader.find.as_mut()
+                    && find.search_id == search_id
+                {
+                    find.searching = false;
+                }
+            }
             RenderOutcome::Failed {
                 doc_id,
                 generation,

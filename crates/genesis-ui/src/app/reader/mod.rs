@@ -10,6 +10,11 @@ mod rendering;
 mod selection;
 mod sidebar;
 
+/// Regression suite for CR-D-55: a search on a document that failed to open
+/// must settle the find indicator instead of searching forever.
+#[cfg(test)]
+mod find_tests;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
