@@ -818,23 +818,17 @@ impl GenesisApp {
         let app = cx.entity();
 
         let enter_picker = picker.clone();
-        let enter_document = document.clone();
         cx.subscribe_in(
             &input,
             window,
-            move |this, _input, event: &InputEvent, window, cx| {
+            move |_this, _input, event: &InputEvent, window, cx| {
                 if !matches!(event, InputEvent::PressEnter { .. }) {
                     return;
                 }
-                // Enter takes the best suggestion (or creates the typed name)
-                // while there is something to add; on an empty field it saves.
-                let accepted =
-                    enter_picker.update(cx, |picker, cx| picker.accept_typed(window, cx));
-                if !accepted {
-                    let categories = enter_picker.read(cx).categories_to_save(cx);
-                    this.categorize_document_now(&enter_document, &categories, cx);
-                    window.close_dialog(cx);
-                }
+                // Enter commits the typed names into chips (splitting on
+                // commas exactly like Save) and clears the field; an empty
+                // field is a no-op, so saving stays an explicit Save/OK.
+                enter_picker.update(cx, |picker, cx| picker.accept_typed(window, cx));
             },
         )
         .detach();
@@ -1196,7 +1190,156 @@ fn gallery_page_size(width: f32, height: f32) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use genesis_core::{
+        config::BucketConfig,
+        db::Db,
+        library::{Library, LibraryPaths},
+        preferences::Preferences,
+    };
+    use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, test::TestWindowExt};
+
     use super::{GALLERY_GAP, gallery_metrics, gallery_page_size};
+    use crate::app::{AppServices, BuildInfo, GenesisApp};
+
+    /// A minimal single-page PDF the import path accepts.
+    fn tiny_pdf(label: &str) -> Vec<u8> {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>",
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", index + 1, object).as_bytes());
+        }
+        let xref_offset = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(label.as_bytes());
+        out
+    }
+
+    /// Build the real app in a headless window wrapped in its Base Root so
+    /// dialogs open, over a library that holds one imported document.
+    fn open_app_with_book(
+        cx: &mut TestAppContext,
+        dir: &Path,
+    ) -> (Entity<GenesisApp>, Db, String, AnyWindowHandle) {
+        cx.update(gpui_kit::init);
+        cx.update(crate::theme::init);
+        let db = Db::open_in_memory().unwrap();
+        let prefs = Preferences::new(db.clone());
+        let (library, library_events) = Library::open(
+            db.clone(),
+            LibraryPaths::new(dir.join("library"), dir.join("covers")),
+            BucketConfig::default(),
+        )
+        .unwrap();
+        let book_path = dir.join("book.pdf");
+        std::fs::write(&book_path, tiny_pdf("book")).unwrap();
+        let book = library.import_file(&book_path).unwrap();
+
+        let (_open_tx, open_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app_slot = None;
+        let window = cx.add_window(|window, cx| {
+            let app = cx.new(|cx| {
+                GenesisApp::new(
+                    AppServices {
+                        library,
+                        prefs,
+                        library_events,
+                        build: BuildInfo {
+                            version: "test",
+                            commit: "test",
+                        },
+                    },
+                    None,
+                    open_rx,
+                    window,
+                    cx,
+                )
+            });
+            app_slot = Some(app.clone());
+            gpui_kit::base::Root::new(app, window, cx)
+        });
+        let app = app_slot.take().unwrap();
+        (app, db, book.id, window.into())
+    }
+
+    /// Open the real Categorize dialog in `window`.
+    fn open_categorize_dialog(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        app: &Entity<GenesisApp>,
+        document_id: &str,
+    ) {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |app, cx| {
+                app.confirm_categorize_document(document_id.to_string(), window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    /// CR-D-57: Enter on comma-separated names splits them into chips exactly
+    /// like Save; an empty-field Enter is a no-op; Save persists both names.
+    #[gpui_kit::test]
+    fn categorize_dialog_enter_splits_comma_separated_names(cx: &mut TestAppContext) {
+        // The app's thumbnail worker is a real thread whose channel wakeups
+        // are cross-thread; let the test scheduler tolerate them.
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("library")).unwrap();
+        std::fs::create_dir_all(dir.path().join("covers")).unwrap();
+        let (app, db, document_id, window) = open_app_with_book(cx, dir.path());
+        open_categorize_dialog(cx, window, &app, &document_id);
+
+        cx.update_window(window, |_, window, cx| {
+            window.input("Physics, Math", cx);
+            window.press("enter", cx);
+            app.update(cx, |app, _| {
+                assert!(
+                    app.status.is_none(),
+                    "Enter commits chips and must not confirm the dialog"
+                );
+            });
+            // The field is cleared; Enter again must be a no-op.
+            window.press("enter", cx);
+            app.update(cx, |app, _| {
+                assert!(
+                    app.status.is_none(),
+                    "Enter on the empty field must not confirm the dialog"
+                );
+            });
+            // Save is explicit and persists the two chips shown.
+            window.click("categorize-save", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        assert_eq!(
+            db.document_categories(&document_id).unwrap(),
+            vec!["Math".to_string(), "Physics".to_string()],
+            "saved document stores two separate categories"
+        );
+    }
 
     #[test]
     fn gallery_page_grows_with_the_window() {
