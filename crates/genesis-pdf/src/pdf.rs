@@ -281,7 +281,8 @@ impl PdfRenderer {
         (Self { tx: command_tx }, PdfEvents { rx: event_rx })
     }
 
-    /// Load a document and report its shape via `Loaded`.
+    /// Load a document from its current file, replacing any previously loaded
+    /// one, and report its shape via `Loaded`.
     pub fn open(&self, doc_id: &str, path: PathBuf, generation: u64) {
         let _ = self.tx.send(Command::Open {
             doc_id: doc_id.to_string(),
@@ -381,16 +382,11 @@ fn worker_loop(
                 generation,
             } => {
                 wanted = None;
-                if let Some(doc) = current.as_ref().filter(|doc| doc.doc_id == doc_id) {
-                    let _ = events.send(RenderOutcome::Loaded {
-                        doc_id,
-                        generation,
-                        page_count: doc.page_count(),
-                        toc: doc.toc.clone(),
-                        aspects: doc.aspects(),
-                    });
-                    continue;
-                }
+                // Always read the file again: the document at `path` may have
+                // changed since it was last loaded (a mounted bucket object
+                // refreshed in place, or a PDF repaired on disk), so replaying
+                // an existing parse under the same id would serve stale pages,
+                // text, and outline.
                 current = None;
                 let immutable = library_dir
                     .as_deref()
