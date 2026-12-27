@@ -65,7 +65,11 @@ impl GenesisApp {
             find.query = query;
             find.matches.clear();
             find.current = None;
-            find.search_id += 1;
+            // The id comes from the app-wide sequence, not from the find bar:
+            // a reopened find bar starts a fresh id range, so it can never
+            // mistake a chunk from the closed session for its own.
+            self.find_sequence += 1;
+            find.search_id = self.find_sequence;
             find.searching = !find.query.is_empty();
             if find.searching {
                 Some((
@@ -153,3 +157,6 @@ impl GenesisApp {
         jump
     }
 }
+
+#[cfg(test)]
+mod tests;
