@@ -19,7 +19,7 @@ use gpui_kit::{
 use rust_i18n::t;
 
 use crate::{
-    app::{GenesisApp, StatusKind},
+    app::{GenesisApp, StatusKind, ToastAction},
     components::{button, icon_button},
     theme,
     update::UpdateAction,
@@ -72,7 +72,7 @@ impl GenesisApp {
         let toast = self.toast.as_ref()?;
         let updating = self.update.read(cx).is_updating();
         let progress = self.update.read(cx).progress_percent();
-        let action = toast.action;
+        let action = toast.action.clone();
 
         let card = div()
             // Keep clicks inside the toast from reaching controls painted
@@ -177,20 +177,25 @@ impl GenesisApp {
             StatusKind::Success => (IconName::CircleCheck, theme::success().into()),
             StatusKind::Error => (IconName::CircleX, theme::danger().into()),
         };
-        let action_button = action.map(|action| {
-            let (icon, label) = match action {
+        let action_button = action.clone().map(|action| {
+            let (icon, label) = match &action {
                 // Installing means downloading the new binary and applying
                 // it in place, so the button reads "Update".
-                UpdateAction::Install => (IconName::ArrowDown, t!("update.update_now")),
-                UpdateAction::Restart => (IconName::RefreshCw, t!("update.restart_now")),
+                ToastAction::Update(UpdateAction::Install) => {
+                    (IconName::ArrowDown, t!("update.update_now"))
+                }
+                ToastAction::Update(UpdateAction::Restart) => {
+                    (IconName::RefreshCw, t!("update.restart_now"))
+                }
+                ToastAction::OpenDocument(_) => (IconName::ArrowRight, t!("toast.open")),
             };
 
             button("toast-action")
                 .primary()
                 .icon(icon)
                 .label(label.into_owned())
-                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.handle_toast_action(action, cx);
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.handle_toast_action(action.clone(), window, cx);
                 }))
         });
         let dismiss = action.map(|_| {

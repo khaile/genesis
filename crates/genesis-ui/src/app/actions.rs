@@ -3,8 +3,8 @@
 use super::{
     About, BackToLibrary, CheckForUpdates, CopySelection, ExplainSelection, Find, FirstPage,
     GenesisApp, LastPage, NextPage, OpenFile, OpenSettings, PrevPage, Quit, ScrollDown, ScrollUp,
-    SettingsTab, SidebarTab, StatusKind, SyncNow, ToggleBookmark, ToggleBookmarksPanel,
-    ToggleContentsPanel, ToggleFullscreen, Undo, ZoomIn, ZoomOut, ZoomReset,
+    SettingsTab, SidebarTab, StatusKind, SyncNow, ToastAction, ToggleBookmark,
+    ToggleBookmarksPanel, ToggleContentsPanel, ToggleFullscreen, Undo, ZoomIn, ZoomOut, ZoomReset,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -191,12 +191,23 @@ impl GenesisApp {
         });
     }
 
-    /// The button on an update toast: install the available update or restart
-    /// into the installed one.
-    pub(crate) fn handle_toast_action(&mut self, action: UpdateAction, cx: &mut Context<Self>) {
+    /// The button on a toast: continue the update flow, or open a document
+    /// whose import finished while the user was somewhere else.
+    pub(crate) fn handle_toast_action(
+        &mut self,
+        action: ToastAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
-            UpdateAction::Install => self.update.update(cx, |update, cx| update.install(cx)),
-            UpdateAction::Restart => self.update.update(cx, |update, cx| update.restart(cx)),
+            ToastAction::Update(action) => match action {
+                UpdateAction::Install => self.update.update(cx, |update, cx| update.install(cx)),
+                UpdateAction::Restart => self.update.update(cx, |update, cx| update.restart(cx)),
+            },
+            ToastAction::OpenDocument(document) => {
+                self.dismiss_toast(cx);
+                self.open_document(document, window, cx);
+            }
         }
     }
 

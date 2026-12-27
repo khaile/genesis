@@ -293,3 +293,6 @@ update:
   restart_now: "Restart now"
   finishing_before_quit: "Finishing the update before quitting…"
   dismiss: "Dismiss"
+toast:
+  import_ready: "“%{title}” is ready to read."
+  open: "Open"

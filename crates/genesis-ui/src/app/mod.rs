@@ -183,6 +183,15 @@ pub(crate) struct Status {
     pub kind: StatusKind,
 }
 
+/// An action button shown on a toast.
+#[derive(Clone, Debug)]
+pub(crate) enum ToastAction {
+    /// Continue the update flow.
+    Update(UpdateAction),
+    /// Open an imported document the user did not wait for.
+    OpenDocument(Document),
+}
+
 /// A transient message shown in the bottom-right corner of the window.
 #[derive(Clone, Debug)]
 pub(crate) struct Toast {
@@ -190,9 +199,10 @@ pub(crate) struct Toast {
     pub message: SharedString,
     /// Tone of the message.
     pub kind: StatusKind,
-    /// An optional button that continues the update flow. Toasts with an
-    /// action stay until the user acts or dismisses them.
-    pub action: Option<UpdateAction>,
+    /// An optional button that continues the update flow or opens a document
+    /// that finished importing. Toasts with an action stay until the user
+    /// acts or dismisses them.
+    pub action: Option<ToastAction>,
 }
 
 /// In-document find: query, results, and which match is active.
@@ -556,7 +566,7 @@ impl GenesisApp {
                 kind,
                 action,
             } => {
-                this.show_toast(message.clone(), *kind, *action, cx);
+                this.show_toast(message.clone(), *kind, action.map(ToastAction::Update), cx);
             }
         })
         .detach();
@@ -791,16 +801,17 @@ impl GenesisApp {
         &mut self,
         message: impl Into<SharedString>,
         kind: StatusKind,
-        action: Option<UpdateAction>,
+        action: Option<ToastAction>,
         cx: &mut Context<Self>,
     ) {
+        let actionable = action.is_some();
         self.toast = Some(Toast {
             message: message.into(),
             kind,
             action,
         });
         self.toast_sequence += 1;
-        if action.is_some() {
+        if actionable {
             cx.notify();
             return;
         }
