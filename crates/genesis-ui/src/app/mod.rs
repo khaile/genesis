@@ -211,7 +211,8 @@ pub(crate) struct FindState {
     pub query: String,
     pub matches: Vec<SearchMatch>,
     pub current: Option<usize>,
-    /// Bumped whenever the query changes; older worker results are ignored.
+    /// Id of the current search, from the app-wide sequence; older worker
+    /// results are ignored.
     pub search_id: u64,
     pub searching: bool,
 }
@@ -521,6 +522,8 @@ pub struct GenesisApp {
     generation: u64,
     /// Bumped per explain request so late answers are dropped.
     explain_sequence: u64,
+    /// Bumped per find request so chunks from a closed find bar are dropped.
+    find_sequence: u64,
     /// Bumped per connection test so late answers are dropped.
     llm_test_sequence: u64,
     status_sequence: u64,
@@ -654,6 +657,7 @@ impl GenesisApp {
             focus_handle: cx.focus_handle(),
             generation: 0,
             explain_sequence: 0,
+            find_sequence: 0,
             llm_test_sequence: 0,
             status_sequence: 0,
             toast_sequence: 0,
