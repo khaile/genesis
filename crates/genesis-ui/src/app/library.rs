@@ -794,6 +794,9 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod dialog_tests;
+
 /// Import-completion gating across the store state and every global entry
 /// point (⌘O picker, drag-and-drop, OS "Open With"). Regression suite for
 /// CR-D-48: a slow import finishing in the background must not steal the

@@ -13,7 +13,7 @@ use gpui_kit::{
     assets::IconName,
     component::{
         Icon, Sizable as _,
-        input::{Input, InputState},
+        input::{Enter, Input, InputState},
     },
     div,
     prelude::*,
@@ -137,6 +137,16 @@ impl CategoryPicker {
             }
         };
         self.selected.push(name);
+    }
+
+    /// Enter in the field commits the typed text as a chip and stops there.
+    ///
+    /// A single-line input propagates Enter so an enclosing form can submit
+    /// on it. Taking the action here — without propagating — keeps it from
+    /// the dialog's Confirm shortcut, so Enter adds a chip and leaves the
+    /// dialog open for the next entry.
+    fn accept_enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        self.accept_typed(window, cx);
     }
 
     /// Toggle a category, creating it when the typed name is new. Picking a
@@ -352,6 +362,9 @@ impl Render for CategoryPicker {
             .flex()
             .flex_col()
             .gap_2()
+            // Enter commits the typed text instead of reaching the dialog's
+            // Confirm shortcut; see [`Self::accept_enter`].
+            .on_action(cx.listener(Self::accept_enter))
             .child(Input::new(&self.input))
             .when(typed, |this| {
                 this.child(self.render_suggestions(&query, cx))

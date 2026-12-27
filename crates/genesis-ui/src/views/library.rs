@@ -817,22 +817,6 @@ impl GenesisApp {
         let initial_focus = Cell::new(true);
         let app = cx.entity();
 
-        let enter_picker = picker.clone();
-        cx.subscribe_in(
-            &input,
-            window,
-            move |_this, _input, event: &InputEvent, window, cx| {
-                if !matches!(event, InputEvent::PressEnter { .. }) {
-                    return;
-                }
-                // Enter commits the typed names into chips (splitting on
-                // commas exactly like Save) and clears the field; an empty
-                // field is a no-op, so saving stays an explicit Save/OK.
-                enter_picker.update(cx, |picker, cx| picker.accept_typed(window, cx));
-            },
-        )
-        .detach();
-
         window.open_dialog(cx, move |dialog, window, cx| {
             if initial_focus.replace(false) {
                 input.focus_handle(cx).focus(window, cx);
