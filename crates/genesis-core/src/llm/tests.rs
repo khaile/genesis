@@ -239,6 +239,19 @@ fn mock_paced_server(
     (format!("http://{address}/v1"), handle)
 }
 
+/// Accept one request and then stay silent: the response head never arrives
+/// before the connection is closed.
+fn mock_silent_server(duration: Duration) -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_request(&mut stream);
+        std::thread::sleep(duration);
+    });
+    (format!("http://{address}/v1"), handle)
+}
+
 #[test]
 fn explain_posts_the_passage_and_reads_the_answer() {
     let (endpoint, server) = mock_server(
@@ -791,6 +804,45 @@ fn a_non_streaming_request_keeps_its_overall_deadline() {
     assert!(
         error.contains("timeout"),
         "the overall deadline should still fire for a non-streaming request; error was: {error}"
+    );
+    server.join().unwrap();
+}
+
+/// A server that accepts the streaming request but never sends the response
+/// head is a stalled stream too: the idle timeout still fires, and the error
+/// names the stall instead of a generic transport failure.
+#[test]
+fn a_stream_that_never_starts_fails_with_a_stall_error() {
+    let (endpoint, server) = mock_silent_server(Duration::from_millis(1500));
+    let config = LlmConfig {
+        endpoint,
+        model: "test-model".into(),
+        ..Default::default()
+    };
+    let timeouts = RequestTimeouts {
+        global: REQUEST_TIMEOUT,
+        stream_idle: Duration::from_millis(500),
+    };
+    let error = explain_streaming_with_timeouts(
+        &config,
+        ExplainRequest {
+            document_title: "",
+            passage: "Hello there",
+            passage_offset: 0,
+            page_text: "",
+        },
+        &mut |_| {},
+        timeouts,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("stream stalled"),
+        "expected the stall to be named; error was: {error}"
+    );
+    assert!(
+        error.contains("before any reply arrived"),
+        "the error should say the reply never started; error was: {error}"
     );
     server.join().unwrap();
 }

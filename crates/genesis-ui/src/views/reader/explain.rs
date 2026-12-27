@@ -6,7 +6,7 @@ use gpui_kit::{
     component::{
         Icon, Sizable as _,
         alert::Alert,
-        button::ButtonVariants as _,
+        button::{Button, ButtonVariants as _},
         scroll::ScrollableElement as _,
         spinner::Spinner,
         text::{TextViewStyle, markdown},
@@ -35,6 +35,9 @@ impl GenesisApp {
         /// Room needed before the card goes below the passage.
         const MIN_ROOM: f32 = 150.0;
         const GAP: f32 = 8.0;
+        /// Room the interrupted-answer notice, error line and retry button
+        /// need when the partial answer stays on screen above them.
+        const NOTICE_ROOM: f32 = 120.0;
 
         let ExplainState {
             text,
@@ -61,7 +64,13 @@ impl GenesisApp {
             space_above
         };
         // Room for the answer once the header and the quoted passage are in.
-        let answer_height = (available - 116.0).clamp(80.0, 256.0);
+        // An interrupted answer also keeps room for its notice and retry.
+        let notice_room = if matches!(&status, ExplainStatus::Incomplete { .. }) {
+            NOTICE_ROOM
+        } else {
+            0.0
+        };
+        let answer_height = (available - 116.0 - notice_room).clamp(80.0, 256.0);
 
         let header = div()
             .flex()
@@ -121,33 +130,30 @@ impl GenesisApp {
                         .text_color(theme::muted())
                         .child(t!("reader.explaining")),
                 ),
-            ExplainStatus::Done(answer) => div().child(
-                div()
-                    .id(format!("explain-answer-{request_id}"))
-                    .max_h(px(answer_height))
-                    .overflow_y_scrollbar()
-                    .p(px(8.))
-                    .child(
-                        markdown(answer)
-                            .style(TextViewStyle::default().paragraph_gap(theme::rem(6.)))
-                            .text_size(theme::rem(13.))
-                            .text_color(theme::ink())
-                            .selectable(true),
-                    ),
-            ),
+            ExplainStatus::Done(answer) => answer_view(request_id, &answer, answer_height),
+            ExplainStatus::Incomplete { answer, error } => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(answer_view(request_id, &answer, answer_height))
+                .child(Alert::warning(
+                    "explain-interrupted",
+                    interrupted_notice(&error),
+                ))
+                .child(
+                    div()
+                        .text_size(theme::rem(11.))
+                        .line_height(theme::rem(16.))
+                        .text_color(theme::muted())
+                        .child(error),
+                )
+                .child(retry_button(cx)),
             ExplainStatus::Error(error) => div()
                 .flex()
                 .flex_col()
                 .gap_2()
                 .child(Alert::error("explain-error", error))
-                .child(
-                    button("explain-retry")
-                        .icon(IconName::RefreshCw)
-                        .label(t!("common.try_again"))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                            this.retry_explanation(cx);
-                        })),
-                ),
+                .child(retry_button(cx)),
         };
 
         let mut card = div().absolute().left(px(left)).w(px(width));
@@ -172,5 +178,87 @@ impl GenesisApp {
             .child(header)
             .child(quote)
             .child(answer)
+    }
+}
+
+/// The answer text, scrollable and selectable. Shared by complete and
+/// interrupted answers so partial text stays visible and copyable.
+fn answer_view(request_id: u64, answer: &str, height: f32) -> Div {
+    div().child(
+        div()
+            .id(format!("explain-answer-{request_id}"))
+            .max_h(px(height))
+            .overflow_y_scrollbar()
+            .p(px(8.))
+            .child(
+                markdown(answer.to_string())
+                    .style(TextViewStyle::default().paragraph_gap(theme::rem(6.)))
+                    .text_size(theme::rem(13.))
+                    .text_color(theme::ink())
+                    .selectable(true),
+            ),
+    )
+}
+
+/// The retry control shared by the error and interrupted-answer states.
+fn retry_button(cx: &mut Context<GenesisApp>) -> Button {
+    button("explain-retry")
+        .icon(IconName::RefreshCw)
+        .label(t!("common.try_again"))
+        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+            this.retry_explanation(cx);
+        }))
+}
+
+/// Whether an error means the model stopped sending data (an idle timeout or
+/// a stalled stream) rather than failing outright.
+fn is_stall_error(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "stall",
+        "idle",
+        "timed out",
+        "timeout",
+        "stopped responding",
+    ]
+    .iter()
+    .any(|needle| error.contains(*needle))
+}
+
+/// The notice shown under an interrupted answer: why the stream stopped and
+/// that what is shown may be incomplete.
+fn interrupted_notice(error: &str) -> String {
+    if is_stall_error(error) {
+        t!("reader.explain_stalled").into_owned()
+    } else {
+        t!("reader.explain_interrupted").into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{interrupted_notice, is_stall_error};
+
+    #[test]
+    fn a_stalled_stream_is_named_in_the_notice() {
+        crate::i18n::apply(crate::i18n::Locale::En);
+        assert!(is_stall_error(
+            "could not read the model's reply: the stream stalled for 90 seconds"
+        ));
+        assert!(is_stall_error(
+            "could not read the model's reply: operation timed out"
+        ));
+        assert_ne!(
+            interrupted_notice("the stream stalled"),
+            interrupted_notice("the model's reply was cut off before the stream finished")
+        );
+        assert_eq!(
+            interrupted_notice("the stream stalled"),
+            "The model stopped responding — this answer may be incomplete."
+        );
+        assert_eq!(
+            interrupted_notice("the model's reply was cut off before the stream finished"),
+            "The response was interrupted — this answer may be incomplete."
+        );
     }
 }

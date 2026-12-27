@@ -98,6 +98,16 @@ impl LlmWorker {
                 )
                 .map_err(|error| format!("{error:#}"));
 
+                // Flush tokens still held for coalescing before the terminal
+                // event: when the stream failed they are the only copy of
+                // that tail, and on success the final answer replaces them.
+                if !pending.is_empty() {
+                    let _ = event_tx.send(LlmEvent::ExplainDelta {
+                        request_id,
+                        text: std::mem::take(&mut pending),
+                    });
+                }
+
                 let _ = event_tx.send(LlmEvent::Explained { request_id, result });
             }
         });
@@ -192,10 +202,8 @@ impl GenesisApp {
                     return;
                 };
 
-                match &mut explain.status {
-                    ExplainStatus::Done(answer) => answer.push_str(&text),
-                    status @ ExplainStatus::Loading => *status = ExplainStatus::Done(text),
-                    ExplainStatus::Error(_) => return,
+                if !explain.status.push_delta(text) {
+                    return;
                 }
 
                 cx.notify();
@@ -210,10 +218,10 @@ impl GenesisApp {
                 else {
                     return;
                 };
-                explain.status = match result {
-                    Ok(answer) => ExplainStatus::Done(answer),
-                    Err(error) => ExplainStatus::Error(error),
-                };
+                match result {
+                    Ok(answer) => explain.status = ExplainStatus::Done(answer),
+                    Err(error) => explain.status.fail(error),
+                }
                 cx.notify();
             }
 
@@ -264,17 +272,4 @@ impl GenesisApp {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::lists_model;
-
-    #[test]
-    fn a_bare_model_name_matches_ollama_tagged_ids() {
-        let models = vec!["llama3.2:latest".to_string(), "qwen2.5:7b".to_string()];
-        assert!(lists_model(&models, "llama3.2"));
-        assert!(lists_model(&models, "llama3.2:latest"));
-        assert!(lists_model(&models, "qwen2.5:7b"));
-        assert!(!lists_model(&models, "llama3.3"));
-        assert!(!lists_model(&models, "qwen2"));
-        assert!(!lists_model(&models, "llama3.2:7b"));
-    }
-}
+mod tests;
