@@ -2345,3 +2345,405 @@ fn cr_d_21_unsupported_swap_kills_leave_the_previous_bundle_installed() {
         let _ = fs::remove_dir_all(&fixture.root);
     }
 }
+
+// ---------------------------------------------------------------------------
+// CR-D-25: an install interrupted by a force quit, crash, or SIGKILL must not
+// leak its temp workspace or staged app copy. The next start, and the next
+// install, sweep artifacts left by a process that died before its destructors
+// ran.
+// ---------------------------------------------------------------------------
+
+/// Suffix shaped like the `{pid}-{nanos}-{counter}` staging names, unique per
+/// call within this process.
+fn unique_test_suffix() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}-0", std::process::id())
+}
+
+/// Path for a temp workspace directory that does not exist yet.
+fn temp_workspace_path(pid: u32) -> PathBuf {
+    let mut nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    loop {
+        let path = std::env::temp_dir().join(format!("{}-update-{pid}-{nanos}", brand::NAME));
+        if !path.exists() {
+            return path;
+        }
+        nanos += 1;
+    }
+}
+
+/// A pid that is guaranteed not to name a running process: spawn a short-lived
+/// child and reap it so the kernel is done with the number.
+#[cfg(unix)]
+fn dead_pid() -> u32 {
+    let mut child = std::process::Command::new("true")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn a short-lived process");
+    let pid = child.id();
+    child.wait().expect("reap the short-lived process");
+    pid
+}
+
+#[cfg(unix)]
+#[test]
+fn cr_d_25_a_workspace_from_a_dead_process_is_swept() {
+    let path = temp_workspace_path(dead_pid());
+    fs::create_dir_all(path.join("extracted")).unwrap();
+    fs::write(path.join("archive.zip"), vec![0u8; 4096]).unwrap();
+    fs::write(path.join("extracted/genesis"), b"payload").unwrap();
+
+    sweep_stale_temp_workspaces();
+
+    assert!(
+        !path.exists(),
+        "an abandoned workspace must be swept: {}",
+        path.display()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cr_d_25_creating_a_workspace_sweeps_abandoned_ones_first() {
+    let stale = temp_workspace_path(dead_pid());
+    fs::create_dir_all(stale.join("extracted")).unwrap();
+    fs::write(stale.join("archive.zip"), b"downloaded").unwrap();
+
+    let workspace = TempWorkspace::new().unwrap();
+
+    assert!(
+        !stale.exists(),
+        "starting an install must sweep earlier abandoned workspaces"
+    );
+    assert!(workspace.path.exists());
+    assert!(
+        workspace.path.join(".lock").exists(),
+        "a live workspace holds an owner lock"
+    );
+    let fresh = workspace.path.clone();
+    drop(workspace);
+    assert!(!fresh.exists());
+}
+
+#[test]
+fn cr_d_25_a_live_workspace_is_not_swept() {
+    let workspace = TempWorkspace::new().unwrap();
+    fs::write(workspace.path.join("partial-download"), b"in flight").unwrap();
+
+    sweep_stale_temp_workspaces();
+
+    assert!(
+        workspace.path.exists(),
+        "a workspace locked by a live install must survive a sweep"
+    );
+    let path = workspace.path.clone();
+    drop(workspace);
+    assert!(!path.exists(), "dropping the workspace still removes it");
+}
+
+#[test]
+fn cr_d_25_an_unlocked_workspace_lock_marks_the_workspace_abandoned() {
+    // The kernel releases a dead process's lock, so an acquirable lock means
+    // the owner is gone even when its pid (or a reused one) is in the name.
+    let path = temp_workspace_path(std::process::id());
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join(".lock"), b"").unwrap();
+    fs::write(path.join("archive.zip"), b"partial").unwrap();
+
+    sweep_stale_temp_workspaces();
+
+    assert!(!path.exists(), "the abandoned workspace must be reclaimed");
+}
+
+#[test]
+fn cr_d_25_temp_directories_that_are_not_workspaces_are_left_alone() {
+    let test_directory = test_dir("not-a-workspace");
+    let non_workspace_name =
+        std::env::temp_dir().join(format!("{}-update-notapid-123456789", brand::NAME));
+    fs::create_dir_all(&non_workspace_name).unwrap();
+
+    sweep_stale_temp_workspaces();
+
+    assert!(
+        test_directory.exists(),
+        "a test directory is not an update workspace"
+    );
+    assert!(
+        non_workspace_name.exists(),
+        "a directory whose name is not pid-nanos shaped is not an update workspace"
+    );
+    let _ = fs::remove_dir_all(&test_directory);
+    let _ = fs::remove_dir_all(&non_workspace_name);
+}
+
+#[test]
+fn cr_d_25_staged_update_artifacts_are_swept_and_other_entries_are_kept() {
+    let dir = test_dir("staged-sweep");
+    let suffix = unique_test_suffix();
+    let staged_app = dir.join(format!(".{}-update-{suffix}.app", brand::NAME));
+    let staged_binary = dir.join(format!(".{}-update-{suffix}", brand::NAME));
+    let probe = dir.join(format!(".{}-update-probe-{suffix}", brand::NAME));
+    let legacy_stage = dir.join(format!(".{}-update-12345.app", brand::NAME));
+    let legacy_backup = dir.join(format!(".{}-backup-12345.app", brand::NAME));
+    for app in [&staged_app, &legacy_stage, &legacy_backup] {
+        fs::create_dir_all(app.join("Contents")).unwrap();
+        fs::write(app.join("Contents/payload"), b"copy").unwrap();
+    }
+    fs::write(&staged_binary, b"binary").unwrap();
+    fs::write(&probe, b"").unwrap();
+
+    let installed = dir.join("Genesis.app");
+    fs::create_dir_all(&installed).unwrap();
+    let lock = dir.join(format!(".{}-install.lock", brand::NAME));
+    fs::write(&lock, b"").unwrap();
+    let unrelated = dir.join(format!(".{}-update-notes.txt", brand::NAME));
+    fs::write(&unrelated, b"keep").unwrap();
+
+    sweep_stale_staged_artifacts(&dir);
+
+    for gone in [
+        &staged_app,
+        &staged_binary,
+        &probe,
+        &legacy_stage,
+        &legacy_backup,
+    ] {
+        assert!(
+            !gone.exists(),
+            "a staging artifact must be swept: {}",
+            gone.display()
+        );
+    }
+    assert!(installed.exists());
+    assert!(lock.exists());
+    assert!(
+        unrelated.exists(),
+        "an entry that is not a staging artifact must be kept"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// An install environment shaped like a real in-place install under `dir`.
+fn fake_install_environment(dir: &Path) -> InstallEnvironment {
+    #[cfg(target_os = "macos")]
+    let exe = {
+        let macos = dir.join("Genesis.app/Contents/MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        macos.join("genesis")
+    };
+    #[cfg(not(target_os = "macos"))]
+    let exe = dir.join("genesis");
+    InstallEnvironment {
+        exe,
+        appimage: false,
+        flatpak: false,
+        snap: false,
+    }
+}
+
+#[test]
+fn cr_d_25_startup_sweep_removes_an_abandoned_workspace_and_staged_copy() {
+    let dir = test_dir("startup-sweep");
+    let environment = fake_install_environment(&dir);
+    let staged = dir.join(format!(
+        ".{}-update-{}.app",
+        brand::NAME,
+        unique_test_suffix()
+    ));
+    fs::create_dir_all(staged.join("Contents")).unwrap();
+    fs::write(staged.join("Contents/payload"), b"old copy").unwrap();
+    #[cfg(unix)]
+    let workspace = {
+        let workspace = temp_workspace_path(dead_pid());
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("archive.zip"), b"download").unwrap();
+        workspace
+    };
+
+    sweep_stale_update_artifacts(&environment);
+
+    assert!(!staged.exists(), "the staged copy must be swept at startup");
+    #[cfg(unix)]
+    assert!(
+        !workspace.exists(),
+        "the temp workspace must be swept at startup"
+    );
+    let lock = dir.join(format!(".{}-install.lock", brand::NAME));
+    assert!(
+        lock.exists(),
+        "the install lock marks the directory as safe to sweep"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cr_d_25_startup_sweep_leaves_a_running_installers_staging_area_alone() {
+    let dir = test_dir("startup-sweep-live");
+    let environment = fake_install_environment(&dir);
+    let staged = dir.join(format!(
+        ".{}-update-{}.app",
+        brand::NAME,
+        unique_test_suffix()
+    ));
+    fs::create_dir_all(staged.join("Contents")).unwrap();
+    let lock = genesis_core::lock::FileLock::try_acquire(
+        &dir.join(format!(".{}-install.lock", brand::NAME)),
+    )
+    .unwrap()
+    .expect("the test holds the install lock");
+
+    sweep_stale_update_artifacts(&environment);
+
+    assert!(
+        staged.exists(),
+        "a running installer owns its staging area and must keep it"
+    );
+    drop(lock);
+    sweep_stale_update_artifacts(&environment);
+    assert!(
+        !staged.exists(),
+        "once the install lock is free the stale copy is swept"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cr_d_25_next_install_sweeps_a_stale_staged_bundle_even_when_already_current() {
+    let dir = test_dir("stale-stage-current");
+    let bundle = fake_app_bundle(&dir, "Genesis.app", "0.2.0");
+    let new_app = fake_app_bundle(&dir.join("extracted"), "Genesis.app", "0.1.17");
+    let leftover = dir.join(format!(
+        ".{}-update-{}.app",
+        brand::NAME,
+        unique_test_suffix()
+    ));
+    fs::create_dir_all(leftover.join("Contents")).unwrap();
+    fs::write(leftover.join("Contents/payload"), b"old copy").unwrap();
+
+    let result = install_app_bundle(&bundle, &new_app, &Version::parse("0.2.0").unwrap());
+
+    assert_eq!(result.unwrap(), Version::parse("0.2.0").unwrap());
+    assert_eq!(
+        bundle_installed_version(&bundle),
+        Some(Version::parse("0.2.0").unwrap())
+    );
+    assert_eq!(
+        leftover_staging_dirs(&dir),
+        Vec::<String>::new(),
+        "an install that finds the bundle current must still sweep the leftover copy"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cr_d_25_a_missing_bundle_is_restored_from_a_legacy_backup_before_updating() {
+    let dir = test_dir("legacy-backup-restore");
+    let bundle = fake_app_bundle(&dir, "Genesis.app", "0.1.17");
+    let backup = dir.join(format!(".{}-backup-12345.app", brand::NAME));
+    fs::rename(&bundle, &backup).unwrap();
+    let new_app = fake_app_bundle(&dir.join("extracted"), "Genesis.app", "0.2.0");
+
+    let result = install_app_bundle(&bundle, &new_app, &Version::parse("0.2.0").unwrap());
+
+    assert_eq!(result.unwrap(), Version::parse("0.2.0").unwrap());
+    assert_installed_bundle(&bundle, InstalledApp::New);
+    assert_eq!(
+        leftover_staging_dirs(&dir),
+        Vec::<String>::new(),
+        "the restored backup and any remaining staging artifacts must be gone"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Run the install child to completion with no kill point and return its exit
+/// status.
+#[cfg(target_os = "macos")]
+fn run_install_child(fixture: &KillFixture) -> std::process::ExitStatus {
+    use std::time::{Duration, Instant};
+
+    let mut child = cr_d_21_child_command(fixture)
+        .spawn()
+        .expect("spawn the install child");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = child.try_wait().expect("wait on the install child") {
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the install child did not finish in time"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Killing the install after `ditto` staged the new bundle leaves a full
+/// staged `.app` copy beside the installed one. The next install (a new
+/// process with a new pid) must sweep that leak before staging its own copy.
+#[cfg(target_os = "macos")]
+#[test]
+fn cr_d_25_a_killed_install_leaves_no_staged_copy_for_the_next_install_to_keep() {
+    let fixture = KillFixture::new("cr-d-25-staged");
+    kill_child_at(&fixture, "staged", false);
+    assert_installed_bundle(&fixture.bundle, InstalledApp::Previous);
+    assert_eq!(
+        leftover_staging_dirs(&fixture.root).len(),
+        1,
+        "the killed install leaves its staged copy behind"
+    );
+
+    let status = run_install_child(&fixture);
+
+    assert!(status.success(), "the next install must succeed: {status}");
+    let result = fs::read_to_string(fixture.root.join("child-result.txt")).unwrap();
+    assert!(result.starts_with("Ok(0.2.0"), "{result}");
+    assert_installed_bundle(&fixture.bundle, InstalledApp::New);
+    assert_eq!(
+        leftover_staging_dirs(&fixture.root),
+        Vec::<String>::new(),
+        "the next install must sweep the staged copy the killed install leaked"
+    );
+    let _ = fs::remove_dir_all(&fixture.root);
+}
+
+/// Killing the install just after the atomic swap leaves the previous bundle
+/// at the staging path. The next install sees the target already installed and
+/// returns early; it must still sweep the leftover copy.
+#[cfg(target_os = "macos")]
+#[test]
+fn cr_d_25_a_stage_left_after_the_swap_is_swept_when_the_bundle_is_already_current() {
+    let fixture = KillFixture::new("cr-d-25-after-swap");
+    kill_child_at(&fixture, "after-swap", false);
+    assert_installed_bundle(&fixture.bundle, InstalledApp::New);
+    assert_eq!(
+        leftover_staging_dirs(&fixture.root).len(),
+        1,
+        "the killed install leaves the previous bundle at the staging path"
+    );
+
+    let status = run_install_child(&fixture);
+
+    assert!(status.success(), "the next install must succeed: {status}");
+    let result = fs::read_to_string(fixture.root.join("child-result.txt")).unwrap();
+    assert!(
+        result.starts_with("Ok(0.2.0"),
+        "the already-current bundle must be kept: {result}"
+    );
+    assert_installed_bundle(&fixture.bundle, InstalledApp::New);
+    assert_eq!(
+        leftover_staging_dirs(&fixture.root),
+        Vec::<String>::new(),
+        "an early-returning install must still sweep the leftover staged bundle"
+    );
+    let _ = fs::remove_dir_all(&fixture.root);
+}

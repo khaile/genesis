@@ -18,6 +18,17 @@ use super::{Progress, UpdateInfo, http_agent, http_error};
 /// How long to wait for a concurrent install to release the update lock.
 const INSTALL_LOCK_WAIT: Duration = Duration::from_secs(120);
 
+/// Age after which a workspace without an owner lock is treated as abandoned
+/// even while its pid appears to be alive (a pid may have been reused). No
+/// live install takes anywhere near this long: the download has a ten-minute
+/// global timeout and the install lock waits at most two minutes.
+const STALE_UPDATE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Lock file a [`TempWorkspace`] holds while an install owns it. The kernel
+/// releases the lock when the process exits — even on a force quit, crash, or
+/// SIGKILL — so a sweeper that can acquire it knows the workspace is abandoned.
+const TEMP_WORKSPACE_LOCK: &str = ".lock";
+
 /// Name of the macOS application bundle in a release archive.
 #[cfg(target_os = "macos")]
 fn app_bundle_name() -> String {
@@ -517,10 +528,16 @@ pub(super) fn hex_digest(bytes: &[u8]) -> String {
 
 pub(super) struct TempWorkspace {
     pub(super) path: PathBuf,
+    /// Exclusive lock held for the workspace's lifetime so a sweep can tell a
+    /// live install's workspace from one abandoned by a dead process.
+    _lock: Option<FileLock>,
 }
 
 impl TempWorkspace {
+    /// Create a fresh workspace after sweeping workspaces abandoned by
+    /// earlier installs that were killed before their destructors ran.
     pub(super) fn new() -> Result<Self> {
+        sweep_stale_temp_workspaces();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
@@ -532,7 +549,23 @@ impl TempWorkspace {
         ));
         fs::create_dir_all(&path)
             .with_context(|| format!("could not create {}", path.display()))?;
-        Ok(Self { path })
+        // The lock is released by the kernel when this process exits, even
+        // without unwinding. A sweep that acquires it later knows the owner is
+        // gone and can remove the workspace without racing a live install.
+        let lock_path = path.join(TEMP_WORKSPACE_LOCK);
+        let lock = match FileLock::try_acquire(&lock_path) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => None,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    path = %lock_path.display(),
+                    "could not lock the update workspace"
+                );
+                None
+            }
+        };
+        Ok(Self { path, _lock: lock })
     }
 
     /// Remove the workspace and every downloaded or extracted file in it.
@@ -547,6 +580,179 @@ impl Drop for TempWorkspace {
     fn drop(&mut self) {
         self.cleanup();
     }
+}
+
+/// Remove update workspaces in the temp directory left behind by installs
+/// that died before their `Drop` ran (force quit, crash, SIGKILL).
+///
+/// A live workspace is locked through its owner's [`TempWorkspace`], so a
+/// sweep only reclaims one whose lock can be acquired or, for workspaces
+/// written by older releases without a lock file, whose owner pid is gone or
+/// which is far past [`STALE_UPDATE_AGE`].
+pub(super) fn sweep_stale_temp_workspaces() {
+    let prefix = format!("{}-update-", brand::NAME);
+    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(pid) = temp_workspace_owner(name, &prefix) else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+
+        // A lock that can be acquired belongs to a process that is gone.
+        let lock_path = path.join(TEMP_WORKSPACE_LOCK);
+        let lock_is_file =
+            fs::symlink_metadata(&lock_path).is_ok_and(|metadata| metadata.file_type().is_file());
+        let lock = if lock_is_file {
+            match FileLock::try_acquire(&lock_path) {
+                Ok(Some(lock)) => Some(lock),
+                // Still locked: another live install owns this workspace.
+                Ok(None) => continue,
+                // Unreadable lock: fall back to the pid and age checks.
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        if lock.is_none() && !workspace_without_lock_is_stale(pid, &entry, now) {
+            continue;
+        }
+        if let Err(error) = fs::remove_dir_all(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "could not remove the abandoned update workspace"
+            );
+        }
+    }
+}
+
+/// The pid in a `{name}-update-<pid>-<nanos>` workspace directory name.
+fn temp_workspace_owner(name: &str, prefix: &str) -> Option<u32> {
+    let (pid, nanos) = name.strip_prefix(prefix)?.split_once('-')?;
+    if !is_digits(pid) || !is_digits(nanos) {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+/// Whether a workspace without an owner lock (written by an older release)
+/// should be reclaimed: its process is gone, or it is old enough that the pid
+/// cannot still be installing into it.
+fn workspace_without_lock_is_stale(pid: u32, entry: &fs::DirEntry, now: SystemTime) -> bool {
+    if pid != std::process::id() && !process_alive(pid) {
+        return true;
+    }
+    let age = entry
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .unwrap_or_default();
+    age >= STALE_UPDATE_AGE
+}
+
+/// Whether a process with `pid` exists. A killed child stays visible until its
+/// parent reaps it, so the age limit covers workspaces it left during that
+/// short window as well.
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks whether the process exists; it sends
+    // nothing.
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if result == 0 {
+        return true;
+    }
+    // EPERM means the process exists but belongs to another user.
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    // Without a cheap process check, rely on the age limit.
+    true
+}
+
+/// Remove staged update copies left beside the installed app or binary by an
+/// install that died mid-stage or after its atomic swap. Must be called while
+/// holding the install lock for `directory` so no live installer owns them.
+pub(super) fn sweep_stale_staged_artifacts(directory: &Path) {
+    let update_prefix = format!(".{}-update-", brand::NAME);
+    let backup_prefix = format!(".{}-backup-", brand::NAME);
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_staged_update_artifact(name, &update_prefix, &backup_prefix) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let removed = if file_type.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if let Err(error) = removed
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "could not remove an update staging artifact"
+            );
+        }
+    }
+}
+
+/// Whether `name` is a staging artifact this app writes beside the installed
+/// copy: a staged bundle (`.{name}-update-<pid>-<nanos>-<n>.app`), a staged
+/// Linux executable (`.{name}-update-<pid>-<nanos>-<n>`), a writability probe
+/// (`.{name}-update-probe-<pid>-<nanos>-<n>`), or one of the legacy pid-only
+/// names written before unique suffixes existed.
+fn is_staged_update_artifact(name: &str, update_prefix: &str, backup_prefix: &str) -> bool {
+    if let Some(rest) = name.strip_prefix(update_prefix) {
+        let rest = rest.strip_suffix(".app").unwrap_or(rest);
+        let rest = rest.strip_prefix("probe-").unwrap_or(rest);
+        let parts: Vec<&str> = rest.split('-').collect();
+        return match parts.as_slice() {
+            [pid] => is_digits(pid),
+            [pid, nanos, counter] => is_digits(pid) && is_digits(nanos) && is_digits(counter),
+            _ => false,
+        };
+    }
+    if let Some(rest) = name.strip_prefix(backup_prefix) {
+        let rest = rest.strip_suffix(".app").unwrap_or(rest);
+        return is_digits(rest);
+    }
+    false
+}
+
+fn is_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn run_command(command: &mut Command) -> Result<()> {
@@ -584,18 +790,77 @@ fn extract_archive(_archive: &Path, _dest: &Path) -> Result<()> {
     bail!("in-place updates are supported on macOS and Linux")
 }
 
-/// Serializes replacing the installed app across processes. The lock file sits
-/// beside the installed app so every instance updating the same location
-/// contends on the same file.
+/// Path of the lock file that serializes replacing the installed app across
+/// processes. It sits beside the installed app so every instance updating the
+/// same location contends on the same file.
+fn install_lock_path(parent: &Path) -> PathBuf {
+    parent.join(format!(".{}-install.lock", brand::NAME))
+}
+
+/// Serializes replacing the installed app across processes.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn acquire_install_lock(parent: &Path) -> Result<FileLock> {
-    let path = parent.join(format!(".{}-install.lock", brand::NAME));
-    FileLock::acquire_within(&path, INSTALL_LOCK_WAIT)?.ok_or_else(|| {
+    FileLock::acquire_within(&install_lock_path(parent), INSTALL_LOCK_WAIT)?.ok_or_else(|| {
         anyhow!(
             "another {} instance is already installing an update",
             brand::DISPLAY_NAME
         )
     })
+}
+
+/// Sweep update artifacts left behind by an install that was interrupted
+/// (force quit, crash, SIGKILL): temp workspaces and staged copies beside the
+/// installed copy. Called when the app starts, before any update check, and
+/// every install sweeps its own locations as well.
+///
+/// Staged copies are only removed while holding the install lock, so an
+/// installer that is currently running keeps its staging area.
+pub(super) fn sweep_stale_update_artifacts(environment: &InstallEnvironment) {
+    sweep_stale_temp_workspaces();
+    let Some(directory) = install_directory(environment) else {
+        return;
+    };
+    // `try_acquire` creates the lock on demand, so this also covers a first
+    // launch before any update ran. If another installer holds it, that
+    // installer owns the directory and cleans up after itself.
+    let Ok(Some(_lock)) = FileLock::try_acquire(&install_lock_path(&directory)) else {
+        return;
+    };
+    sweep_stale_staged_artifacts(&directory);
+}
+
+/// The directory holding the installed copy that in-place updates replace and
+/// stage beside, or `None` when this copy is not one the app updates in place
+/// (a Cargo build, a managed package, or an executable outside a bundle).
+fn install_directory(environment: &InstallEnvironment) -> Option<PathBuf> {
+    if is_cargo_build(&environment.exe)
+        || managed_install(
+            &environment.exe,
+            environment.appimage,
+            environment.flatpak,
+            environment.snap,
+        )
+        .is_some()
+    {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let bundle = bundle_from_exe(&environment.exe).ok()?;
+        bundle.parent().map(Path::to_path_buf)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        environment
+            .exe
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
 }
 
 /// The version already installed at a location, when it must be left alone
@@ -721,6 +986,51 @@ pub(super) fn install_payload(extracted: &Path, target: &Version) -> Result<Rela
     })
 }
 
+/// Restore the installed bundle from a legacy `.{name}-backup-<pid>.app` copy
+/// when an older release died between moving the bundle aside and moving the
+/// staged update in. Current releases swap the bundles atomically and never
+/// create backups; this only recovers leftovers from before that change.
+#[cfg(target_os = "macos")]
+fn restore_missing_bundle_from_legacy_backup(bundle: &Path, parent: &Path) {
+    if bundle.exists() {
+        return;
+    }
+    let prefix = format!(".{}-backup-", brand::NAME);
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let mut backups: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let file_name = entry.file_name();
+            let name = file_name.to_str()?;
+            let pid = name.strip_prefix(&prefix)?.strip_suffix(".app")?;
+            (is_digits(pid) && entry.file_type().ok()?.is_dir()).then(|| entry.path())
+        })
+        .collect();
+    backups.sort_by_key(|path| {
+        fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+    });
+    if let Some(backup) = backups.pop() {
+        if let Err(error) = fs::rename(&backup, bundle) {
+            tracing::warn!(
+                %error,
+                backup = %backup.display(),
+                bundle = %bundle.display(),
+                "could not restore the installed bundle from a legacy backup"
+            );
+            return;
+        }
+        tracing::info!(
+            backup = %backup.display(),
+            bundle = %bundle.display(),
+            "restored the installed bundle from a legacy backup"
+        );
+    }
+}
+
 /// Stage `new_app` beside `bundle` and swap it in, unless `bundle` already
 /// holds `target` or a newer release (another instance may have installed one
 /// while this process was downloading). Returns the version now installed at
@@ -738,6 +1048,11 @@ pub(super) fn install_app_bundle(
         )
     })?;
     let _lock = acquire_install_lock(parent)?;
+    // A previous install that died mid-stage or after its atomic swap left a
+    // staging copy here (or, from an older release, a backup). Holding the
+    // install lock guarantees no live installer owns any of them.
+    restore_missing_bundle_from_legacy_backup(bundle, parent);
+    sweep_stale_staged_artifacts(parent);
 
     let installed = installed_app_version(bundle);
     if let Some(installed) = already_at_least(installed.as_ref(), target) {
@@ -962,6 +1277,10 @@ pub(super) fn install_payload(extracted: &Path, target: &Version) -> Result<Rela
         .parent()
         .ok_or_else(|| anyhow!("could not find the directory containing {}", exe.display()))?;
     let _lock = acquire_install_lock(parent)?;
+    // Remove a staged executable left by an install that died between copying
+    // it and renaming it into place. The install lock guarantees nobody else
+    // is staging into this directory right now.
+    sweep_stale_staged_artifacts(parent);
 
     let installed = installed_binary_version(&exe);
     if let Some(installed) = already_at_least(installed.as_ref(), target) {
