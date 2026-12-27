@@ -178,6 +178,17 @@ pub enum RenderOutcome {
         /// Page to continue from, or `None` when the document is covered.
         next_page: Option<u32>,
     },
+    /// A document search could not run and produced no matches.
+    SearchFailed {
+        /// Document this outcome belongs to.
+        doc_id: String,
+        /// Request generation the outcome answers.
+        generation: u64,
+        /// Id of the search session that failed.
+        search_id: u64,
+        /// Human-readable failure detail.
+        message: String,
+    },
     /// Loading or rendering failed.
     Failed {
         /// Document this outcome belongs to.
@@ -492,10 +503,10 @@ fn worker_loop(
                 from_page,
             } => {
                 let Some(doc) = current.as_ref().filter(|doc| doc.doc_id == doc_id) else {
-                    let _ = events.send(RenderOutcome::Failed {
+                    let _ = events.send(RenderOutcome::SearchFailed {
                         doc_id,
                         generation,
-                        page: None,
+                        search_id,
                         message: "document is not open".to_string(),
                     });
                     continue;
