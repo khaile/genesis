@@ -104,13 +104,26 @@ fn worker(
             .as_deref()
             .is_some_and(|dir| crate::pdf::is_library_file(dir, &document_id, &path));
         tracing::debug!(%document_id, path = %path.display(), "rendering cover thumbnail");
-        match load_thumbnail(&path, &cache_path, immutable) {
-            Ok(image) => {
+        // The PDF renderer can panic on malformed input. The page worker
+        // catches those panics per tile; a panic here must not unwind the
+        // only thumbnail worker and silently end every later cover request.
+        let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            load_thumbnail(&path, &cache_path, immutable)
+        }));
+        match rendered {
+            Ok(Ok(image)) => {
                 tracing::debug!(%document_id, "cover thumbnail ready");
                 let _ = events.send(Thumbnail { document_id, image });
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 tracing::warn!(%document_id, %error, "could not render a cover thumbnail");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    %document_id,
+                    path = %path.display(),
+                    "the PDF renderer panicked while rendering a cover thumbnail"
+                );
             }
         }
     }
