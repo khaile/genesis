@@ -379,8 +379,8 @@ mod tests {
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
     use super::{
-        CategoryPicker, creates_category, merge_categories, split_typed_categories,
-        visible_categories,
+        CategoryPicker, MAX_SUGGESTIONS, creates_category, merge_categories,
+        split_typed_categories, visible_categories,
     };
 
     fn names(names: &[&str]) -> Vec<String> {
@@ -699,6 +699,99 @@ mod tests {
             db.document_categories(&second.id).unwrap(),
             db.document_categories(&book.id).unwrap(),
             "Enter-then-Save and Save-only persist the same categories"
+        );
+    }
+
+    /// The ordered suggestion list the picker renders, cut to the same limit
+    /// `render_suggestions` applies.
+    fn rendered(categories: &[String], selected: &[String], query: &str) -> Vec<(String, bool)> {
+        visible_categories(categories, selected, query)
+            .into_iter()
+            .take(MAX_SUGGESTIONS)
+            .collect()
+    }
+
+    /// What Enter toggles: the first unselected entry of that same ordered
+    /// list, which is exactly what `accept_typed` picks.
+    fn enter_target(categories: &[String], selected: &[String], query: &str) -> Option<String> {
+        visible_categories(categories, selected, query)
+            .into_iter()
+            .find(|(_, is_selected)| !is_selected)
+            .map(|(category, _)| category)
+    }
+
+    #[test]
+    fn matching_suggestion_is_not_crowded_out_by_selected_chips() {
+        // Library: Alpha … Hotel, then Target (sorted). The document is tagged
+        // with the first eight, so "target" matches only Target, which sits
+        // behind eight non-matching selected chips.
+        let categories = names(&[
+            "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "Target",
+        ]);
+        let selected = names(&[
+            "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel",
+        ]);
+        let query = "target";
+
+        let shown = rendered(&categories, &selected, query);
+        let shown_names: Vec<&str> = shown.iter().map(|(name, _)| name.as_str()).collect();
+
+        assert!(
+            shown_names.contains(&"Target"),
+            "query {query:?} must keep the matching suggestion Target visible, but the picker shows [{}] \
+             — the selected chips are yielded first and take({MAX_SUGGESTIONS}) drops Target",
+            shown_names.join(", ")
+        );
+
+        let target = enter_target(&categories, &selected, query)
+            .expect("Target is the only match, so Enter toggles it");
+        assert!(
+            shown_names.contains(&target.as_str()),
+            "Enter toggles {target:?}, but the rendered list is [{}] — the visible list disagrees with the keyboard action",
+            shown_names.join(", ")
+        );
+        assert_eq!(
+            shown.first().map(|(name, _)| name.as_str()),
+            Some("Target"),
+            "a matching suggestion must outrank non-matching selected chips"
+        );
+    }
+
+    #[test]
+    fn no_match_falls_back_to_selected_chips_and_a_create_row() {
+        // Same library and document, but a query that matches nothing: the
+        // picker must still show the selected chips instead of collapsing,
+        // and Enter must fall back to creating the typed name — the create row
+        // `render_suggestions` appends after the 8-item cut.
+        let categories = names(&[
+            "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "Target",
+        ]);
+        let selected = names(&[
+            "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel",
+        ]);
+        let query = "zzz";
+
+        let shown = rendered(&categories, &selected, query);
+        let shown_names: Vec<&str> = shown.iter().map(|(name, _)| name.as_str()).collect();
+
+        assert_eq!(
+            shown_names,
+            vec![
+                "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel"
+            ],
+            "with no match the selected chips are still shown"
+        );
+        assert!(
+            shown.iter().all(|(_, is_selected)| *is_selected),
+            "nothing matches, so every visible row is a selected chip"
+        );
+        assert!(
+            creates_category(&categories, query),
+            "the typed name is new, so render_suggestions still appends the create row"
+        );
+        assert!(
+            enter_target(&categories, &selected, query).is_none(),
+            "with no match there is nothing to toggle, so Enter falls back to the typed name"
         );
     }
 }
