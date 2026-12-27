@@ -72,6 +72,35 @@ impl TileSpan {
     fn at(&self, local: f32) -> f32 {
         self.top + local * self.height()
     }
+
+    /// The point a drag pointer resolves to inside this tile, or `None` when
+    /// the pointer belongs to another tile.
+    ///
+    /// Every tile spans the page's full width, so the pointer is clamped to
+    /// the tile horizontally. Vertically the first tile also owns the space
+    /// above the page and the last tile the space below it, so dragging past
+    /// the page edge still selects up to that edge.
+    fn drag_position(
+        &self,
+        bounds: Bounds<Pixels>,
+        position: Point<Pixels>,
+    ) -> Option<Point<Pixels>> {
+        let y = if position.y < bounds.top() {
+            if self.top > 0.0 {
+                return None;
+            }
+            bounds.top()
+        } else if position.y >= bounds.bottom() {
+            if self.bottom < 1.0 {
+                return None;
+            }
+            bounds.bottom()
+        } else {
+            position.y
+        };
+        let x = position.x.clamp(bounds.left(), bounds.right());
+        Some(point(x, y))
+    }
 }
 
 /// How thick an underline is on screen, in logical pixels.
@@ -298,30 +327,20 @@ pub(super) fn selectable_page(
                 if phase != DispatchPhase::Bubble {
                     return;
                 }
-                // Every tile registers this handler, so only the tile that
-                // owns the selection anchor may extend it.
-                let anchor_here = move_entity.read_with(cx, |app: &GenesisApp, _| {
-                    let Some(reader) = app.reader.as_ref() else {
-                        return false;
-                    };
-                    reader.selecting
-                        && reader.selection.is_some_and(|selection| {
-                            move_glyphs.get(selection.anchor).is_none_or(|glyph| {
-                                let center =
-                                    (glyph.rect.top_left_y + glyph.rect.bottom_right_y) / 2.0;
-                                tile.contains(center)
-                            })
-                        })
-                });
+                // Every tile registers this handler, so only the tile the
+                // pointer is in may extend the selection. This is what lets
+                // a drag cross tile boundaries: `hit_test` maps the point
+                // to the page fraction using this tile's own span.
+                let Some(position) = tile.drag_position(bounds, event.position) else {
+                    return;
+                };
 
-                if !anchor_here {
+                let selecting = move_entity.read_with(cx, |app: &GenesisApp, _| {
+                    app.reader.as_ref().is_some_and(|reader| reader.selecting)
+                });
+                if !selecting {
                     return;
                 }
-
-                let position = point(
-                    event.position.x.clamp(bounds.left(), bounds.right()),
-                    event.position.y.clamp(bounds.top(), bounds.bottom()),
-                );
 
                 let index = hit_test(&move_glyphs, bounds, position, tile);
                 move_entity.update(cx, |app, cx| app.extend_selection(index, cx));
@@ -402,12 +421,18 @@ fn glyph_distance(glyph: &TextGlyph, x: f32, y: f32) -> f32 {
 mod tests {
     use super::{GlyphRange, TileSpan, glyph_runs};
     use genesis_pdf::text_layer::{PageRect, TextGlyph};
+    use gpui_kit::{Bounds, Pixels, point, px, size};
 
     fn glyph(x0: f32, x1: f32, y0: f32, y1: f32) -> TextGlyph {
         TextGlyph {
             text: "a".to_string(),
             rect: PageRect::new(x0, y0, x1, y1),
         }
+    }
+
+    /// One tile's on-screen bounds: a 300px-wide page column inset 32px.
+    fn tile_bounds(top: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(32.), px(top)), size(px(300.), px(height)))
     }
 
     #[test]
@@ -456,5 +481,82 @@ mod tests {
         // A rect entirely above the slice touches neither.
         let above = PageRect::new(0.0, 0.10, 1.0, 0.19);
         assert!(!tile.intersects(above));
+    }
+
+    #[test]
+    fn a_drag_pointer_belongs_to_the_tile_it_is_in() {
+        // Three stacked tiles of a page: 0..0.4, 0.4..0.7, 0.7..1.0, laid
+        // out on screen at 0..400, 400..700, 700..1000.
+        let first = TileSpan::new(0.0, 0.4);
+        let middle = TileSpan::new(0.4, 0.7);
+        let last = TileSpan::new(0.7, 1.0);
+        let first_bounds = tile_bounds(0.0, 400.0);
+        let middle_bounds = tile_bounds(400.0, 300.0);
+        let last_bounds = tile_bounds(700.0, 300.0);
+
+        // Inside the middle tile the pointer passes through unchanged.
+        assert_eq!(
+            middle.drag_position(middle_bounds, point(px(100.), px(500.))),
+            Some(point(px(100.), px(500.)))
+        );
+        // Horizontally the pointer clamps to the page column's edges.
+        assert_eq!(
+            middle.drag_position(middle_bounds, point(px(10.), px(500.))),
+            Some(point(px(32.), px(500.)))
+        );
+        assert_eq!(
+            middle.drag_position(middle_bounds, point(px(400.), px(500.))),
+            Some(point(px(332.), px(500.)))
+        );
+
+        // A pointer in another tile is not this tile's to handle...
+        assert_eq!(
+            middle.drag_position(middle_bounds, point(px(100.), px(100.))),
+            None
+        );
+        assert_eq!(
+            middle.drag_position(middle_bounds, point(px(100.), px(800.))),
+            None
+        );
+        // ...and a shared boundary belongs to the tile below it.
+        assert_eq!(
+            first.drag_position(first_bounds, point(px(100.), px(400.))),
+            None
+        );
+        assert_eq!(
+            middle.drag_position(middle_bounds, point(px(100.), px(400.))),
+            Some(point(px(100.), px(400.)))
+        );
+
+        // Above the page only the first tile answers, clamped to its top.
+        assert_eq!(
+            first.drag_position(first_bounds, point(px(100.), px(-50.))),
+            Some(point(px(100.), px(0.)))
+        );
+        assert_eq!(
+            middle.drag_position(middle_bounds, point(px(100.), px(-50.))),
+            None
+        );
+        // Below the page only the last tile answers, clamped to its bottom.
+        assert_eq!(
+            last.drag_position(last_bounds, point(px(100.), px(1100.))),
+            Some(point(px(100.), px(1000.)))
+        );
+        assert_eq!(
+            middle.drag_position(middle_bounds, point(px(100.), px(1100.))),
+            None
+        );
+
+        // A single-tile page owns the space above and below the page too.
+        let whole = TileSpan::new(0.0, 1.0);
+        let whole_bounds = tile_bounds(0.0, 400.0);
+        assert_eq!(
+            whole.drag_position(whole_bounds, point(px(100.), px(-20.))),
+            Some(point(px(100.), px(0.)))
+        );
+        assert_eq!(
+            whole.drag_position(whole_bounds, point(px(100.), px(500.))),
+            Some(point(px(100.), px(400.)))
+        );
     }
 }

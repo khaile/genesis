@@ -32,6 +32,8 @@ mod explain;
 mod header;
 mod outline;
 mod page;
+#[cfg(test)]
+mod selection_tests;
 mod sidebar;
 
 use a11y::SelectionA11y;
