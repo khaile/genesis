@@ -95,10 +95,9 @@ impl Drop for Scratch {
 
 /// Initialise the GPUI kit, i18n and theme for one test's app context.
 fn init_app(cx: &mut TestAppContext) {
-    static INIT: std::sync::Once = std::sync::Once::new();
     cx.update(gpui_kit::init);
     cx.update(|cx| {
-        INIT.call_once(crate::i18n::init);
+        crate::i18n::init_for_tests();
         crate::theme::init(cx);
     });
 }

@@ -317,16 +317,31 @@ impl GenesisApp {
                 .add_filter("PDF", &["pdf"])
                 .pick_files()
                 .await;
-            let Some(files) = picked else {
-                return;
-            };
-            let paths: Vec<PathBuf> = files
-                .into_iter()
-                .map(|file| file.path().to_path_buf())
-                .collect();
-            let _ = this.update_in(cx, |app, window, cx| app.import_paths(paths, window, cx));
+            let paths: Option<Vec<PathBuf>> = picked.map(|files| {
+                files
+                    .into_iter()
+                    .map(|file| file.path().to_path_buf())
+                    .collect()
+            });
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.import_picked_paths(paths, window, cx);
+            });
         })
         .detach();
+    }
+
+    /// Continue a finished ⌘O picker: import the chosen PDFs, or do nothing
+    /// when the picker was cancelled. Split out of [`Self::pick_pdf`] so the
+    /// post-pick import path can be exercised without a native dialog.
+    pub(crate) fn import_picked_paths(
+        &mut self,
+        picked: Option<Vec<PathBuf>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(paths) = picked {
+            self.import_paths(paths, window, cx);
+        }
     }
 
     pub(crate) fn handle_file_drop(
@@ -545,10 +560,9 @@ mod tests {
         cx: &mut TestAppContext,
         scratch: &Scratch,
     ) -> (Entity<GenesisApp>, VisualTestContext) {
-        static INIT: std::sync::Once = std::sync::Once::new();
         cx.update(gpui_kit::init);
         cx.update(|cx| {
-            INIT.call_once(crate::i18n::init);
+            crate::i18n::init_for_tests();
             crate::theme::init(cx);
         });
 
@@ -782,3 +796,10 @@ mod tests {
 
 #[cfg(test)]
 mod dialog_tests;
+
+/// Import-completion gating across the store state and every global entry
+/// point (⌘O picker, drag-and-drop, OS "Open With"). Regression suite for
+/// CR-D-48: a slow import finishing in the background must not steal the
+/// current view or dismiss an open modal.
+#[cfg(test)]
+mod import_completion_tests;
