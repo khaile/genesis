@@ -11,6 +11,7 @@ use crate::theme;
 use crate::update::CheckNotice;
 use genesis_core::config::BucketConfig;
 use genesis_core::llm::LlmConfig;
+use genesis_core::preferences::Preferences;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::searchable_list::SearchableVec;
@@ -322,7 +323,18 @@ impl GenesisApp {
         }
     }
 
-    pub(crate) fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Save the Settings form.
+    ///
+    /// Everything one Save click changes — bucket connection, font, theme,
+    /// assistant, and auto-update settings — is persisted as a single atomic
+    /// unit, so a failure leaves the store exactly as it was. On failure the
+    /// message is shown as the status and returned to the caller; callers can
+    /// tell success from failure without inspecting the status.
+    pub(crate) fn save_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SharedString> {
         // Never persist fields the environment overrides: those stay in the
         // environment and the stored values remain underneath.
         let stored = BucketConfig::from_preferences(&self.prefs).unwrap_or_default();
@@ -331,8 +343,9 @@ impl GenesisApp {
             .without_env_overrides(&stored);
 
         if let Err(message) = config.validate_for_save() {
-            self.set_status(self.message_text(&message), StatusKind::Error, cx);
-            return;
+            let message: SharedString = self.message_text(&message).into();
+            self.set_status(message.clone(), StatusKind::Error, cx);
+            return Err(message);
         }
 
         // Validate the sampling fields before anything is persisted, so a
@@ -340,8 +353,9 @@ impl GenesisApp {
         let llm = match self.collect_llm_config(cx) {
             Ok(llm) => llm,
             Err(message) => {
-                self.set_status(message, StatusKind::Error, cx);
-                return;
+                let message: SharedString = message.into();
+                self.set_status(message.clone(), StatusKind::Error, cx);
+                return Err(message);
             }
         };
         let auto_update = self
@@ -349,12 +363,14 @@ impl GenesisApp {
             .as_ref()
             .map(|settings| settings.auto_update)
             .unwrap_or(self.auto_update);
-        let result = config
-            .save(&self.prefs)
-            .and_then(|()| self.font.save(&self.prefs))
-            .and_then(|()| self.theme_preference.save(&self.prefs))
-            .and_then(|()| llm.save(&self.prefs))
-            .and_then(|()| crate::update::save_auto_update(&self.prefs, auto_update));
+        let result = save_settings_values(
+            &self.prefs,
+            &config,
+            &self.font,
+            self.theme_preference,
+            &llm,
+            auto_update,
+        );
         match result {
             Ok(()) => {
                 // Environment overrides still apply at runtime after a save.
@@ -377,16 +393,19 @@ impl GenesisApp {
                 self.settings = None;
                 self.focus_handle.focus(window, cx);
                 self.set_status(t!("status.settings_saved"), StatusKind::Success, cx);
+                cx.notify();
+                Ok(())
             }
             Err(error) => {
-                self.set_status(
-                    t!("status.settings_save_failed", error = error.to_string()),
-                    StatusKind::Error,
-                    cx,
-                );
+                let message: SharedString =
+                    t!("status.settings_save_failed", error = error.to_string())
+                        .into_owned()
+                        .into();
+                self.set_status(message.clone(), StatusKind::Error, cx);
+                cx.notify();
+                Err(message)
             }
         }
-        cx.notify();
     }
 
     /// Sync with the settings currently in effect: the Settings form values
@@ -494,6 +513,32 @@ impl GenesisApp {
         self.set_status(t!("status.sync_testing"), StatusKind::Info, cx);
         self.library.test_connection(config);
     }
+}
+
+/// Persist every value one Settings Save applies as a single atomic unit.
+///
+/// The bucket connection, font, theme, assistant, and auto-update settings
+/// are all written inside one SQLite transaction (`BEGIN IMMEDIATE` to
+/// `COMMIT`). If any write — or the commit — fails (an I/O error or a full
+/// disk, for example), the transaction is rolled back and the store keeps its
+/// previous values: none of the new ones become visible. The error is returned
+/// so callers can distinguish success from failure.
+pub(crate) fn save_settings_values(
+    prefs: &Preferences,
+    bucket: &BucketConfig,
+    font: &FontConfig,
+    theme: ThemePreference,
+    llm: &LlmConfig,
+    auto_update: bool,
+) -> anyhow::Result<()> {
+    prefs.write_batch(|batch| {
+        bucket.save(batch)?;
+        font.save(batch)?;
+        theme.save(batch)?;
+        llm.save(batch)?;
+        crate::update::save_auto_update(batch, auto_update)?;
+        Ok(())
+    })
 }
 
 /// A text input prefilled with an optional sampling value (empty when unset).

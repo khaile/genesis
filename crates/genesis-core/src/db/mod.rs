@@ -7,9 +7,10 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 pub use categories::default_category_hue;
+pub(crate) use documents::set_setting_on;
 pub use genesis_types::{
     AnnotationStyle, Bookmark, Document, Highlight, HighlightColor, LibraryEntry, ReadingState,
     ranges_cover,
@@ -105,6 +106,21 @@ impl Db {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// Run `write` inside one SQLite transaction on the shared connection.
+    ///
+    /// The transaction begins with `BEGIN IMMEDIATE`, taking SQLite's write
+    /// lock before the first statement runs, and commits only when `write`
+    /// returns `Ok`. Any error — from `write`, from a statement inside it, or
+    /// from the `COMMIT` itself — rolls the whole transaction back, so readers
+    /// never observe a partial set of the writes.
+    pub(crate) fn transaction<T>(&self, write: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = write(&tx)?;
+        tx.commit()?;
+        Ok(value)
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {

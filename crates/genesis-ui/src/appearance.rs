@@ -1,7 +1,7 @@
 //! The light/dark theme choice, persisted like the interface font.
 
 use anyhow::Result;
-use genesis_core::preferences::Preferences;
+use genesis_core::preferences::{PreferenceWriter, Preferences};
 use gpui_kit::WindowAppearance;
 
 use crate::theme::Mode;
@@ -33,7 +33,11 @@ impl ThemePreference {
     }
 
     /// Persist this choice.
-    pub fn save(self, prefs: &Preferences) -> Result<()> {
+    ///
+    /// `prefs` may be a live store or an atomic batch from
+    /// [`Preferences::write_batch`]; with a batch, the write becomes visible
+    /// only when the surrounding save commits.
+    pub fn save(self, prefs: &impl PreferenceWriter) -> Result<()> {
         prefs.set(KEY, self.as_str())
     }
 

@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use crate::{brand, preferences::Preferences};
+use crate::{
+    brand,
+    preferences::{PreferenceWriter, Preferences},
+};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
@@ -157,7 +160,11 @@ impl LlmConfig {
     }
 
     /// Persist this configuration.
-    pub fn save(&self, prefs: &Preferences) -> Result<()> {
+    ///
+    /// `prefs` may be a live store or an atomic batch from
+    /// [`Preferences::write_batch`]; with a batch, the writes become visible
+    /// only when the surrounding save commits.
+    pub fn save(&self, prefs: &impl PreferenceWriter) -> Result<()> {
         prefs.set(KEY_ENDPOINT, self.endpoint.trim())?;
         prefs.set(KEY_MODEL, self.model.trim())?;
         prefs.set(KEY_API_KEY, self.api_key.trim())?;
@@ -241,7 +248,7 @@ fn stored_u32(prefs: &Preferences, key: &str, default: Option<u32>) -> Result<Op
 }
 
 /// Store an optional sampling value; `None` is stored empty (see [`stored_f32`]).
-fn store_f32(prefs: &Preferences, key: &str, value: Option<f32>) -> Result<()> {
+fn store_f32(prefs: &impl PreferenceWriter, key: &str, value: Option<f32>) -> Result<()> {
     prefs.set(
         key,
         &value.map_or_else(String::new, |value| value.to_string()),
@@ -249,7 +256,7 @@ fn store_f32(prefs: &Preferences, key: &str, value: Option<f32>) -> Result<()> {
 }
 
 /// Store an optional top-k value; see [`store_f32`].
-fn store_u32(prefs: &Preferences, key: &str, value: Option<u32>) -> Result<()> {
+fn store_u32(prefs: &impl PreferenceWriter, key: &str, value: Option<u32>) -> Result<()> {
     prefs.set(
         key,
         &value.map_or_else(String::new, |value| value.to_string()),

@@ -3,7 +3,10 @@
 use anyhow::{Result, anyhow};
 use std::result::Result as StdResult;
 
-use crate::{message::Message, preferences::Preferences};
+use crate::{
+    message::Message,
+    preferences::{PreferenceWriter, Preferences},
+};
 
 const KEY_NAMESPACE: &str = "bucket.namespace";
 const KEY_BUCKET: &str = "bucket.name";
@@ -135,7 +138,11 @@ impl BucketConfig {
     /// Every field is written as given; callers saving a Settings form that
     /// may show environment overrides should pass it through
     /// [`BucketConfig::without_env_overrides`] first.
-    pub fn save(&self, prefs: &Preferences) -> Result<()> {
+    ///
+    /// `prefs` may be a live store or an atomic batch from
+    /// [`Preferences::write_batch`]; with a batch, the writes become visible
+    /// only when the surrounding save commits.
+    pub fn save(&self, prefs: &impl PreferenceWriter) -> Result<()> {
         self.validate_for_save()
             .map_err(|err| anyhow!(err.to_string()))?;
 
