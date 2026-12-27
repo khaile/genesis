@@ -331,6 +331,7 @@ impl Library {
             validated_files: Mutex::new(HashMap::new()),
         });
         core.assign_bucket_scopes(&config);
+        crate::import::reap_orphaned_staging_files(&core.paths.library_dir);
         let (commands, events) = start_worker(core.clone());
         Ok((Self { core, commands }, events))
     }
@@ -835,6 +836,91 @@ mod tests {
             .into_iter()
             .find(|entry| entry.document.id == document_id)
             .map(|entry| entry.document)
+    }
+
+    /// A staging file name of the shape `staging_pdf_path` produces.
+    fn staging_file_name(pid: u32, seq: u64) -> String {
+        format!(".import.{pid}.{seq}.pdf.part")
+    }
+
+    /// Create a staging file and backdate its modification time by `age`.
+    fn seed_staging_file(library_dir: &Path, pid: u32, seq: u64, age: Duration) -> PathBuf {
+        let path = library_dir.join(staging_file_name(pid, seq));
+        std::fs::write(&path, b"%PDF-1.4 partial").unwrap();
+        set_file_age(&path, age);
+        path
+    }
+
+    fn seed_old_file(path: &Path, age: Duration) {
+        std::fs::write(path, b"old").unwrap();
+        set_file_age(path, age);
+    }
+
+    fn set_file_age(path: &Path, age: Duration) {
+        let modified = SystemTime::now().checked_sub(age).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+
+    /// A pid that has already exited: spawn a short-lived helper and reap it.
+    #[cfg(unix)]
+    fn dead_pid() -> u32 {
+        let mut helper = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn short-lived helper");
+        let pid = helper.id();
+        helper.wait().expect("wait for helper");
+        pid
+    }
+
+    /// A live child helper, killed when the test ends.
+    #[cfg(unix)]
+    struct LiveChild(std::process::Child);
+
+    #[cfg(unix)]
+    impl LiveChild {
+        fn spawn() -> Self {
+            let child = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("spawn sleep helper");
+            Self(child)
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for LiveChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Open a library without a bucket; `Library::open` runs the staging sweep.
+    fn open_library(library_dir: &Path, covers_dir: &Path) -> Library {
+        let (library, _events) = Library::open(
+            Db::open_in_memory().unwrap(),
+            LibraryPaths::new(library_dir.to_path_buf(), covers_dir.to_path_buf()),
+            BucketConfig::default(),
+        )
+        .unwrap();
+        library
+    }
+
+    fn library_dirs(dir: &TempDir) -> (PathBuf, PathBuf) {
+        let library_dir = dir.path().join("library");
+        let covers_dir = dir.path().join("covers");
+        std::fs::create_dir_all(&library_dir).unwrap();
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        (library_dir, covers_dir)
     }
 
     #[test]
@@ -2286,6 +2372,239 @@ mod tests {
         );
         assert_eq!(library.core.db.list_library(Some(&scope)).unwrap().len(), 1);
         assert!(library.core.db.deleted_objects(&scope).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_the_library_reaps_stale_staging_files_from_dead_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (library_dir, covers_dir) = library_dirs(&dir);
+        let pid = dead_pid();
+        let stale_two_hours =
+            seed_staging_file(&library_dir, pid, 0, Duration::from_secs(2 * 60 * 60));
+        let stale_thirty_hours =
+            seed_staging_file(&library_dir, pid, 1, Duration::from_secs(30 * 60 * 60));
+        let fresh = seed_staging_file(&library_dir, pid, 2, Duration::ZERO);
+
+        let _library = open_library(&library_dir, &covers_dir);
+
+        assert!(
+            !stale_two_hours.exists(),
+            "a staging file past the 1h floor whose pid is gone must be reaped on Library::open"
+        );
+        assert!(
+            !stale_thirty_hours.exists(),
+            "every stale staging file of a dead pid must be reaped on Library::open"
+        );
+        assert!(
+            fresh.exists(),
+            "a fresh staging file must survive even when its pid is gone"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_the_library_reaps_a_live_pid_staging_file_only_after_the_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let (library_dir, covers_dir) = library_dirs(&dir);
+        let child = LiveChild::spawn();
+        let young = seed_staging_file(
+            &library_dir,
+            child.pid(),
+            0,
+            Duration::from_secs(2 * 60 * 60),
+        );
+        let past_ceiling = seed_staging_file(
+            &library_dir,
+            child.pid(),
+            1,
+            Duration::from_secs(25 * 60 * 60),
+        );
+
+        let _library = open_library(&library_dir, &covers_dir);
+
+        assert!(
+            young.exists(),
+            "a live process's recent staging file must not be deleted"
+        );
+        assert!(
+            !past_ceiling.exists(),
+            "a staging file past the 24h pid-reuse ceiling must be reaped even when its pid is alive"
+        );
+    }
+
+    #[test]
+    fn opening_the_library_never_reaps_its_own_pid_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (library_dir, covers_dir) = library_dirs(&dir);
+        let own_pid = std::process::id();
+        let old = seed_staging_file(&library_dir, own_pid, 0, Duration::from_secs(25 * 60 * 60));
+        let fresh = seed_staging_file(&library_dir, own_pid, 1, Duration::ZERO);
+
+        let _library = open_library(&library_dir, &covers_dir);
+
+        assert!(
+            old.exists(),
+            "own-pid staging files must be spared even past the age ceiling"
+        );
+        assert!(fresh.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_startup_reaps_a_stale_download_staging_file() {
+        let fixture = fixture();
+        let library_dir = fixture.library.core.paths.library_dir.clone();
+        seed(&fixture, "pdfs/a.pdf", sample_pdf("a"));
+        let dead = dead_pid();
+        let stale = seed_staging_file(&library_dir, dead, 0, Duration::from_secs(2 * 60 * 60));
+        let live = seed_staging_file(
+            &library_dir,
+            std::process::id(),
+            1,
+            Duration::from_secs(2 * 60 * 60),
+        );
+        assert!(
+            stale.exists() && live.exists(),
+            "the fixture opens without a sweep, so both staging files start present"
+        );
+
+        let summary = fixture.library.sync_now().unwrap();
+
+        assert_eq!(summary.downloaded, 1);
+        assert_eq!(summary.failed, 0);
+        assert!(
+            !stale.exists(),
+            "sync startup must reap an orphaned download staging file"
+        );
+        assert!(
+            live.exists(),
+            "sync startup must spare the test process's own staging file"
+        );
+        assert_eq!(entry_count(&fixture.library), 1);
+    }
+
+    #[test]
+    fn malformed_and_foreign_files_in_the_library_are_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (library_dir, covers_dir) = library_dirs(&dir);
+        let old = Duration::from_secs(48 * 60 * 60);
+        let names = [
+            ".import.foo.1.pdf.part",
+            ".import.0.0.pdf.part",
+            ".import.2147483648.0.pdf.part",
+            ".import.99999999999.0.pdf.part",
+            ".import.123.abc.pdf.part",
+            ".import.123.1.2.pdf.part",
+            ".import.123.1.pdf.part.bak",
+            ".import.123.pdf.part",
+            ".import..1.pdf.part",
+            ".import.-1.1.pdf.part",
+            ".import.1.1.PDF.part",
+            ".import.1.1.pdf.part ",
+            ".DS_Store",
+            "notes.txt",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.pdf",
+        ];
+        let mut kept = Vec::new();
+        for name in names {
+            let path = library_dir.join(name);
+            seed_old_file(&path, old);
+            kept.push(path);
+        }
+        let directory = library_dir.join(".import.123.0.pdf.part");
+        std::fs::create_dir(&directory).unwrap();
+
+        let _library = open_library(&library_dir, &covers_dir);
+
+        for path in &kept {
+            assert!(path.is_file(), "{} must be left untouched", path.display());
+        }
+        assert!(
+            directory.is_dir(),
+            "a directory matching the staging name must be left untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unremovable_staging_file_does_not_make_library_open_fail() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode {
+            path: PathBuf,
+            mode: u32,
+        }
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(
+                    &self.path,
+                    std::fs::Permissions::from_mode(self.mode),
+                );
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (library_dir, covers_dir) = library_dirs(&dir);
+        let pid = dead_pid();
+        let stale = seed_staging_file(&library_dir, pid, 0, Duration::from_secs(2 * 60 * 60));
+        let mode = std::fs::metadata(&library_dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        let restore = RestoreMode {
+            path: library_dir.clone(),
+            mode,
+        };
+        std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let opened = Library::open(
+            Db::open_in_memory().unwrap(),
+            LibraryPaths::new(library_dir.clone(), covers_dir),
+            BucketConfig::default(),
+        );
+        drop(restore);
+
+        assert!(
+            opened.is_ok(),
+            "a staging file that cannot be removed must not fail Library::open: {:?}",
+            opened.err()
+        );
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(
+                stale.exists(),
+                "the read-only directory should have prevented the removal"
+            );
+        }
+        let (library, _events) = opened.unwrap();
+        assert!(library.entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn importing_a_pdf_still_commits_with_the_reaper_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (library_dir, covers_dir) = library_dirs(&dir);
+        let library = open_library(&library_dir, &covers_dir);
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = source_dir.path().join("happy.pdf");
+        let bytes = sample_pdf("happy");
+        std::fs::write(&source, &bytes).unwrap();
+
+        let document = library.import_file(&source).unwrap();
+
+        let committed = library_dir.join(format!("{}.pdf", document.id));
+        assert_eq!(PathBuf::from(&document.local_path), committed);
+        assert_eq!(std::fs::read(&committed).unwrap(), bytes);
+        assert_eq!(entry_count(&library), 1);
+        let staging: Vec<_> = std::fs::read_dir(&library_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".import."))
+            .collect();
+        assert!(
+            staging.is_empty(),
+            "a committed import must leave no staging file: {staging:?}"
+        );
     }
 
     #[test]
