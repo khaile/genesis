@@ -556,6 +556,124 @@ mod tests {
         }
     }
 
+    /// A one-page US Letter PDF in which each `(baseline_y, text)` pair is
+    /// printed at x=72 as its own 12pt Helvetica text run.
+    fn pdf_with_helvetica_runs(runs: &[(u32, &str)]) -> Vec<u8> {
+        let mut content = String::new();
+        for (y, text) in runs {
+            content.push_str(&format!("BT /F1 12 Tf 72 {y} Td ({text}) Tj ET\n"));
+        }
+        build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                .to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{}\nendstream",
+                content.len(),
+                content
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ])
+    }
+
+    /// The links the reader receives for a page printing `runs`: a real text
+    /// layer extracted from the PDF, run through the same `page_links` path
+    /// the renderer uses.
+    fn delivered_links(runs: &[(u32, &str)]) -> Vec<PageLink> {
+        let pdf = Pdf::new(pdf_with_helvetica_runs(runs)).unwrap();
+        let glyphs = crate::text_layer::extract_text(&pdf.pages()[0]);
+        page_links(&pdf, 0, &glyphs)
+    }
+
+    /// CR-D-39: at 12pt Helvetica with 10pt leading the glyph boxes (ascent
+    /// 800 to descent -200, 12pt tall) overlap by 2pt, while `TextFlow` still
+    /// inserts a line break because 10pt exceeds 0.6 x 12pt. The two URLs are
+    /// distinct targets and must both be delivered; `page_links` used to test
+    /// each text link against links it had already appended, so the second
+    /// URL was silently dropped.
+    #[test]
+    fn tight_leading_urls_both_stay_clickable() {
+        let runs = [
+            (700, "https://example.com/a"),
+            (690, "https://example.com/b-longer-path"),
+        ];
+        let pdf = Pdf::new(pdf_with_helvetica_runs(&runs)).unwrap();
+        let glyphs = crate::text_layer::extract_text(&pdf.pages()[0]);
+        // Text detection separates the lines and finds both URLs on its own.
+        assert_eq!(
+            text_links(&glyphs).len(),
+            2,
+            "text_links should detect both URLs"
+        );
+
+        let links = page_links(&pdf, 0, &glyphs);
+        let targets: Vec<_> = links.iter().map(|link| link.target.clone()).collect();
+        assert!(
+            targets.contains(&LinkTarget::Uri("https://example.com/a".to_string())),
+            "first URL missing from {links:?}"
+        );
+        assert!(
+            targets.contains(&LinkTarget::Uri(
+                "https://example.com/b-longer-path".to_string()
+            )),
+            "second URL missing from {links:?}"
+        );
+        assert_eq!(links.len(), 2, "got {links:?}");
+    }
+
+    /// CR-D-39 control: the same two URLs 14pt apart have glyph boxes that do
+    /// not overlap (12pt tall), so both were already delivered before the fix
+    /// and must stay delivered after it.
+    #[test]
+    fn non_overlapping_urls_both_stay_clickable() {
+        let links = delivered_links(&[
+            (700, "https://example.com/a"),
+            (686, "https://example.com/b-longer-path"),
+        ]);
+        let targets: Vec<_> = links.iter().map(|link| link.target.clone()).collect();
+        assert_eq!(links.len(), 2, "got {links:?}");
+        assert!(targets.contains(&LinkTarget::Uri("https://example.com/a".to_string())));
+        assert!(targets.contains(&LinkTarget::Uri(
+            "https://example.com/b-longer-path".to_string()
+        )));
+    }
+
+    /// CR-D-39 wrapped URL: `https://example.com/long/` at y=300 continues
+    /// with `/path` at y=290. Even though the two lines' glyph boxes overlap
+    /// at 10pt leading, `text_links` must join them into one URL with one
+    /// segment per line.
+    #[test]
+    fn wrapped_url_joins_into_one_target_with_one_segment_per_line() {
+        let pdf = Pdf::new(pdf_with_helvetica_runs(&[
+            (300, "https://example.com/long/"),
+            (290, "/path"),
+        ]))
+        .unwrap();
+        let glyphs = crate::text_layer::extract_text(&pdf.pages()[0]);
+        let links = text_links(&glyphs);
+        assert_eq!(links.len(), 2, "got {links:?}");
+        let target = LinkTarget::Uri("https://example.com/long//path".to_string());
+        assert_eq!(links[0].target, target);
+        assert_eq!(links[1].target, target);
+        // One segment per line: the first segment spans the whole URL prefix
+        // on the upper line, while the continuation covers only `/path` on
+        // the line below it.
+        assert!(
+            links[0].rect.width() > links[1].rect.width() * 2.0,
+            "got {links:?}"
+        );
+        assert!(
+            links[1].rect.top_left_y > links[0].rect.top_left_y,
+            "got {links:?}"
+        );
+        assert!(
+            (links[0].rect.top_left_x - links[1].rect.top_left_x).abs() < 0.001,
+            "got {links:?}"
+        );
+    }
+
     fn glyph(text: &str, rect: PageRect) -> TextGlyph {
         TextGlyph {
             text: text.to_string(),
