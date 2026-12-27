@@ -794,7 +794,9 @@ mod tests {
     }
 }
 
-/// CR-D-48 regression suite: import-completion gating across the store state
-/// and every global entry point.
+/// Import-completion gating across the store state and every global entry
+/// point (⌘O picker, drag-and-drop, OS "Open With"). Regression suite for
+/// CR-D-48: a slow import finishing in the background must not steal the
+/// current view or dismiss an open modal.
 #[cfg(test)]
-mod cr_d_48;
+mod import_completion_tests;
