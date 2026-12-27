@@ -278,9 +278,35 @@ fn open_main_window(
         let app = cx.new(|cx| GenesisApp::new(services, initial_pdf, open_urls, window, cx));
         #[cfg(target_os = "macos")]
         limit_metal_drawables(window);
+        #[cfg(target_os = "macos")]
+        prime_accessibility(window);
         app
     })
     .detach_and_log_err(cx);
+}
+
+/// Activate the accessibility tree once the window exists. AccessKit builds it
+/// lazily on the first accessibility query, and that first query gets only a
+/// placeholder tree, so the system's Speak Selection (Option+Esc) would miss
+/// the first selected passage. Asking the view for its children now primes the
+/// tree before the user selects anything.
+#[cfg(target_os = "macos")]
+fn prime_accessibility(window: &gpui_kit::Window) {
+    use objc2::msg_send;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: the AppKit handle wraps a live NSView owned by the platform
+    // window, and AccessKit has installed `accessibilityChildren` on it.
+    unsafe {
+        let view: &objc2::runtime::AnyObject = &*handle.ns_view.as_ptr().cast();
+        let _: *mut objc2::runtime::AnyObject = msg_send![view, accessibilityChildren];
+    }
 }
 
 /// Keep two window drawables instead of Metal's default three. The third is

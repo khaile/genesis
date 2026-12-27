@@ -19,6 +19,7 @@ use rust_i18n::t;
 
 use genesis_core::db::{AnnotationStyle, HighlightColor, ranges_cover};
 use genesis_pdf::links::LinkTarget;
+use genesis_pdf::text_flow::TextFlow;
 
 use crate::{
     app::GenesisApp,
@@ -26,12 +27,14 @@ use crate::{
     theme,
 };
 
+mod a11y;
 mod explain;
 mod header;
 mod outline;
 mod page;
 mod sidebar;
 
+use a11y::SelectionA11y;
 use page::{GlyphRange, HighlightMark, MatchMark, PageMarks, TileSpan, selectable_page};
 use sidebar::SidebarResize;
 
@@ -72,6 +75,13 @@ impl GenesisApp {
         let selection_bounds = reader.selection.map(|selection| selection.range());
         let selection = selection_bounds.map(|(start, end)| GlyphRange::new(start, end));
         let selecting = reader.selecting;
+        let selection_a11y = if window.is_a11y_active() && self.settings.is_none() {
+            selection_bounds
+                .map(|(start, end)| TextFlow::new(&text).text(start, end))
+                .and_then(|selected| SelectionA11y::new(&selected))
+        } else {
+            None
+        };
         let last_color = reader.last_color;
         let highlight_marks: Vec<HighlightMark> = reader
             .highlights
@@ -237,6 +247,20 @@ impl GenesisApp {
                 .shadow_lg()
                 .bg(theme::page_background())
                 .child(column);
+            if let Some(selection_a11y) = selection_a11y {
+                page_column = page_column.child(
+                    div()
+                        .id("reader-selection-a11y")
+                        .role(gpui_kit::Role::Label)
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .w(px(display.width))
+                        .h(px(display.height))
+                        .aria_active_descendant()
+                        .a11y_synthetic_children(move |builder| selection_a11y.push(builder)),
+                );
+            }
             // Link annotations become transparent click targets over the
             // page. They sit above the page's text handlers and stop the
             // press, so clicking a link activates it instead of starting a
