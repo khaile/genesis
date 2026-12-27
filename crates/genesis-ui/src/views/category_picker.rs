@@ -88,12 +88,13 @@ impl CategoryPicker {
 
         let mut names = split_typed_categories(&self.selected, typed);
         if !typed.contains(',') {
-            // One typed name: prefer the best unselected suggestion, as
-            // clicking it would, and fall back to creating the typed name.
+            // One typed name: prefer the best unselected suggestion the
+            // picker shows, as clicking it would, and fall back to creating
+            // the typed name.
             names = names
                 .into_iter()
                 .map(|name| {
-                    visible_categories(&self.categories, &self.selected, &name)
+                    suggestion_rows(&self.categories, &self.selected, &name)
                         .into_iter()
                         .find(|(_, is_selected)| !is_selected)
                         .map_or(name, |(category, _)| category)
@@ -190,10 +191,7 @@ impl CategoryPicker {
             .border_1()
             .border_color(theme::border());
 
-        for (category, is_selected) in visible_categories(&self.categories, &self.selected, query)
-            .into_iter()
-            .take(MAX_SUGGESTIONS)
-        {
+        for (category, is_selected) in suggestion_rows(&self.categories, &self.selected, query) {
             let name = category.clone();
             let color = theme::category_color(self.hue(&category));
             list = list.child(
@@ -263,22 +261,38 @@ impl CategoryPicker {
     }
 }
 
-/// The categories to show for `query`: every selected category, plus the
-/// unselected ones matching the query (all of them while it is empty), each
-/// with whether it is selected.
+/// The categories to show for `query`, each with whether it is selected:
+/// matching categories first (all of them while the query is empty), then the
+/// non-matching selected ones. Ranking matches ahead of selected chips keeps
+/// `MAX_SUGGESTIONS` from cutting a matching suggestion out of the list.
 fn visible_categories(
     categories: &[String],
     selected: &[String],
     query: &str,
 ) -> Vec<(String, bool)> {
     let query = query.trim().to_lowercase();
-    categories
-        .iter()
-        .filter_map(|category| {
-            let is_selected = selected.iter().any(|name| same_category(name, category));
-            let matches = query.is_empty() || category.to_lowercase().contains(&query);
-            (is_selected || matches).then(|| (category.clone(), is_selected))
-        })
+    let mut matching = Vec::new();
+    let mut selected_only = Vec::new();
+    for category in categories {
+        let is_selected = selected.iter().any(|name| same_category(name, category));
+        let matches = query.is_empty() || category.to_lowercase().contains(&query);
+        if matches {
+            matching.push((category.clone(), is_selected));
+        } else if is_selected {
+            selected_only.push((category.clone(), true));
+        }
+    }
+    matching.extend(selected_only);
+    matching
+}
+
+/// The suggestion rows the picker shows for `query`, cut to
+/// `MAX_SUGGESTIONS`. Rendering and Enter both read this list so the keyboard
+/// action only ever targets a row that is visible.
+fn suggestion_rows(categories: &[String], selected: &[String], query: &str) -> Vec<(String, bool)> {
+    visible_categories(categories, selected, query)
+        .into_iter()
+        .take(MAX_SUGGESTIONS)
         .collect()
 }
 
@@ -379,8 +393,8 @@ mod tests {
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
     use super::{
-        CategoryPicker, creates_category, merge_categories, split_typed_categories,
-        visible_categories,
+        CategoryPicker, MAX_SUGGESTIONS, creates_category, merge_categories,
+        split_typed_categories, suggestion_rows, visible_categories,
     };
 
     fn names(names: &[&str]) -> Vec<String> {
@@ -699,6 +713,126 @@ mod tests {
             db.document_categories(&second.id).unwrap(),
             db.document_categories(&book.id).unwrap(),
             "Enter-then-Save and Save-only persist the same categories"
+        );
+    }
+
+    /// The ordered suggestion list the picker renders, cut to the same limit
+    /// `render_suggestions` applies.
+    fn rendered(categories: &[String], selected: &[String], query: &str) -> Vec<(String, bool)> {
+        suggestion_rows(categories, selected, query)
+    }
+
+    /// What Enter toggles: the first unselected entry of that same ordered
+    /// list, which is exactly what `accept_typed` picks.
+    fn enter_target(categories: &[String], selected: &[String], query: &str) -> Option<String> {
+        suggestion_rows(categories, selected, query)
+            .into_iter()
+            .find(|(_, is_selected)| !is_selected)
+            .map(|(category, _)| category)
+    }
+
+    #[test]
+    fn matching_suggestion_is_not_crowded_out_by_selected_chips() {
+        // Library: Alpha … Hotel, then Target (sorted). The document is tagged
+        // with the first eight, so "target" matches only Target, which sits
+        // behind eight non-matching selected chips.
+        let categories = names(&[
+            "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "Target",
+        ]);
+        let selected = names(&[
+            "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel",
+        ]);
+        let query = "target";
+
+        let shown = rendered(&categories, &selected, query);
+        let shown_names: Vec<&str> = shown.iter().map(|(name, _)| name.as_str()).collect();
+
+        assert!(
+            shown_names.contains(&"Target"),
+            "query {query:?} must keep the matching suggestion Target visible, but the picker shows [{}] \
+             — the selected chips are yielded first and take({MAX_SUGGESTIONS}) drops Target",
+            shown_names.join(", ")
+        );
+
+        let target = enter_target(&categories, &selected, query)
+            .expect("Target is the only match, so Enter toggles it");
+        assert!(
+            shown_names.contains(&target.as_str()),
+            "Enter toggles {target:?}, but the rendered list is [{}] — the visible list disagrees with the keyboard action",
+            shown_names.join(", ")
+        );
+        assert_eq!(
+            shown.first().map(|(name, _)| name.as_str()),
+            Some("Target"),
+            "a matching suggestion must outrank non-matching selected chips"
+        );
+    }
+
+    #[test]
+    fn no_match_falls_back_to_selected_chips_and_a_create_row() {
+        // Same library and document, but a query that matches nothing: the
+        // picker must still show the selected chips instead of collapsing,
+        // and Enter must fall back to creating the typed name — the create row
+        // `render_suggestions` appends after the 8-item cut.
+        let categories = names(&[
+            "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "Target",
+        ]);
+        let selected = names(&[
+            "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel",
+        ]);
+        let query = "zzz";
+
+        let shown = rendered(&categories, &selected, query);
+        let shown_names: Vec<&str> = shown.iter().map(|(name, _)| name.as_str()).collect();
+
+        assert_eq!(
+            shown_names,
+            vec![
+                "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel"
+            ],
+            "with no match the selected chips are still shown"
+        );
+        assert!(
+            shown.iter().all(|(_, is_selected)| *is_selected),
+            "nothing matches, so every visible row is a selected chip"
+        );
+        assert!(
+            creates_category(&categories, query),
+            "the typed name is new, so render_suggestions still appends the create row"
+        );
+        assert!(
+            enter_target(&categories, &selected, query).is_none(),
+            "with no match there is nothing to toggle, so Enter falls back to the typed name"
+        );
+    }
+
+    /// CR-D-61: the real picker, not just the helper above, must toggle the
+    /// matching Target when eight non-matching selected chips sit in front of
+    /// it. A fix that merely drops Target from Enter's lookup would fail here.
+    #[gpui_kit::test]
+    fn enter_toggles_a_matching_suggestion_crowded_by_selected_chips(cx: &mut TestAppContext) {
+        let categories = names(&[
+            "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "Target",
+        ]);
+        let selected = names(&[
+            "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel",
+        ]);
+        let (picker, vcx) = open_picker(cx, categories, selected);
+
+        type_and_press_enter(&picker, "target", vcx);
+
+        let (field, _, selected, to_save) = picker_state(&picker, vcx);
+        assert_eq!(field, "", "Enter clears the accepted text");
+        assert_eq!(
+            selected,
+            names(&[
+                "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "Target"
+            ]),
+            "the matching Target joins the eight selected chips"
+        );
+        assert_eq!(
+            to_save, selected,
+            "Save persists the existing chips plus the matching Target"
         );
     }
 }
