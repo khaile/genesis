@@ -907,6 +907,8 @@ impl Render for GenesisApp {
         let toast = self.toast_layer(cx);
 
         div()
+            .id("app-root")
+            .role(gpui_kit::Role::Application)
             .relative()
             .size_full()
             .flex()
