@@ -121,6 +121,15 @@ pub fn init() {
     rust_i18n::extend!(gpui_component);
 }
 
+/// Initialize the locale catalogs once for the whole test process. [`init`]
+/// extends GPUI Component's translation backend and panics if called twice,
+/// so every test module that opens the app goes through this shared gate.
+#[cfg(test)]
+pub(crate) fn init_for_tests() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(init);
+}
+
 /// Runtime-key translation: the [`Message`] form core emits. Literal keys in
 /// views should use `rust_i18n::t!` directly; this exists for dynamic keys.
 ///

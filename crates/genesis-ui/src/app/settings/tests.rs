@@ -95,10 +95,9 @@ fn open_app(
     scratch: &Scratch,
     stored: BucketConfig,
 ) -> (Entity<GenesisApp>, Preferences, VisualTestContext) {
-    static INIT: std::sync::Once = std::sync::Once::new();
     cx.update(gpui_kit::init);
     cx.update(|cx| {
-        INIT.call_once(crate::i18n::init);
+        crate::i18n::init_for_tests();
         crate::theme::init(cx);
     });
 
