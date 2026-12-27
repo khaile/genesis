@@ -1044,6 +1044,22 @@ mod tests {
         ])
     }
 
+    /// A one-page PDF with `width` x `height` user-space units and one content
+    /// stream.
+    fn pdf_with_content(width: f32, height: f32, content: &str) -> Vec<u8> {
+        build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Contents 4 0 R >>"
+            ),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+        ])
+    }
+
     fn pdf_with_pages(page_count: usize) -> Vec<u8> {
         let kids: Vec<String> = (0..page_count)
             .map(|index| format!("{} 0 R", index + 3))
@@ -1484,6 +1500,206 @@ mod tests {
         assert_eq!(
             doc.bitmap_bytes,
             u32::from(size.width) as usize * u32::from(size.height) as usize * 4
+        );
+    }
+
+    /// CR-D-40: a tall page at a wide render width used to clamp the tile
+    /// height up to a 4800-row floor, so a single 3200px-wide tile allocated
+    /// 3200x4800x4 = 61,440,000 bytes instead of staying inside the tile byte
+    /// budget. The tile must be budget-sized and cover exactly its layout span.
+    #[test]
+    fn wide_tall_page_tiles_stay_within_the_byte_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tall.pdf");
+        // 200x3000 user units: aspect 15 -> 48,000 rendered px at 3200 wide.
+        std::fs::write(&path, pdf_with_size(200.0, 3000.0)).unwrap();
+        let mut doc = LoadedDoc::load("tall", &path, true).unwrap();
+
+        let width = MAX_RENDER_WIDTH;
+        let layout = PageLayout::new(width, 15.0);
+        let count = layout.tile_count();
+        assert!(count > 1, "the tall page must split into several tiles");
+        let last = count - 1;
+        let budget_rows = MAX_TILE_BYTES / 4 / width as usize;
+
+        // First, one middle, and the partial last tile: enough to cover full
+        // and clipped spans without rasterizing every tile of the page.
+        let mut cached_bytes = 0;
+        for index in [0, count / 2, last] {
+            let span = layout.tile(index).unwrap();
+            let expected_rows = (span.bottom_px - span.top_px).ceil().max(1.0) as usize;
+            let (tile, _, _) = doc.render_tile(0, width, index, PageTone::Natural).unwrap();
+
+            assert_eq!(tile.index, index);
+            assert_eq!(tile.count, count);
+            // The tile reports exactly the span the layout asked for.
+            assert_eq!((tile.top, tile.bottom), (span.top, span.bottom));
+
+            let size = tile.image.size(0);
+            assert_eq!(size.width.0, width as i32);
+            assert_eq!(
+                size.height.0 as usize, expected_rows,
+                "tile {index} must cover its requested span exactly"
+            );
+            let bytes = width as usize * expected_rows * 4;
+            assert!(
+                bytes <= MAX_TILE_BYTES,
+                "tile {index} allocated {bytes} bytes, over the {MAX_TILE_BYTES}-byte budget"
+            );
+            if index == last {
+                assert!(
+                    expected_rows <= budget_rows && expected_rows > 0,
+                    "last tile {index} has {expected_rows} rows"
+                );
+            } else {
+                assert_eq!(
+                    expected_rows, budget_rows,
+                    "full tile {index} should use the whole budget"
+                );
+            }
+            // The worker's cache records the bytes of the pixmap it allocated.
+            let recorded = doc.bitmaps[&(0, width, index, PageTone::Natural)].bytes;
+            assert_eq!(recorded, bytes, "tile {index} recorded a different size");
+            cached_bytes += bytes;
+        }
+        assert_eq!(doc.bitmap_bytes, cached_bytes);
+        assert!(doc.bitmap_bytes <= BITMAP_CACHE_BYTES);
+
+        // Accounting for all tiles: rows run from 0 to the page bottom with no
+        // gaps, overlaps, or rows beyond the budget.
+        assert_eq!(count, 37);
+        assert_eq!(budget_rows, 1310);
+        let last_rows = (layout.tile(last).unwrap().bottom_px - layout.tile(last).unwrap().top_px)
+            .ceil() as usize;
+        assert_eq!(last_rows, 840);
+        let page_rows = (15.0 * width as f32).ceil() as usize;
+        let mut next_row = 0.0;
+        let mut total_rows = 0;
+        for index in 0..count {
+            let span = layout.tile(index).unwrap();
+            assert_eq!(
+                span.top_px, next_row,
+                "tile {index} leaves a gap or overlap"
+            );
+            let rows = (span.bottom_px - span.top_px).ceil().max(1.0) as usize;
+            assert!(rows <= budget_rows, "tile {index} wants {rows} rows");
+            total_rows += rows;
+            next_row = span.bottom_px;
+        }
+        assert_eq!(total_rows, page_rows);
+        assert_eq!(layout.tile(last).unwrap().bottom, 1.0);
+    }
+
+    /// CR-D-40 boundary: 1747/1748 rendered px is where the old 4800-row floor
+    /// first pushed a tile past the budget. The height must instead shrink
+    /// smoothly with the budget on both sides of the boundary.
+    #[test]
+    fn tile_height_stays_budget_derived_across_the_1747_px_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tall.pdf");
+        std::fs::write(&path, pdf_with_size(200.0, 3000.0)).unwrap();
+        let mut doc = LoadedDoc::load("tall", &path, true).unwrap();
+
+        // width -> rows the 16 MiB budget allows for a full tile.
+        for (width, full_rows) in [(1746u32, 2402usize), (1747, 2400), (1748, 2399)] {
+            assert_eq!(
+                full_rows,
+                MAX_TILE_BYTES / 4 / width as usize,
+                "width {width} row table is stale"
+            );
+            let layout = PageLayout::new(width, 15.0);
+            assert!(layout.tile_count() > 1, "width {width} must split the page");
+            let span = layout.tile(0).unwrap();
+            assert_eq!((span.top_px, span.top), (0.0, 0.0));
+
+            let expected_rows = (span.bottom_px - span.top_px).ceil() as usize;
+            assert_eq!(expected_rows, full_rows, "width {width}");
+
+            // These widths exercise the old floor: 4800 rows would have
+            // allocated more than the whole 16 MiB (or old 32 MiB) budget.
+            let old_floor_bytes = width as usize * 4800 * 4;
+            assert!(
+                old_floor_bytes > MAX_TILE_BYTES,
+                "width {width} no longer exceeds the budget at the old floor"
+            );
+
+            let (tile, _, _) = doc.render_tile(0, width, 0, PageTone::Natural).unwrap();
+            assert_eq!((tile.top, tile.bottom), (span.top, span.bottom));
+            let size = tile.image.size(0);
+            assert_eq!(size.width.0, width as i32);
+            assert_eq!(size.height.0 as usize, full_rows, "width {width}");
+            let bytes = width as usize * full_rows * 4;
+            assert!(
+                bytes <= MAX_TILE_BYTES,
+                "width {width} allocated {bytes} bytes, over the {MAX_TILE_BYTES}-byte budget"
+            );
+            assert_eq!(doc.bitmaps[&(0, width, 0, PageTone::Natural)].bytes, bytes);
+        }
+    }
+
+    /// The new tile sizing still lines up at every seam: a page of 10px
+    /// horizontal stripes rendered at 3200px wide as four tiles must show the
+    /// expected stripe phase on every row, so a missing or duplicated row at a
+    /// tile boundary would flip the stripe color.
+    #[test]
+    fn tiles_join_at_seams_without_missing_or_duplicated_rows() {
+        // The page is 200x300 user units at 16x scale: 3200x4800 px. Each
+        // stripe is 10 px = 0.625 user units, odd stripes are black ink and
+        // even stripes are white paper. 1310 % 10 == 0, so every tile seam
+        // (1310, 2620, 3930) lands exactly on a stripe transition.
+        let scale = 16.0f32;
+        let stripe_user = 10.0 / scale;
+        let mut content = String::new();
+        for stripe in 0..480 {
+            if stripe % 2 == 1 {
+                let y = 300.0 - (stripe + 1) as f32 * stripe_user;
+                content.push_str(&format!("0 {y} 200 {stripe_user} re f\n"));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("striped.pdf");
+        std::fs::write(&path, pdf_with_content(200.0, 300.0, &content)).unwrap();
+        let mut doc = LoadedDoc::load("striped", &path, true).unwrap();
+
+        let width = MAX_RENDER_WIDTH;
+        let layout = PageLayout::new(width, 1.5);
+        assert_eq!(
+            layout.tile_count(),
+            4,
+            "the striped page must split into four tiles"
+        );
+
+        let mut first_page_row = 0usize;
+        for index in 0..layout.tile_count() {
+            let span = layout.tile(index).unwrap();
+            let rows = (span.bottom_px - span.top_px).ceil() as usize;
+            let (tile, _, _) = doc.render_tile(0, width, index, PageTone::Natural).unwrap();
+            let size = tile.image.size(0);
+            assert_eq!(size.width.0, width as i32);
+            assert_eq!(size.height.0 as usize, rows);
+            let pixels = tile.image.as_bytes(0).unwrap();
+            let stride = width as usize * 4;
+            assert_eq!(pixels.len(), stride * rows);
+            for local_row in 0..rows {
+                let page_row = first_page_row + local_row;
+                let expected = if (page_row / 10) % 2 == 1 {
+                    [0u8, 0, 0, 255]
+                } else {
+                    [255, 255, 255, 255]
+                };
+                for x in [0usize, 1, width as usize / 2, width as usize - 1] {
+                    let pixel = &pixels[local_row * stride + x * 4..][..4];
+                    assert_eq!(
+                        pixel, expected,
+                        "page row {page_row} x {x} (tile {index}, local row {local_row})"
+                    );
+                }
+            }
+            first_page_row += rows;
+        }
+        assert_eq!(
+            first_page_row, 4800,
+            "tiles must cover the whole page height"
         );
     }
 }
