@@ -1,5 +1,6 @@
 //! Extracting a selectable text layer from a rendered PDF page.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use hayro::hayro_interpret::{
@@ -20,6 +21,7 @@ pub fn extract_text(page: &Page<'_>) -> Vec<TextGlyph> {
     let (width, height) = page.render_dimensions();
     let mut collector = TextCollector {
         glyphs: Vec::new(),
+        seen: HashMap::new(),
         width,
         height,
     };
@@ -48,6 +50,9 @@ fn interpreter_settings() -> InterpreterSettings {
 
 struct TextCollector {
     glyphs: Vec<TextGlyph>,
+    /// Rects already recorded for each glyph text, so a second paint pass is
+    /// recognized no matter how many glyphs came between it and the first.
+    seen: HashMap<String, Vec<PageRect>>,
     width: f32,
     height: f32,
 }
@@ -116,14 +121,18 @@ impl<'a> Device<'a> for TextCollector {
             if rect.bottom_right_x <= rect.top_left_x && rect.bottom_right_y <= rect.top_left_y {
                 continue;
             }
-            // Some PDFs paint the same text twice (shadow + fill). Drop exact
-            // duplicates so copying does not repeat words.
-            if let Some(previous) = self.glyphs.last()
-                && previous.text == text
-                && previous.rect.approx_eq(rect, 0.0005)
-            {
+            // Some PDFs paint the same text twice (fill + stroke, shadow +
+            // fill). Drop every glyph already recorded at the same position,
+            // not just one matching the previous glyph: a repeated run paints
+            // its first glyph again after the first pass ended on its last.
+            let already_recorded = self
+                .seen
+                .get(&text)
+                .is_some_and(|rects| rects.iter().any(|earlier| earlier.approx_eq(rect, 0.0005)));
+            if already_recorded {
                 continue;
             }
+            self.seen.entry(text.clone()).or_default().push(rect);
             self.glyphs.push(TextGlyph { text, rect });
         }
     }
@@ -138,10 +147,15 @@ impl<'a> Device<'a> for TextCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text_flow::TextFlow;
 
-    /// A one-page PDF with a Helvetica text run.
+    /// A one-page PDF with a single Helvetica text run.
     fn pdf_with_text() -> Vec<u8> {
-        let content = "BT /F1 24 Tf 20 250 Td (Hello world) Tj ET";
+        pdf_with_content("BT /F1 24 Tf 20 250 Td (Hello world) Tj ET")
+    }
+
+    /// A one-page PDF whose content stream is `content`.
+    fn pdf_with_content(content: &str) -> Vec<u8> {
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
@@ -195,8 +209,6 @@ mod tests {
 
     #[test]
     fn finds_text_in_the_glyph_layer() {
-        use crate::text_flow::TextFlow;
-
         let pdf = hayro::hayro_syntax::Pdf::new(pdf_with_text()).unwrap();
         let glyphs = extract_text(&pdf.pages()[0]);
         let flow = TextFlow::new(&glyphs);
@@ -204,5 +216,64 @@ mod tests {
         assert_eq!(matches.len(), 1);
         let (start, end) = matches[0];
         assert_eq!(flow.text(start, end), "Hello world");
+    }
+
+    /// CR-D-43: text rendered in fill+stroke mode (`2 Tr`) reaches the device
+    /// twice with the same transform. Every glyph of the repeated run must
+    /// collapse, not only one matching the immediately preceding glyph.
+    #[test]
+    fn fill_and_stroke_run_is_not_duplicated() {
+        let pdf = hayro::hayro_syntax::Pdf::new(pdf_with_content(
+            "BT /F1 24 Tf 2 Tr 20 250 Td (Hello world) Tj ET",
+        ))
+        .unwrap();
+        let glyphs = extract_text(&pdf.pages()[0]);
+        let text: String = glyphs.iter().map(|glyph| glyph.text.as_str()).collect();
+        assert_eq!(text, "Hello world");
+        assert_eq!(glyphs.len(), 11);
+        assert_eq!(TextFlow::new(&glyphs).find("hello world").len(), 1);
+    }
+
+    /// CR-D-43: painting the same run again in a separate text object (shadow
+    /// + fill) repeats every glyph, not just the final one.
+    #[test]
+    fn twice_painted_run_is_not_duplicated() {
+        let content = concat!(
+            "BT /F1 24 Tf 20 250 Td (Hello world) Tj ET\n",
+            "BT /F1 24 Tf 20 250 Td (Hello world) Tj ET"
+        );
+        let pdf = hayro::hayro_syntax::Pdf::new(pdf_with_content(content)).unwrap();
+        let glyphs = extract_text(&pdf.pages()[0]);
+        let text: String = glyphs.iter().map(|glyph| glyph.text.as_str()).collect();
+        assert_eq!(text, "Hello world");
+        assert_eq!(glyphs.len(), 11);
+    }
+
+    /// CR-D-43 control: the same text at a distinct position is a real second
+    /// occurrence and must survive duplicate suppression.
+    #[test]
+    fn repeated_text_at_another_position_is_kept() {
+        let content = concat!(
+            "BT /F1 24 Tf 20 250 Td (Hello world) Tj ET\n",
+            "BT /F1 24 Tf 20 200 Td (Hello world) Tj ET"
+        );
+        let pdf = hayro::hayro_syntax::Pdf::new(pdf_with_content(content)).unwrap();
+        let glyphs = extract_text(&pdf.pages()[0]);
+        assert_eq!(glyphs.len(), 22);
+        assert_eq!(TextFlow::new(&glyphs).find("hello world").len(), 2);
+    }
+
+    /// CR-D-43 control: an immediately repeated single glyph was already
+    /// suppressed before this fix and must stay suppressed.
+    #[test]
+    fn adjacent_duplicate_single_glyph_is_still_suppressed() {
+        let content = concat!(
+            "BT /F1 24 Tf 20 250 Td (A) Tj ET\n",
+            "BT /F1 24 Tf 20 250 Td (A) Tj ET"
+        );
+        let pdf = hayro::hayro_syntax::Pdf::new(pdf_with_content(content)).unwrap();
+        let glyphs = extract_text(&pdf.pages()[0]);
+        assert_eq!(glyphs.len(), 1);
+        assert_eq!(glyphs[0].text, "A");
     }
 }
