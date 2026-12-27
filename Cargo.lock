@@ -2524,6 +2524,7 @@ dependencies = [
  "icu_locale_core",
  "icu_plurals",
  "image",
+ "libc",
  "objc2 0.6.5",
  "rfd",
  "rusqlite",

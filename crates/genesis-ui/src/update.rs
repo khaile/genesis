@@ -23,6 +23,7 @@ mod quit;
 
 use install::{
     InstallEnvironment, Relaunch, install_blocker, install_update, is_permanent_install_error,
+    sweep_stale_update_artifacts,
 };
 #[cfg(target_os = "macos")]
 pub use quit::install_macos_terminate_hook;
@@ -188,12 +189,11 @@ pub(crate) struct UpdateController {
 
 impl UpdateController {
     pub(crate) fn new(build: BuildInfo) -> Self {
-        Self::with_source_and_gate(
-            build,
-            Arc::new(GitHubSource),
-            InstallEnvironment::current(),
-            &QUIT_GATE,
-        )
+        let environment = InstallEnvironment::current();
+        // Reclaim anything an earlier install left behind when it was force
+        // quit or crashed, before the update check can start another one.
+        sweep_stale_update_artifacts(&environment);
+        Self::with_source_and_gate(build, Arc::new(GitHubSource), environment, &QUIT_GATE)
     }
 
     /// Build a controller over a specific source, install environment and quit
