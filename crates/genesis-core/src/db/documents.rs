@@ -4,6 +4,7 @@ use super::sync::bind_pending_rename;
 use super::{Db, document_from_row, now_unix};
 use anyhow::Result;
 use genesis_types::{Document, LibraryEntry, ReadingState};
+use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
 use rusqlite::params;
 use std::path::Path;
@@ -329,13 +330,19 @@ impl Db {
 
     /// Write one settings value by key.
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        self.lock().execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?;
-        Ok(())
+        set_setting_on(&self.lock(), key, value)
     }
+}
+
+/// Write one settings value on `conn`: the live connection or a transaction
+/// open on it. Shared by [`Db::set_setting`] and atomic preference batches.
+pub(crate) fn set_setting_on(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
 }
 
 /// Give `remote_key` up from every document in `bucket` except `except_id`.

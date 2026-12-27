@@ -4,7 +4,7 @@ use anyhow::Result;
 use gpui_kit::SharedString;
 
 use crate::theme;
-use genesis_core::preferences::Preferences;
+use genesis_core::preferences::{PreferenceWriter, Preferences};
 
 const KEY_FAMILY: &str = "ui.font_family";
 const KEY_SIZE: &str = "ui.font_size";
@@ -70,7 +70,11 @@ impl FontConfig {
 
     /// Persist this font choice. A non-finite size is stored as the default,
     /// so a poisoned value can never be written back to preferences.
-    pub fn save(&self, prefs: &Preferences) -> Result<()> {
+    ///
+    /// `prefs` may be a live store or an atomic batch from
+    /// [`Preferences::write_batch`]; with a batch, the writes become visible
+    /// only when the surrounding save commits.
+    pub fn save(&self, prefs: &impl PreferenceWriter) -> Result<()> {
         prefs.set(KEY_FAMILY, self.family.as_ref())?;
         prefs.set(KEY_SIZE, &sanitize_size(self.size).to_string())?;
         Ok(())

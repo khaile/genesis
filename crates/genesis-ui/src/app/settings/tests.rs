@@ -270,7 +270,7 @@ fn test_connection_does_not_apply_the_unsaved_form(cx: &mut TestAppContext) {
             settings.mount_path.update(cx, |input, cx| {
                 input.set_value(mount_a_value.clone(), window, cx);
             });
-            app.save_settings(window, cx);
+            app.save_settings(window, cx).unwrap();
         });
     });
     vcx.run_until_parked();
@@ -487,7 +487,7 @@ fn saving_settings_does_not_copy_environment_overrides(cx: &mut TestAppContext) 
     });
 
     vcx.update(|window, cx| {
-        app.update(cx, |app, cx| app.save_settings(window, cx));
+        app.update(cx, |app, cx| app.save_settings(window, cx).unwrap());
     });
     vcx.run_until_parked();
 
@@ -550,4 +550,100 @@ fn opening_settings_with_a_nan_font_size_uses_the_default(cx: &mut TestAppContex
             crate::fonts::DEFAULT_SIZE + crate::fonts::SIZE_STEP
         );
     });
+}
+
+/// CR-D-52: one Settings Save writes every value through a single
+/// transaction. A failure after the values were staged leaves none of them
+/// visible; on success they all commit together.
+#[test]
+fn a_settings_save_is_all_or_nothing_across_every_value() {
+    use crate::appearance::ThemePreference;
+    use crate::fonts::FontConfig;
+    use crate::update::{load_auto_update, save_auto_update};
+    use genesis_core::llm::LlmConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mount_dir = dir.path().join("mount");
+    std::fs::create_dir_all(&mount_dir).unwrap();
+    let path = dir.path().join("prefs.db");
+    let prefs = Preferences::new(Db::open(&path).unwrap());
+
+    let old_bucket = BucketConfig {
+        namespace: "old-ns".into(),
+        bucket: "old-bucket".into(),
+        prefix: "pdfs".into(),
+        mount: true,
+        mount_path: mount_dir.display().to_string(),
+        access_key: "old-key".into(),
+        secret_key: "old-secret".into(),
+        auto_sync: false,
+    };
+    old_bucket.save(&prefs).unwrap();
+    let old_font = FontConfig {
+        family: "Old".into(),
+        size: 14.0,
+    };
+    old_font.save(&prefs).unwrap();
+    ThemePreference::Light.save(&prefs).unwrap();
+    let old_llm = LlmConfig {
+        endpoint: "http://old".into(),
+        model: "old-model".into(),
+        ..Default::default()
+    };
+    old_llm.save(&prefs).unwrap();
+    save_auto_update(&prefs, false).unwrap();
+
+    let new_bucket = BucketConfig {
+        namespace: "new-ns".into(),
+        bucket: "new-bucket".into(),
+        prefix: "library".into(),
+        mount: true,
+        mount_path: mount_dir.display().to_string(),
+        access_key: "new-key".into(),
+        secret_key: "new-secret".into(),
+        auto_sync: true,
+    };
+    let new_font = FontConfig {
+        family: "New".into(),
+        size: 18.0,
+    };
+    let new_llm = LlmConfig {
+        endpoint: "http://new".into(),
+        model: "new-model".into(),
+        api_key: "new-api".into(),
+        ..Default::default()
+    };
+
+    // A failure after every value was written into the batch must leave none
+    // of the new values visible.
+    let result: anyhow::Result<()> = prefs.write_batch(|batch| {
+        new_bucket.save(batch)?;
+        new_font.save(batch)?;
+        ThemePreference::Dark.save(batch)?;
+        new_llm.save(batch)?;
+        save_auto_update(batch, true)?;
+        anyhow::bail!("simulated failure before commit")
+    });
+    assert!(result.is_err());
+    assert_eq!(BucketConfig::from_preferences(&prefs).unwrap(), old_bucket);
+    assert_eq!(FontConfig::load(&prefs).unwrap(), old_font);
+    assert_eq!(ThemePreference::load(&prefs), ThemePreference::Light);
+    assert_eq!(LlmConfig::load(&prefs).unwrap(), old_llm);
+    assert!(!load_auto_update(&prefs));
+
+    // And the same values commit together through the real save function.
+    super::save_settings_values(
+        &prefs,
+        &new_bucket,
+        &new_font,
+        ThemePreference::Dark,
+        &new_llm,
+        true,
+    )
+    .unwrap();
+    assert_eq!(BucketConfig::from_preferences(&prefs).unwrap(), new_bucket);
+    assert_eq!(FontConfig::load(&prefs).unwrap(), new_font);
+    assert_eq!(ThemePreference::load(&prefs), ThemePreference::Dark);
+    assert_eq!(LlmConfig::load(&prefs).unwrap(), new_llm);
+    assert!(load_auto_update(&prefs));
 }

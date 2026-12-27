@@ -803,7 +803,9 @@ impl GenesisApp {
                                             .label(t!("common.save").into_owned())
                                             .on_click(cx.listener(
                                                 |this, _: &ClickEvent, window, cx| {
-                                                    this.save_settings(window, cx);
+                                                    // A failed save already shows its
+                                                    // error in the status bar.
+                                                    let _ = this.save_settings(window, cx);
                                                 },
                                             )),
                                     ),

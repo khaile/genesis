@@ -3,7 +3,10 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use genesis_core::{brand, preferences::Preferences};
+use genesis_core::{
+    brand,
+    preferences::{PreferenceWriter, Preferences},
+};
 use gpui_kit::{
     Context, EventEmitter, IntoElement, ParentElement, Render, SharedString, Styled, Window, div,
     img, px,
@@ -42,7 +45,11 @@ pub(crate) fn load_auto_update(prefs: &Preferences) -> bool {
 }
 
 /// Persist the auto-update choice (`"1"` / `"0"`, like other boolean prefs).
-pub(crate) fn save_auto_update(prefs: &Preferences, enabled: bool) -> Result<()> {
+///
+/// `prefs` may be a live store or an atomic batch from
+/// [`Preferences::write_batch`]; with a batch, the write becomes visible only
+/// when the surrounding save commits.
+pub(crate) fn save_auto_update(prefs: &impl PreferenceWriter, enabled: bool) -> Result<()> {
     prefs.set(KEY_AUTO_UPDATE, if enabled { "1" } else { "0" })
 }
 
