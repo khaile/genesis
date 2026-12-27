@@ -25,7 +25,7 @@ use vello_cpu::{
 use crate::{
     image_regions,
     links::PageLink,
-    page_layout::{DEFAULT_ASPECT, PageLayout},
+    page_layout::{DEFAULT_ASPECT, MAX_TILE_BYTES, PageLayout},
     text_flow::TextFlow,
     text_layer::{TextGlyph, extract_text},
     toc::{TocEntry, extract_toc},
@@ -803,6 +803,16 @@ impl LoadedDoc {
         let (page_width, _) = page.render_dimensions();
         let scale = width as f32 / page_width;
         let height = (span.bottom_px - span.top_px).ceil().max(1.0) as u16;
+        // The shared layout already bounds every tile to the byte budget; keep
+        // the allocation site honest and trim the few rows f32 rounding can
+        // add on pathologically tall pages.
+        let max_rows = MAX_TILE_BYTES / 4 / width.max(1) as usize;
+        debug_assert!(
+            usize::from(height) <= max_rows,
+            "tile {tile_index} of page {}: {width}x{height} exceeds the {MAX_TILE_BYTES}-byte tile budget",
+            page_index + 1
+        );
+        let height = height.min(u16::try_from(max_rows).unwrap_or(u16::MAX));
         // Image regions are in user space; map them onto this slice's pixels.
         let transform = page_slice_transform(page, scale, span.top_px);
         let protected: Vec<Rect> = image_regions
@@ -828,6 +838,11 @@ impl LoadedDoc {
         let image = render_image(pixmap, tone, &protected)
             .ok_or_else(|| "renderer produced an invalid pixel buffer".to_string())?;
         let bytes = pixmap_width as usize * pixmap_height as usize * 4;
+        debug_assert!(
+            bytes <= MAX_TILE_BYTES,
+            "tile {tile_index} of page {}: {pixmap_width}x{pixmap_height} is {bytes} bytes",
+            page_index + 1
+        );
         self.remember_bitmap(
             key,
             CachedTile {
