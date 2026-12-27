@@ -429,6 +429,10 @@ pub(crate) struct SettingsState {
     pub auto_sync: bool,
     /// Sync through the mounted folder instead of the S3 API.
     pub use_mount: bool,
+    /// The interface font edited in this form. Kept apart from
+    /// [`GenesisApp::font`], which is what the running UI has applied, so a
+    /// failed save can put the applied font back without losing the edit.
+    pub font: FontConfig,
     pub font_family: Entity<SelectState<SearchableVec<SharedString>>>,
     /// Keeps the font-family select wired to the app while Settings is open.
     pub _font_family_subscription: Subscription,
@@ -450,6 +454,35 @@ pub(crate) struct SettingsState {
     pub llm_test_id: u64,
     /// Update automatically (edited here, applied on save).
     pub auto_update: bool,
+}
+
+/// The settings the running app applies, read from the persisted store.
+///
+/// [`GenesisApp::new`] loads through this at startup, and
+/// `GenesisApp::reload_persisted_settings` loads through it after a failed
+/// save and when Settings closes, so the running app has exactly the values
+/// the next launch would read.
+pub(crate) struct AppliedSettings {
+    /// Bucket connection, with environment overrides applied at runtime.
+    pub(crate) bucket_config: BucketConfig,
+    /// Applied interface font.
+    pub(crate) font: FontConfig,
+    /// Applied theme choice.
+    pub(crate) theme_preference: ThemePreference,
+    /// Whether automatic updates are enabled.
+    pub(crate) auto_update: bool,
+}
+
+impl AppliedSettings {
+    /// Read the applied settings from the store the same way a launch does.
+    pub(crate) fn load(prefs: &Preferences) -> Self {
+        Self {
+            bucket_config: BucketConfig::load(prefs).unwrap_or_default(),
+            font: FontConfig::load(prefs).unwrap_or_default(),
+            theme_preference: ThemePreference::load(prefs),
+            auto_update: load_auto_update(prefs),
+        }
+    }
 }
 
 /// Root view and all shared application state.
@@ -543,9 +576,12 @@ impl GenesisApp {
             }
         })
         .detach();
-        let bucket_config = BucketConfig::load(&prefs).unwrap_or_default();
-        let font = FontConfig::load(&prefs).unwrap_or_default();
-        let theme_preference = ThemePreference::load(&prefs);
+        let AppliedSettings {
+            bucket_config,
+            font,
+            theme_preference,
+            auto_update,
+        } = AppliedSettings::load(&prefs);
         theme::set_mode(theme_preference.mode(window.appearance()), cx);
         let font_families = available_font_families(cx, &font.family);
         let update = cx.new(|_| UpdateController::new(build));
@@ -557,7 +593,6 @@ impl GenesisApp {
             }
             AppMenuBar::new(cx)
         });
-        let auto_update = load_auto_update(&prefs);
         // The toast's progress bar follows the controller's status.
         cx.observe(&update, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&update, |this, _, event: &UpdateEvent, cx| match event {
