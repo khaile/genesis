@@ -81,6 +81,9 @@ fn open_app(
     cx: &mut TestAppContext,
     scratch: &Scratch,
 ) -> (Entity<GenesisApp>, Library, VisualTestContext, String) {
+    // Importing the document queues a cover thumbnail; the thumbnail worker
+    // runs on its own thread, so let its wake-up reach the test executor.
+    cx.executor().allow_parking();
     cx.update(gpui_kit::init);
     cx.update(|cx| {
         // Dialog entrance and exit motion would otherwise need test-clock time
