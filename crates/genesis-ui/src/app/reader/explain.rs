@@ -1,6 +1,6 @@
 //! Sending selected passages to the local model from the reader.
 
-use genesis_core::llm::LlmConfig;
+use genesis_core::llm::{CancelToken, LlmConfig};
 use genesis_pdf::text_flow::TextFlow;
 use genesis_pdf::text_layer::PageRect;
 use gpui_kit::Context;
@@ -94,6 +94,7 @@ impl GenesisApp {
 
         self.llm.explain(ExplainJob {
             request_id,
+            cancel: CancelToken::new(),
             config,
             document_title,
             passage: text,
@@ -103,11 +104,12 @@ impl GenesisApp {
         cx.notify();
     }
 
-    /// Drop the explanation card.
+    /// Drop the explanation card and stop its request.
     pub(crate) fn clear_explanation(&mut self, cx: &mut Context<Self>) {
         if let Some(reader) = self.reader.as_mut() {
             reader.explain = None;
         }
+        self.llm.cancel_explanation();
         cx.notify();
     }
 }

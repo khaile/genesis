@@ -112,6 +112,9 @@ impl GenesisApp {
         self.generation += 1;
         let generation = self.generation;
         self.renderer.open(&document.id, path, generation);
+        // Replacing the reader drops any explanation card it held; stop the
+        // request that card was streaming instead of leaving it running.
+        self.llm.cancel_explanation();
         self.reader = Some(ReaderState {
             document,
             page,
@@ -265,6 +268,9 @@ impl GenesisApp {
         self.persist_progress();
         self.view = View::Library;
         self.reader = None;
+        // Leaving the reader dismisses its explanation card; stop any answer
+        // still streaming for it instead of holding the model worker busy.
+        self.llm.cancel_explanation();
         // Drop the loaded document, its mapped file, and every cached tile
         // (and let GPUI reclaim their GPU atlas textures). The worker reports
         // `Closed` once they are dropped, which triggers the allocator trim.
