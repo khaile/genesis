@@ -817,28 +817,6 @@ impl GenesisApp {
         let initial_focus = Cell::new(true);
         let app = cx.entity();
 
-        let enter_picker = picker.clone();
-        let enter_document = document.clone();
-        cx.subscribe_in(
-            &input,
-            window,
-            move |this, _input, event: &InputEvent, window, cx| {
-                if !matches!(event, InputEvent::PressEnter { .. }) {
-                    return;
-                }
-                // Enter takes the best suggestion (or creates the typed name)
-                // while there is something to add; on an empty field it saves.
-                let accepted =
-                    enter_picker.update(cx, |picker, cx| picker.accept_typed(window, cx));
-                if !accepted {
-                    let categories = enter_picker.read(cx).categories_to_save(cx);
-                    this.categorize_document_now(&enter_document, &categories, cx);
-                    window.close_dialog(cx);
-                }
-            },
-        )
-        .detach();
-
         window.open_dialog(cx, move |dialog, window, cx| {
             if initial_focus.replace(false) {
                 input.focus_handle(cx).focus(window, cx);

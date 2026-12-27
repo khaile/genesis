@@ -13,7 +13,7 @@ use gpui_kit::{
     assets::IconName,
     component::{
         Icon, Sizable as _,
-        input::{Input, InputState},
+        input::{Enter, Input, InputState},
     },
     div,
     prelude::*,
@@ -75,12 +75,11 @@ impl CategoryPicker {
     }
 
     /// Enter in the field: add the best match for the typed text, or the text
-    /// itself as a new category. Returns false when the dialog should save
-    /// instead (an empty field).
-    pub(crate) fn accept_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// itself as a new category. An empty field does nothing.
+    fn accept_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.input.read(cx).value().trim().to_string();
         if query.is_empty() {
-            return false;
+            return;
         }
         let selected_already = self
             .selected
@@ -92,7 +91,7 @@ impl CategoryPicker {
             self.input
                 .update(cx, |input, cx| input.set_value("", window, cx));
             cx.notify();
-            return true;
+            return;
         }
         let best = visible_categories(&self.categories, &self.selected, &query)
             .into_iter()
@@ -100,7 +99,16 @@ impl CategoryPicker {
             .map(|(category, _)| category)
             .unwrap_or(query);
         self.toggle(&best, window, cx);
-        true
+    }
+
+    /// Enter in the field commits the typed text as a chip and stops there.
+    ///
+    /// A single-line input propagates Enter so an enclosing form can submit
+    /// on it. Taking the action here — without propagating — keeps it from
+    /// the dialog's Confirm shortcut, so Enter adds a chip and leaves the
+    /// dialog open for the next entry.
+    fn accept_enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        self.accept_typed(window, cx);
     }
 
     /// Toggle a category, creating it when the typed name is new. Picking a
@@ -290,6 +298,9 @@ impl Render for CategoryPicker {
             .flex()
             .flex_col()
             .gap_2()
+            // Enter commits the typed text instead of reaching the dialog's
+            // Confirm shortcut; see [`Self::accept_enter`].
+            .on_action(cx.listener(Self::accept_enter))
             .child(Input::new(&self.input))
             .when(typed, |this| {
                 this.child(self.render_suggestions(&query, cx))

@@ -779,3 +779,6 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+mod dialog_tests;
