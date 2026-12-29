@@ -82,6 +82,8 @@ reader:
   explain_interrupted: "The response was interrupted — this answer may be incomplete."
   explain_stalled: "The model stopped responding — this answer may be incomplete."
   close_explanation: "Close explanation"
+  copy_answer: "Copy answer"
+  speak_answer: "Speak answer"
   rendering_page: "Rendering page %{page}…"
   no_page: "No page loaded."
   contents: "Contents"
@@ -226,6 +228,8 @@ status:
   copied:
     one: "Copied %{count} character"
     other: "Copied %{count} characters"
+  speaking: "Speaking the answer."
+  speak_failed: "Could not speak the answer: %{error}"
   highlight_added: "Highlighted the selection."
   highlight_removed: "Highlight removed."
   highlight_failed: "Could not update the highlight: %{error}"

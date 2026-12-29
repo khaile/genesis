@@ -15,6 +15,7 @@ pub mod components;
 pub mod fonts;
 pub mod i18n;
 mod library_view;
+mod speech;
 pub mod theme;
 mod update;
 #[cfg(target_os = "macos")]

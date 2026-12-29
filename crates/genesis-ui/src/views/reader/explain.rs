@@ -38,6 +38,14 @@ impl GenesisApp {
         /// Room the interrupted-answer notice, error line and retry button
         /// need when the partial answer stays on screen above them.
         const NOTICE_ROOM: f32 = 120.0;
+        /// Room the copy and speak buttons need under an answer.
+        const ACTIONS_ROOM: f32 = 32.0;
+        /// Vertical room taken by the card padding, header, quoted passage
+        /// and gaps above the scrollable answer.
+        const CHROME_ROOM: f32 = 116.0;
+        /// Smallest and largest height the scrollable answer may take.
+        const MIN_ANSWER_HEIGHT: f32 = 80.0;
+        const MAX_ANSWER_HEIGHT: f32 = 256.0;
 
         let ExplainState {
             text,
@@ -63,14 +71,18 @@ impl GenesisApp {
         } else {
             space_above
         };
-        // Room for the answer once the header and the quoted passage are in.
-        // An interrupted answer also keeps room for its notice and retry.
+        let has_answer = status.answer().is_some();
+        // Room for the answer once the card chrome is in. An interrupted
+        // answer also keeps room for its notice and retry, and an answer with
+        // the copy/speak controls keeps room for their row.
         let notice_room = if matches!(&status, ExplainStatus::Incomplete { .. }) {
             NOTICE_ROOM
         } else {
             0.0
         };
-        let answer_height = (available - 116.0 - notice_room).clamp(80.0, 256.0);
+        let actions_room = if has_answer { ACTIONS_ROOM } else { 0.0 };
+        let answer_height = (available - CHROME_ROOM - notice_room - actions_room)
+            .clamp(MIN_ANSWER_HEIGHT, MAX_ANSWER_HEIGHT);
 
         let header = div()
             .flex()
@@ -156,6 +168,42 @@ impl GenesisApp {
                 .child(retry_button(cx)),
         };
 
+        let actions = has_answer.then(|| {
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .child(
+                    icon_button(
+                        "explain-card-copy",
+                        IconName::Copy,
+                        t!("reader.copy_answer"),
+                    )
+                    .ghost()
+                    .small()
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, _window, cx| {
+                            this.copy_explanation(cx);
+                        },
+                    )),
+                )
+                .child(
+                    icon_button(
+                        "explain-card-speak",
+                        IconName::Volume2,
+                        t!("reader.speak_answer"),
+                    )
+                    .ghost()
+                    .small()
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, _window, cx| {
+                            this.speak_explanation(cx);
+                        },
+                    )),
+                )
+        });
+
         let mut card = div().absolute().left(px(left)).w(px(width));
         card = if place_below {
             card.top(px(below))
@@ -178,6 +226,7 @@ impl GenesisApp {
             .child(header)
             .child(quote)
             .child(answer)
+            .children(actions)
     }
 }
 
