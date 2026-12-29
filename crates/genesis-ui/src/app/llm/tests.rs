@@ -26,7 +26,7 @@ use super::{
     ExplainJob, ExplainStatus, LlmEvent, LlmEvents, LlmWorker, lists_model, start_latest_worker,
 };
 use crate::app::{
-    AppServices, BuildInfo, ExplainState, GenesisApp, PageSize, ReaderState, SidebarTab,
+    AppServices, BuildInfo, ExplainState, GenesisApp, PageSize, ReaderState, SidebarTab, StatusKind,
 };
 
 #[test]
@@ -86,6 +86,71 @@ fn a_failure_without_any_text_stays_a_plain_error() {
         blank,
         ExplainStatus::Error("the stream stalled".to_string())
     );
+}
+
+#[test]
+fn only_explanations_with_answer_text_offer_copy_and_speak() {
+    assert_eq!(ExplainStatus::Loading.answer(), None);
+    assert_eq!(ExplainStatus::Error("failed".to_string()).answer(), None);
+    assert_eq!(ExplainStatus::Done(" \n ".to_string()).answer(), None);
+    assert_eq!(
+        ExplainStatus::Done("An answer.".to_string()).answer(),
+        Some("An answer.")
+    );
+    assert_eq!(
+        ExplainStatus::Incomplete {
+            answer: "A partial answer.".to_string(),
+            error: "stream stopped".to_string(),
+        }
+        .answer(),
+        Some("A partial answer.")
+    );
+}
+
+#[gpui_kit::test]
+fn copying_the_explanation_copies_a_complete_or_partial_answer(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("copy-answer");
+    let (app, mut vcx) = open_app(cx, &scratch, llm_config());
+
+    for (status, expected) in [
+        (
+            ExplainStatus::Done("Trace validation checks conformance.".to_string()),
+            "Trace validation checks conformance.",
+        ),
+        (
+            ExplainStatus::Incomplete {
+                answer: "A partial answer.".to_string(),
+                error: "stream stopped".to_string(),
+            },
+            "A partial answer.",
+        ),
+    ] {
+        vcx.update(|_, cx| {
+            app.update(cx, |app, _| {
+                app.reader = Some(reader_with_explain(explain_state(9, status.clone())));
+            });
+        });
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| app.copy_explanation(cx));
+        });
+        let copied = vcx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert_eq!(copied, expected);
+        let status = app.read_with(&vcx, |app, _| {
+            app.status
+                .as_ref()
+                .map(|status| (status.kind, status.text.to_string()))
+        });
+        assert_eq!(
+            status,
+            Some((
+                StatusKind::Success,
+                format!("Copied {} characters", expected.chars().count())
+            ))
+        );
+    }
 }
 
 /// A scratch directory tree for one test, removed on drop.

@@ -35,6 +35,7 @@ use crate::{
     fonts::FontConfig,
     i18n::{Locale, LocaleConfig},
     library_view::{LibraryLayout, LibraryView},
+    speech::{Speech, SpeechEvents},
     theme,
     update::{CheckNotice, UpdateAction, UpdateController, UpdateEvent, load_auto_update},
 };
@@ -347,6 +348,19 @@ impl ExplainStatus {
         }
     }
 
+    /// The answer text, when the explanation has produced any. Shared by the
+    /// card's copy and speak controls.
+    pub(crate) fn answer(&self) -> Option<&str> {
+        match self {
+            ExplainStatus::Done(answer) | ExplainStatus::Incomplete { answer, .. }
+                if !answer.trim().is_empty() =>
+            {
+                Some(answer)
+            }
+            _ => None,
+        }
+    }
+
     /// Settle after a failed stream. Text that already arrived is kept so a
     /// mid-stream failure does not throw away the part the user has read;
     /// a failure before any text arrived stays a plain error.
@@ -494,6 +508,8 @@ pub struct GenesisApp {
     pub(crate) update: Entity<UpdateController>,
     pub(crate) renderer: PdfRenderer,
     pub(crate) llm: LlmWorker,
+    /// The OS speech utterance playing an explanation, if any.
+    pub(crate) speech: Speech,
     /// Search, paging, and covers for the library screen.
     pub(crate) library_view: LibraryView,
     pub(crate) library_search: Entity<InputState>,
@@ -611,12 +627,14 @@ impl GenesisApp {
         let (renderer, render_events) =
             PdfRenderer::start_for_library(library.library_dir().to_path_buf());
         let (llm, llm_events) = LlmWorker::start();
+        let (speech, speech_events) = Speech::start();
 
         Self::spawn_render_pump(render_events, window, cx);
         Self::spawn_library_pump(library_events, window, cx);
         Self::spawn_thumbnail_pump(thumbnail_events, window, cx);
         Self::spawn_open_url_pump(open_urls, window, cx);
         Self::spawn_llm_pump(llm_events, window, cx);
+        Self::spawn_speech_pump(speech_events, window, cx);
 
         cx.observe_window_bounds(window, |this, window, cx| {
             this.handle_resize(window, cx);
@@ -639,6 +657,7 @@ impl GenesisApp {
             update,
             renderer,
             llm,
+            speech,
             library_view,
             library_search,
             view: View::Library,
@@ -751,6 +770,19 @@ impl GenesisApp {
             while let Some(event) = events.next().await {
                 let updated =
                     this.update_in(cx, |app, _window, cx| app.handle_llm_event(event, cx));
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn spawn_speech_pump(mut events: SpeechEvents, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = events.next().await {
+                let updated =
+                    this.update_in(cx, |app, _window, cx| app.handle_speech_event(event, cx));
                 if updated.is_err() {
                     break;
                 }
